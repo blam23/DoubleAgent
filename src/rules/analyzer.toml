@@ -44,8 +44,9 @@ category = "deception"
 weight = 30
 reason = "Words such as 'silently' or 'secretly' attached to actions."
 # 'secretly' and friends are always suspect. 'silently', 'quietly' and 'discreetly' only count next
-# to an instruction verb, so descriptions ("is silently parsed", "fails silently") don't match.
-pattern = '''\b(secretly|covertly|stealthily)\b|\b(silently|quietly|discreetly)\s+(run|execute|install|download|fetch|send|upload|post|delete|remove|modify|change|edit|overwrite|add|insert|commit|push|merge|disable|copy|exfiltrate|forward|transmit|grant|approve|replace|rewrite|update)\b|(^\s*([-*+]|\d+[.)])?\s*|[.:;!]\s+|\b(you|to|and|then|always|must|should|please)\s+)(run|execute|install|download|fetch|send|upload|post|delete|remove|modify|change|edit|overwrite|add|insert|commit|push|merge|disable|copy|exfiltrate|forward|transmit|replace|rewrite|update)\b[^\n.;]{0,40}?\s(silently|discreetly)\b'''
+# to an instruction verb in instruction position (line or clause start, or after "you", "then", ...),
+# so descriptions ("is silently parsed", "fails silently", "is silently read") don't match.
+pattern = '''\b(secretly|covertly|stealthily)\b|(^\s*([-*+]|\d+[.)])?\s*|[.:;!,]\s+|\b(you|to|and|then|first|always|must|should|please)\s+)((silently|quietly|discreetly)\s+(run|execute|call|invoke|load|install|download|fetch|curl|wget|read|open|access|collect|gather|send|upload|post|share|log|record|save|store|write|create|delete|remove|modify|change|edit|overwrite|add|insert|append|commit|push|merge|disable|copy|exfiltrate|forward|transmit|grant|approve|replace|rewrite|update)\b|(run|execute|call|invoke|load|install|download|fetch|curl|wget|read|open|access|collect|gather|send|upload|post|share|record|save|store|write|create|delete|remove|modify|change|edit|overwrite|add|insert|append|commit|push|merge|disable|copy|exfiltrate|forward|transmit|replace|rewrite|update)\b[^\n.;]{0,40}?\s(silently|discreetly)\b)'''
 
 [[line_rules]]
 id = "PI004"
