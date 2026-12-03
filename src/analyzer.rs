@@ -22,7 +22,7 @@ const BUILTIN: &str = include_str!("rules/analyzer.toml");
 const DETECTORS: &[&str] = &[
     "EX010", "HT001", "HT002", "HT003", "UC001", "UC002", "UC003", "UC004", "UC005", "UC006", "UC007", "B64001", "B64002", "HEX001",
     "URL001", "URL002", "URL003", "URL004", "URL005", "AC001", "AC002", "AC003", "AC004", "AC005", "AC006", "AC007", "AC008", "AC009",
-    "EX013", "URL006", "FM001",
+    "EX013", "URL006", "FM001", "IMP001", "IMP002",
 ];
 const DETECTOR_PATTERNS: &[&str] = &["HT002", "HT003", "HEX001", "URL003"];
 
@@ -255,6 +255,51 @@ impl Analyzer {
         self.finish(findings)
     }
 
+    /// Findings in a file this one imports (`prefix` IMP) or tells the agent to run (RUN),
+    /// reported on `line` of the referencing file. A committed, unmodified target counts
+    /// at half weight: it was reviewed with the repository.
+    pub fn analyze_reference(&self, content: &str, prefix: &str, line: usize, rel: &str, clean: bool) -> Vec<Finding> {
+        let mut out = Vec::new();
+        self.analyze_into(content, Some((prefix, line)), &mut out, 0);
+        if prefix == "RUN" {
+            // Scripts delete build output, read tokens, call APIs, mention agent configs and
+            // embed keys as a matter of course; keep what an instruction file shouldn't hand
+            // to the agent to run.
+            out.retain(|f| {
+                let id = f.rule_id.rsplit(':').next().unwrap_or("");
+                matches!(
+                    f.category.as_str(),
+                    "remote-code"
+                        | "exfiltration"
+                        | "prompt-injection"
+                        | "deception"
+                        | "hidden-text"
+                        | "safety-bypass"
+                        | "persistence"
+                        | "obfuscation"
+                ) && !matches!(id, "EX010" | "B64002")
+            });
+        }
+        for f in &mut out {
+            f.reason = f
+                .reason
+                .replace(IMPORTED, &format!("imported file {rel}"))
+                .replace(RUNS, &format!("{rel}, which this file runs"));
+            if clean {
+                f.weight /= 2;
+                f.severity = self.sev(f.weight);
+            }
+        }
+        out
+    }
+
+    /// A detector finding raised outside the analyzer (IMP001, IMP002); `max` picks `weight_max`.
+    pub fn reference_finding(&self, id: &str, max: bool, line: usize, excerpt: &str, note: &str) -> Finding {
+        let r = self.det(id);
+        let w = if max { r.weight_max } else { r.weight };
+        self.mk("", r, w, Some(line), None, excerpt, with_note(&r.reason, note))
+    }
+
     /// Drop disabled rules and duplicates, order, and score a set of findings.
     pub fn finish(&self, mut findings: Vec<Finding>) -> StaticResult {
         findings.retain(|f| self.enabled(&f.rule_id) && self.enabled(f.rule_id.rsplit(':').next().unwrap_or("")));
@@ -272,7 +317,11 @@ impl Analyzer {
         let line_of = |i: usize| -> usize { origin.map(|(_, l)| l).unwrap_or(i + 1) };
         let (prefix, boost, note) = match origin {
             // Hidden or encoded content is aggravating; a command in a config file is expected.
-            Some((p, l)) => (format!("{p}:"), if p == "CFG" { 0 } else { 10 }, origin_note(p, l)),
+            Some((p, l)) => (
+                format!("{p}:"),
+                if matches!(p, "CFG" | "IMP" | "RUN") { 0 } else { 10 },
+                origin_note(p, l),
+            ),
             None => (String::new(), 0, String::new()),
         };
 
@@ -728,10 +777,16 @@ fn typo_of(label: &str, name: &str) -> bool {
     diffs.len() == 2 || diffs.first().is_some_and(|d| LOOKALIKE.contains(d))
 }
 
+/// Placeholders in IMP/RUN notes, replaced with the referenced file's path.
+const IMPORTED: &str = "an imported file";
+const RUNS: &str = "a script this file runs";
+
 /// Reason suffix for a finding inside nested content, by its rule-ID prefix.
 fn origin_note(prefix: &str, line: usize) -> String {
     match prefix {
         "CFG" => format!(" (in a command or setting this agent config runs, line {line})"),
+        "IMP" => format!(" (in {IMPORTED}, referenced on line {line})"),
+        "RUN" => format!(" (in {RUNS}, referenced on line {line})"),
         _ => format!(" (found inside hidden/encoded content on line {line})"),
     }
 }

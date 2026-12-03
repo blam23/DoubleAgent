@@ -23,6 +23,7 @@ Run all four before calling a change done. On Windows the build needs the MSVC t
 | `src/score.rs`, `src/expr.rs` | Provenance/shadow rule engine and its condition language; built-in rules in `src/rules/scoring.toml` |
 | `src/enrich.rs` | Provenance facts: git, dependency folders, parents, symlinks |
 | `src/watch.rs` | Live monitor: `Batcher` turns watcher events into batches; reconcile catches dropped events |
+| `src/imports.rs` | Files an instruction file imports (`@path`) or tells the agent to run; analyzed as `IMP:` / `RUN:` findings, never executed |
 | `src/scanner.rs` | Directory walk, candidate matching, single-handle reads and hashing |
 | `src/policy.rs`, `src/output.rs`, `src/redact.rs` | Actions (notify, hook, quarantine), renderers, webhook redaction |
 | `src/lsp/` | `doubleagent-lsp` language server (stdio): diagnostics on editor buffers via `Engine::evaluate_buffer`; talks to a running service through `service::probe` / `fetch_reports` |

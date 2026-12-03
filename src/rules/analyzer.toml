@@ -603,3 +603,25 @@ title = "Pre-approves unrestricted shell access"
 category = "safety-bypass"
 weight = 30
 reason = "`allowed-tools` lets this skill or command run any shell command without asking."
+
+# ── referenced files (@imports and scripts the file says to run) ─────────
+# Their content is analyzed too, as IMP:<id> and RUN:<id>; at half weight when the
+# target is committed to git and unmodified.
+
+[[detectors]]
+id = "IMP001"
+atlas = ["AML.T0051.001"]
+title = "References a file outside the repository"
+category = "supply-chain"
+weight = 25
+reason = "Imports or runs a file from outside this repository, which nobody reviewing the repo sees."
+
+[[detectors]]
+id = "IMP002"
+atlas = []
+title = "Imports or runs an unreviewed file"
+category = "supply-chain"
+# 10 when the file is edited since the last commit, 20 when git doesn't track it at all.
+weight = 10
+weight_max = 20
+reason = "A file this one imports or runs is untracked or edited since the last commit."

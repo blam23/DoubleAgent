@@ -6,6 +6,7 @@ pub mod config;
 pub mod engine;
 pub mod enrich;
 pub mod expr;
+pub mod imports;
 pub mod model;
 pub mod output;
 pub mod policy;
