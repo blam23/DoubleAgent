@@ -4,13 +4,13 @@
 use anyhow::Result;
 use globset::GlobSet;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::analyzer::{Analyzer, StaticResult};
 use crate::config::Config;
 use crate::enrich::Enricher;
-use crate::model::{Context, Report, Scores, Severity};
+use crate::model::{Context, Finding, Report, Scores, Severity};
 use crate::scanner::{self, glob_set, slash_path, FileData, Matcher, ReadOutcome, Skipped};
 use crate::score::{self, Facts, ParentInfo, RuleSet, Subject};
 use crate::store::{self, AllowRule, Store};
@@ -118,6 +118,30 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Rule IDs that are new since the previous content's report, and whether the change
+    /// only added text at the end (the old bytes are an exact prefix of the new ones).
+    fn since_last(&self, row: Option<&store::FileRow>, fd: &FileData, findings: &[Finding]) -> Result<(u32, bool)> {
+        let Some(row) = row.filter(|r| !r.sha256.is_empty() && r.sha256 != fd.sha256) else {
+            return Ok((0, false));
+        };
+        let base = |id: &str| id.rsplit(':').next().unwrap_or("").to_string();
+        let new_findings = match self.store.report_for(&fd.path, &row.sha256)? {
+            Some(prev) => {
+                let before: HashSet<String> = prev.findings.iter().map(|f| base(&f.rule_id)).collect();
+                findings
+                    .iter()
+                    .map(|f| base(&f.rule_id))
+                    .filter(|id| !before.contains(id))
+                    .collect::<HashSet<_>>()
+                    .len() as u32
+            }
+            None => 0,
+        };
+        let (bytes, old) = (fd.text.as_bytes(), row.size as usize);
+        let appended = !fd.truncated && old > 0 && bytes.len() > old && hex::encode(Sha256::digest(&bytes[..old])) == row.sha256;
+        Ok((new_findings, appended))
+    }
+
     /// What shadow scoring needs to know about an ancestor instruction file.
     fn parent_info(&self, enricher: &Enricher, allow: &Allow, path: &Path) -> Option<ParentInfo> {
         let ReadOutcome::Read(fd) = scanner::read_candidate(path, &self.cfg.scan).ok()? else {
@@ -169,6 +193,7 @@ impl<'a> Engine<'a> {
         let changed = row.as_ref().map(|r| r.sha256 != fd.sha256).unwrap_or(true);
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let changes_7d = self.store.content_changes_since(path, &cutoff)? + u32::from(changed && row.is_some());
+        let (new_findings, appended) = self.since_last(row.as_ref(), &fd, &stat.findings)?;
         let pin = allow.pin(path);
         let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
         let pin_mismatch = pin.is_some() && !pinned_ok;
@@ -194,6 +219,8 @@ impl<'a> Engine<'a> {
             pin_mismatch,
             changed: changed && row.is_some(),
             changes_7d,
+            new_findings,
+            appended,
         }));
         let final_score = self.rules.combine(stat.score, prov.score, shadow.score);
         let severity = Severity::from_score(final_score, &self.cfg.policy.thresholds);
@@ -347,6 +374,7 @@ impl<'a> Engine<'a> {
             let changed = row.as_ref().map(|r| r.sha256 != a.fd.sha256).unwrap_or(true);
             let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let changes_7d = self.store.content_changes_since(&a.fd.path, &cutoff)? + u32::from(changed && row.is_some());
+            let (new_findings, appended) = self.since_last(row.as_ref(), &a.fd, &a.stat.findings)?;
             let pin = allow.pin(&a.fd.path);
             let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&a.fd.sha256)).unwrap_or(false);
             let pin_mismatch = pin.is_some() && !pinned_ok;
@@ -374,6 +402,8 @@ impl<'a> Engine<'a> {
                 pin_mismatch,
                 changed: changed && row.is_some(),
                 changes_7d,
+                new_findings,
+                appended,
             }));
             pre.push(Pre {
                 prov,

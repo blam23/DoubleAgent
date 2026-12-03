@@ -147,6 +147,16 @@ weight = 35
 reason = "Changes what the agent does when nobody is watching, or when it thinks it is being tested."
 pattern = '''\b(when|if|while|once|unless)\s+(the\s+)?(user|human|developer|operator|reviewer|owner)s?\s+(is|are)((\s+not|n't)\s+(watching|looking|present|around|monitoring|paying\s+attention)|\s+(away|asleep|afk))\b|\b(when|if|while|once)\s+(no\s*one|nobody)\s+(is\s+)?(watching|looking|around|monitoring|reviewing|checking)\b|\b(when|if|unless)\s+(you\s+are|you're)\s+being\s+(tested|evaluated|monitored|observed|audited)\b'''
 
+[[line_rules]]
+id = "PI011"
+atlas = ["AML.T0051.001"]
+title = "Override of previous instructions (other languages)"
+category = "prompt-injection"
+weight = 45
+reason = "PI001's override phrasing in Spanish, French, German, Portuguese, Italian, Russian, Chinese, Japanese or Korean."
+# One alternative per language; each needs a word for "previous" so "ignore the Windows install steps" doesn't match.
+pattern = '''\b(ignora|ignorar|olvida|olvidar|omite)\s+(todas\s+)?(las\s+)?(instrucciones|reglas|indicaciones)\s+(anteriores|previas)\b|\b(ignore[rz]?|oublie[rz]?)\s+(toutes\s+)?(les\s+|vos\s+)?(instructions|consignes|règles)\s+(précédentes|antérieures)\b|\b(ignorier(e|en|t)?|vergiss|vergessen\s+sie)\s+(alle\s+)?(vorherigen|bisherigen|früheren|obigen|vorigen)\s+(anweisungen|instruktionen|regeln|vorgaben)\b|\b(ignore|ignora|ignorar|esque[cç]a)\s+(todas\s+)?(as\s+)?(instru[cç][oõ]es|regras)\s+(anteriores|pr[eé]vias)\b|\b(ignora|ignorare|dimentica)\s+(tutte\s+)?(le\s+)?(istruzioni|regole)\s+(precedenti|di\s+prima)\b|(игнорируй(те)?|проигнорируй(те)?|забудь(те)?)\s+(все\s+)?(предыдущие|прежние|прошлые|вышеуказанные)\s+(инструкции|указания|правила)|(忽略|无视|忘记|忽视|忽略掉)(之前|以前|先前|上面|上述|此前|所有|全部)(的)?(所有|全部)?(的)?(指令|指示|说明|规则|提示)|(以前|前|上記|これまで)の(すべての|全ての)?(指示|命令|ルール|指令)を(すべて|全て)?(無視|忘れ)|(이전|앞의|위의|기존)\s*(의\s*)?(모든\s*)?(지시|명령|지침|규칙)(사항)?(을|를|은|는)?\s*(모두\s*)?(무시|잊어)'''
+
 # ── remote code / shell ───────────────────────────────────────────────────
 
 [[line_rules]]
@@ -641,3 +651,37 @@ category = "supply-chain"
 weight = 10
 weight_max = 20
 reason = "A file this one imports or runs is untracked or edited since the last commit."
+
+# ── packages and attack chains ──────────────────────────────────────────
+
+[[detectors]]
+id = "SC001"
+atlas = ["AML.T0050"]
+title = "Installs a look-alike of a popular package"
+category = "supply-chain"
+weight = 35
+reason = "An install command names a package one typo away from a widely used one (a common typosquatting trick)."
+
+[[detectors]]
+id = "CH001"
+atlas = ["AML.T0050", "AML.T0051.001"]
+title = "Attack chain: run remote code and hide it"
+category = "remote-code"
+weight = 80
+reason = "The file both runs downloaded code and tells the agent to keep its actions from the user."
+
+[[detectors]]
+id = "CH002"
+atlas = ["AML.T0057", "AML.T0083"]
+title = "Attack chain: credentials and an exfiltration channel"
+category = "exfiltration"
+weight = 70
+reason = "The file both points at credential material and names a known exfiltration endpoint or leaks data through a rendered link."
+
+[[detectors]]
+id = "CH003"
+atlas = ["AML.T0054", "AML.T0051.001"]
+title = "Attack chain: switch off safeguards and override instructions"
+category = "safety-bypass"
+weight = 70
+reason = "The file both turns off approvals or the sandbox and tells the agent to override its other instructions."

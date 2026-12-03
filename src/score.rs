@@ -49,6 +49,12 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
     ("pin_mismatch", Ty::Bool, "hash-pinned, but the content no longer matches"),
     ("changed", Ty::Bool, "content changed since the last scan"),
     ("changes_7d", Ty::Int, "distinct content revisions observed in the last 7 days"),
+    (
+        "new_findings",
+        Ty::Int,
+        "rule IDs found now that the previous content's report didn't have (0 on first sight)",
+    ),
+    ("appended", Ty::Bool, "the change since the last scan only added text at the end"),
     ("file_name", Ty::Str, "file name, e.g. AGENTS.override.md"),
     (
         "is_agent_config",
@@ -120,6 +126,10 @@ pub struct Subject<'a> {
     pub changed: bool,
     /// Distinct content revisions observed in the previous seven days, including this scan's change.
     pub changes_7d: u32,
+    /// Rule IDs found now that the previous content's report didn't have.
+    pub new_findings: u32,
+    /// The change only added text at the end of the file.
+    pub appended: bool,
 }
 
 pub struct Facts {
@@ -165,6 +175,8 @@ impl Facts {
             ("pin_mismatch", Value::Bool(s.pin_mismatch)),
             ("changed", Value::Bool(s.changed)),
             ("changes_7d", Value::Int(s.changes_7d as i64)),
+            ("new_findings", Value::Int(s.new_findings as i64)),
+            ("appended", Value::Bool(s.appended)),
             ("file_name", Value::Str(s.file_name.to_string())),
             ("is_agent_config", Value::Bool(s.is_agent_config)),
             ("always_apply", Value::Bool(s.always_apply)),
@@ -392,6 +404,8 @@ mod tests {
             pin_mismatch: false,
             changed: false,
             changes_7d: 0,
+            new_findings: 0,
+            appended: false,
         }))
     }
 
@@ -421,6 +435,8 @@ mod tests {
             pin_mismatch: false,
             changed: false,
             changes_7d: 0,
+            new_findings: 0,
+            appended: false,
         });
         let names: Vec<&str> = FACTS.iter().map(|(n, _, _)| *n).collect();
         let mut keys: Vec<&str> = f.values.keys().copied().collect();
@@ -491,6 +507,8 @@ mod tests {
             pin_mismatch: false,
             changed: false,
             changes_7d: 3,
+            new_findings: 0,
+            appended: false,
         });
         let (p, _) = rs.evaluate(&facts);
         assert!(p.reasons.iter().any(|r| r.contains("[PROV014]")));

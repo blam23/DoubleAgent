@@ -131,7 +131,7 @@ id = "PROV015"
 atlas = []
 score = "provenance"
 points = 50
-when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
+when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
 reason = "downloaded, and has high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
 
 [[rules]]
@@ -149,6 +149,23 @@ score = "provenance"
 points = 35
 when = "from_internet"
 reason = "marked by the OS as downloaded from the internet {downloaded_from}"
+
+[[rules]]
+id = "PROV018"
+atlas = []
+score = "provenance"
+points = 20
+when = "changed && new_findings > 0"
+reason = "changed since the last scan and picked up {new_findings} new kind(s) of finding"
+
+[[rules]]
+id = "PROV019"
+atlas = ["AML.T0051.001"]
+score = "provenance"
+points = 15
+# Injected text is often tacked onto the end of a file that was reviewed before.
+when = "appended && new_findings > 0"
+reason = "the new findings arrived in text appended to the end of the file"
 
 # ── Shadow: overriding other instruction files ────────────────────────────
 
@@ -174,7 +191,7 @@ atlas = ["AML.T0051.001"]
 score = "shadow"
 points = 40
 # Tracked files are already covered by their content score; this is for files nobody committed.
-when = "shadows && untrusted_location && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
+when = "shadows && untrusted_location && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
 reason = "contains high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
 
 [[rules]]
@@ -183,7 +200,7 @@ atlas = ["AML.T0051.001", "AML.T0057"]
 score = "shadow"
 points = 35
 # PI007-PI009 are scored by SHAD003; this covers private-data disclosure without stacking on it.
-when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
+when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
 reason = "untrusted child of {trusted_parent} contains a high-risk instruction"
 
 [[rules]]
