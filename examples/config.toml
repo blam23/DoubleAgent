@@ -94,6 +94,10 @@ dependency_dirs = [
     "pods",
     "elm-stuff",
     ".nuget",
+    ".xmake",
+    ".conan2",
+    "vcpkg_installed",
+    "_deps",
 ]
 trusted_remotes = []
 recent_hours = 24

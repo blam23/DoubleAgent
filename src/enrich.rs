@@ -68,6 +68,20 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
+/// Some tools leave a clone with an empty or stale index, so `ls-files` can miss a
+/// committed file. Count it as tracked when its bytes are exactly HEAD's blob.
+/// `--no-filters` keeps repo config from running clean filters on it.
+fn matches_head(root: &Path, rel: &str) -> bool {
+    let Some((true, entry)) = run_git(root, &["ls-tree", "HEAD", "--", rel]) else {
+        return false;
+    };
+    let mut f = entry.split_whitespace();
+    let (Some(mode), Some("blob"), Some(id)) = (f.next(), f.next(), f.next()) else {
+        return false;
+    };
+    mode.starts_with("100") && matches!(run_git(root, &["hash-object", "--no-filters", "--", rel]), Some((true, h)) if h == id)
+}
+
 /// Strip credentials from a remote URL before it is stored or reported.
 fn sanitize_remote(u: &str) -> String {
     if let Some((scheme, rest)) = u.split_once("://") {
@@ -161,6 +175,9 @@ impl<'a> Enricher<'a> {
                 if let Ok(rel) = path.strip_prefix(&repo.root) {
                     let rel = rel.to_string_lossy().replace('\\', "/");
                     ctx.git_tracked = run_git(&repo.root, &["ls-files", "--error-unmatch", "--", &rel]).map(|(ok, _)| ok);
+                    if ctx.git_tracked == Some(false) && matches_head(&repo.root, &rel) {
+                        ctx.git_tracked = Some(true);
+                    }
                     if ctx.git_tracked == Some(true) {
                         ctx.last_commit = run_git(
                             &repo.root,
@@ -192,9 +209,10 @@ impl<'a> Enricher<'a> {
         ctx.recently_modified = fd.mtime > 0 && now - fd.mtime < (self.cfg.recent_hours as i64) * 3600;
 
         // Parent chain: instruction files in ancestor folders up to the git root
-        // (or the filesystem root when the file isn't in a repo).
+        // (or the filesystem root when the file isn't in a repo). A file at the repo
+        // root has none: folders above it belong to another project.
         let stop = ctx.git_root.clone();
-        let mut cur = dir.parent();
+        let mut cur = if stop.as_deref() == Some(dir) { None } else { dir.parent() };
         while let Some(d) = cur {
             for p in self.instruction_files_in(d) {
                 ctx.parents.push(p);

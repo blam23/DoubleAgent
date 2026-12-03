@@ -188,6 +188,10 @@ impl Default for ProvenanceConfig {
                 "pods",
                 "elm-stuff",
                 ".nuget",
+                ".xmake",
+                ".conan2",
+                "vcpkg_installed",
+                "_deps",
             ]
             .iter()
             .map(|s| s.to_string())

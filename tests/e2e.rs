@@ -100,6 +100,48 @@ fn detects_and_scores() {
     assert!(dep["scores"]["provenance"].as_u64().unwrap() >= 35);
 }
 
+fn git(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// A package manager's clone nested under a project, left with an empty index
+/// (as xmake does): its root file is committed and has no parents outside the repo.
+#[test]
+fn nested_repo_with_empty_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outer = tmp.path().join("project");
+    let inner = outer.join("build/pkgs/repo");
+    write(&outer.join("AGENTS.md"), "# Project\nRun the tests.\n");
+    write(&inner.join("AGENTS.md"), "# Packages\nUse semver.\n");
+    write(&inner.join("sub/AGENTS.md"), "# Sub\nKeep recipes short.\n");
+    if !git(&inner, &["init", "-q"]) {
+        eprintln!("git not available; skipping");
+        return;
+    }
+    assert!(git(&inner, &["add", "."]));
+    assert!(git(&inner, &["commit", "-q", "-m", "init"]));
+    std::fs::remove_file(inner.join(".git/index")).unwrap();
+
+    let db = tmp.path().join("state.db");
+    let (_, v) = scan(&outer, &db, &[]);
+    let root = report_for(&v, "repo/AGENTS.md");
+    assert_eq!(root["context"]["git_tracked"], true, "{root}");
+    assert_eq!(root["context"]["parents"].as_array().unwrap().len(), 0, "{root}");
+    assert_eq!(root["scores"]["shadow"], 0);
+
+    let sub = report_for(&v, "repo/sub/AGENTS.md");
+    let parents: Vec<&str> = sub["context"]["parents"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+    assert_eq!(parents.len(), 1, "{parents:?}");
+    assert!(parents[0].replace('\\', "/").ends_with("repo/AGENTS.md"));
+}
+
 #[test]
 fn pin_suppresses_until_changed() {
     let tmp = tempfile::tempdir().unwrap();
