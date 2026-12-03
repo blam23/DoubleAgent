@@ -54,6 +54,8 @@ Run all four before calling a change done. On Windows the build needs the MSVC t
 
 ## Tests
 
+- Integration tests create their temp folders with the `doubleagent-test-` prefix. A monitor running on the same machine (desktop app or daemon) can skip them with `exclude_globs = ["**/AppData/Local/Temp/doubleagent-test-*/**"]` in its own config; this is not a default, so it never hides real files on other machines.
+
 - `tests/e2e.rs` drives the binary end to end through `scan`.
 - `tests/watch.rs` runs the real `watch` command against a temp folder with the native backend (ReadDirectoryChangesW on Windows) and the polling fallback. Each test sets `reconcile_minutes = 60`, so only live events can pass it. Report checks only look at High and Critical results, because benign setup files under the temp folder already score Low on provenance.
 - Watcher timing logic is unit-tested in `src/watch.rs` with an injected clock; add a case there for any new event pattern before relying on the slower end-to-end tests.

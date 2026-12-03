@@ -8,6 +8,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Read-only by default; publish (OIDC) and release (GitHub Release) ask for more.
+permissions:
+  contents: read
+
 jobs:
   # Releases only come from main: a vscode-v* tag on a commit that isn't on main (for
   # example on an unmerged branch) fails here, before anything is built or published.

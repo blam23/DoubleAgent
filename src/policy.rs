@@ -60,8 +60,75 @@ pub fn apply(report: &mut Report, cfg: &Config, store: &Store, fresh: bool) -> V
 }
 
 pub fn notify(msg: &str) -> Result<()> {
-    Notification::new().summary("DoubleAgent").body(msg).show()?;
+    let mut n = Notification::new();
+    n.summary("DoubleAgent").body(msg);
+    #[cfg(windows)]
+    if let Some(id) = toast_app::id() {
+        n.app_id(id);
+    }
+    n.show()?;
     Ok(())
+}
+
+/// Windows shows a toast under the app ID it is sent with; without one, notify-rust uses
+/// PowerShell's. An unpackaged app gets its own name and icon by registering an ID under
+/// HKCU\Software\Classes\AppUserModelId.
+#[cfg(windows)]
+mod toast_app {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    const APP_ID: &str = "DoubleAgent.DoubleAgent";
+    const ICON: &[u8] = include_bytes!("../assets/icons/png/doubleagent-jade-256.png");
+
+    /// The registered app ID, or None (use the default) if registering failed.
+    pub fn id() -> Option<&'static str> {
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
+        REGISTERED.get_or_init(|| register().is_some()).then_some(APP_ID)
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn register() -> Option<()> {
+        let icon = crate::config::app_dir().join("notification-icon.png");
+        if std::fs::read(&icon).ok().as_deref() != Some(ICON) {
+            std::fs::create_dir_all(icon.parent()?).ok()?;
+            std::fs::write(&icon, ICON).ok()?;
+        }
+        let key_path = wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: valid NUL-terminated strings and out-pointer; the key is closed below.
+        let created = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                key_path.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        };
+        if created != ERROR_SUCCESS {
+            return None;
+        }
+        let set = |name: &str, value: &str| {
+            let (name, value) = (wide(name), wide(value));
+            // SAFETY: `key` is open; the data is a NUL-terminated UTF-16 string of the given byte length.
+            unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32) == ERROR_SUCCESS }
+        };
+        let ok = set("DisplayName", "DoubleAgent") && set("IconUri", &icon.to_string_lossy());
+        // SAFETY: closes the key opened above.
+        unsafe { RegCloseKey(key) };
+        ok.then_some(())
+    }
 }
 
 fn run_hook(cmd: &[String], report: &Report) -> Result<()> {

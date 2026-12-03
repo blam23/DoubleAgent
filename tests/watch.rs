@@ -30,7 +30,7 @@ struct Watch {
 impl Watch {
     /// Start a watcher on `<tmp>/root` after `setup` has populated it.
     fn start(polling: bool, setup: impl FnOnce(&Path)) -> Watch {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let root = tmp.path().join("root");
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(&root).unwrap();

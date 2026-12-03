@@ -1172,6 +1172,7 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tray-icon",
  "ureq",
+ "windows-sys 0.61.2",
  "winresource",
  "zip",
 ]

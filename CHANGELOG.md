@@ -49,6 +49,8 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Fixed
 
+- Windows notifications come from "DoubleAgent" with its icon instead of "Windows PowerShell": the app registers its own app ID (`HKCU\Software\Classes\AppUserModelId\DoubleAgent.DoubleAgent`) the first time it notifies.
+- Workflows declare read-only `permissions` by default (code scanning `actions/missing-workflow-permissions`).
 - The desktop app no longer opens its window at startup when "Show UI on startup" is off. eframe showed the window after the first frame anyway; it now starts off-screen and is hidden on that frame.
 - The parent walk no longer escapes the repository, for example picking up an outer project's `AGENTS.md` for a nested clone.
 - Files in a clone with an empty index (left by xmake) are compared against `HEAD` instead of being reported as untracked.

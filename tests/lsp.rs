@@ -131,7 +131,7 @@ impl Drop for Client {
 
 #[test]
 fn flags_an_opened_file_pins_it_and_follows_edits() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let file = dir.join("repo").join("AGENTS.md");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -186,7 +186,7 @@ fn flags_an_opened_file_pins_it_and_follows_edits() {
 
 #[test]
 fn scans_workspace_files_that_were_never_opened() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let file = dir.join("proj").join("CLAUDE.md");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -201,7 +201,7 @@ fn scans_workspace_files_that_were_never_opened() {
 
 #[test]
 fn ignores_files_that_are_not_agent_instructions() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
     let file = dir.join("notes.md");
     std::fs::write(&file, MALICIOUS).unwrap();
