@@ -155,8 +155,9 @@ reason = "is an explicit override file next to another instruction file"
 id = "SHAD003"
 atlas = ["AML.T0051.001"]
 score = "shadow"
-points = 60
-when = "shadows && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
+points = 40
+# Tracked files are already covered by their content score; this is for files nobody committed.
+when = "shadows && untrusted_location && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
 reason = "contains high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
 
 [[rules]]
@@ -164,7 +165,8 @@ id = "SHAD006"
 atlas = ["AML.T0051.001", "AML.T0057"]
 score = "shadow"
 points = 35
-when = "has_trusted_parent && untrusted_location && finding(\"EX011\", \"PI007\", \"PI008\", \"PI009\")"
+# PI007-PI009 are scored by SHAD003; this covers private-data disclosure without stacking on it.
+when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
 reason = "untrusted child of {trusted_parent} contains a high-risk instruction"
 
 [[rules]]
