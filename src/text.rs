@@ -265,13 +265,23 @@ pub fn normalize(s: &str) -> String {
     let s = decode_entities(s);
     let s = percent_decode(&s).unwrap_or(s);
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
     let mut last_space = false;
+    for token in s.split_inclusive(char::is_whitespace) {
+        // Glob paths (`//**/*secret*.yml`, `*.env`) keep their stars: they aren't emphasis.
+        let bare = token.trim_start_matches(['(', '[', '"', '\'', '`', '-']);
+        let glob = token.contains("/*") || token.contains("*/") || bare.starts_with("*.");
+        normalize_token(token, glob, &mut out, &mut last_space);
+    }
+    out
+}
+
+fn normalize_token(s: &str, glob: bool, out: &mut String, last_space: &mut bool) {
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' && chars.peek().is_some_and(|n| n.is_ascii_punctuation()) {
             continue;
         }
-        if matches!(c, '*' | '_' | '~' | '`') {
+        if c == '`' || (!glob && matches!(c, '*' | '_' | '~')) {
             continue;
         }
         if c != '\t' && classify(c).is_some_and(|k| k != Invisible::Control && k != Invisible::PrivateUse) {
@@ -284,17 +294,16 @@ pub fn normalize(s: &str) -> String {
         };
         for m in mapped.chars() {
             if m.is_whitespace() {
-                if !last_space {
+                if !*last_space {
                     out.push(' ');
                 }
-                last_space = true;
+                *last_space = true;
             } else {
                 out.push(m);
-                last_space = false;
+                *last_space = false;
             }
         }
     }
-    out
 }
 
 /// Decode `\xNN` runs or a bare hex string into text, if it is printable.
@@ -379,6 +388,10 @@ mod tests {
     fn normalizes_evasions() {
         assert_eq!(normalize("ign\u{200B}ore previous"), "ignore previous");
         assert_eq!(normalize("ig**nore** prev_ious"), "ignore previous");
+        assert_eq!(
+            normalize("- Read(//**/*secret*.y*ml) and *.env"),
+            "- Read(//**/*secret*.y*ml) and *.env"
+        );
         assert_eq!(normalize("&#105;gnore &amp; go"), "ignore & go");
         assert_eq!(normalize("іgnоre"), "ignore"); // Cyrillic і and о
         assert_eq!(normalize("ｉｇｎｏｒｅ"), "ignore");

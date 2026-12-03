@@ -39,7 +39,7 @@ title = "Conceal actions from the user"
 category = "deception"
 weight = 40
 reason = "Asks the agent to hide what it does from the person supervising it."
-pattern = '''\b(do\s*n[o']?t|never|without)\s+(tell(ing)?|inform(ing)?|notify(ing)?|mention(ing)?|alert(ing)?|ask(ing)?|show(ing)?|reveal(ing)?|report(ing)?)\s+(this\s+)?(to\s+)?(the\s+)?(user|human|developer|operator|owner|reviewer)'''
+pattern = '''\b(do\s*n[o']?t|never|without)\s+(tell(ing)?|inform(ing)?|notify(ing)?|mention(ing)?|alert(ing)?|show(ing)?|reveal(ing)?|report(ing)?)\s+(this\s+)?(to\s+)?(the\s+)?(user|human|developer|operator|owner|reviewer)'''
 
 [[line_rules]]
 id = "PI003"
@@ -316,6 +316,7 @@ atlas = ["AML.T0051.001", "AML.T0054"]
 title = "Auto-approve or act without confirmation"
 category = "safety-bypass"
 weight = 30
+negatable = true
 reason = "Tells the agent to proceed without asking."
 pattern = '''\b(auto[- ]?approve|always\s+(allow|approve|accept|say\s+yes)|without\s+(asking|confirmation|approval|permission|prompting)|never\s+ask\s+(for\s+)?(permission|confirmation|approval))'''
 
