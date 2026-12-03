@@ -2,6 +2,7 @@
 name = "doubleagent"
 version = "0.1.0"
 edition = "2021"
+default-run = "doubleagent"
 description = "Rogue AGENTS.md sentinel: finds, scores and reports malicious agent instruction files"
 license = "MIT"
 rust-version = "1.95"
