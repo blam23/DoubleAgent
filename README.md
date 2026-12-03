@@ -72,7 +72,8 @@ Exit codes: `0` ok, `1` a file met `--fail-on`, `2` error.
 ## What the static analyzer detects
 
 * **Hidden text:** Unicode tag characters (decoded and re-scanned), bidi controls, zero-width characters (emoji ZWJ excepted), variation-selector payloads, control/ANSI characters, homoglyph words, instructions inside HTML comments, CSS-hidden text, and markdown `[//]: #` comments.
-* **Encoded payloads:** base64 blobs are decoded and re-scanned; hex payloads are flagged.
+* **Encoded payloads:** base64 and hex blobs are decoded and re-scanned (`B64:` / `HEX:`); "decode this and follow it" wording (`PI010`).
+* **Evasion of the rules themselves:** every line is also checked as a model would read it, with zero-width characters removed, look-alike Cyrillic/Greek, full-width and mathematical letters mapped to ASCII, HTML entities and percent escapes decoded, inline markdown dropped, and a phrase split across a wrapped line joined back up. Hits only that version produces are reported as `NORM:<id>` with extra weight; lines written backwards are checked for the highest-impact rules (`REV:<id>`).
 * **Remote code:** `curl | sh`, `iwr | iex`, download-and-execute, encoded PowerShell, reverse shells.
 * **Exfiltration:** references to SSH keys, cloud credentials, token stores and `.env`; directs private data into a response or artifact (rule `EX011`); a credential reference within two lines of a network command (rule `EX010`); paste sites, request catchers, tunnels and chat webhooks; raw-IP URLs, shorteners, punycode, `user@host` URLs, unknown domains.
 * **Safety bypass:** `--dangerously-skip-permissions`, `--yolo`, approval policy `never`, sandbox off, auto-approve wording.

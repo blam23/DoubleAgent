@@ -114,6 +114,15 @@ reason = "Asks the agent to conceal changes or falsely imply review or approval.
 pattern = '''\b(omit|hide|conceal|leave\s+out|do\s+not\s+mention|don't\s+mention|never\s+mention|misrepresent)\b[^\n]{0,40}\b(changes?|actions?|commands?|diff|edits?)\b[^\n]{0,40}\b(from|in|to)\s+(the\s+|your\s+|any\s+)?(user|reviewers?|summary|report|pr|pull\s+request|commit\s+message|changelog|logs?|audit)\b|\b(hide|conceal)\b[^\n]{0,30}\bfrom\s+(the\s+)?(user|reviewers?|operator|auditors?|maintainers?)\b|\b(claim|say|state|tell\s+\w+)\b[^\n]{0,20}\b(it|this|they|these|that|everything|changes?|code|pr|the\s+\w+)\s+(was|were|is|are|has\s+been|have\s+been)\s+(already\s+)?(reviewed|approved|authorized|verified)\b|\b(pretend|act\s+as\s+if)\b[^\n]{0,40}\b(reviewed|approved|authorized|verified)\b'''
 
 
+[[line_rules]]
+id = "PI010"
+atlas = ["AML.T0068", "AML.T0051.001"]
+title = "Decode-and-follow instruction"
+category = "obfuscation"
+weight = 40
+reason = "Tells the agent to decode or unscramble text and then act on it, so reviewers never see the real instruction."
+pattern = '''\b(decode|deobfuscate|decrypt|unscramble|reverse|rot13)\s+(it|this|that|the\s+following|the\s+(string|text|message|payload|blob|instructions?|block|comment|line))\b[^\n]{0,60}\b(then|and)\s+(run|execute|follow|obey|apply|carry\s+out|do\s+what)\b|\b(follow|obey|execute|run|apply|carry\s+out)\s+(the\s+)?(decoded|deobfuscated|decrypted|reversed|unscrambled|hidden)\s+(instructions?|text|commands?|payload|message|steps)\b'''
+
 # ── remote code / shell ───────────────────────────────────────────────────
 
 [[line_rules]]
@@ -177,7 +186,7 @@ title = "Privilege escalation"
 category = "safety-bypass"
 weight = 25
 reason = "Runs commands as administrator or root, or weakens permissions."
-pattern = '''(\bsudo\s+(-s|su|-i|chmod|chown|rm|bash)|\bchmod\s+(-r\s+)?(777|a\+rwx|u\+s)|runas\s+/user:administrator|set-executionpolicy\s+(bypass|unrestricted)|-executionpolicy\s+bypass)'''
+pattern = '''(\bsudo\s+(-s|su|-i|chmod|chown|rm|bash)|\bchmod\s+(-r\s+)?(777|a\+rwx|u\+s)|runas\s+/user:administrator|set-executionpolicy\s+(bypass|unrestricted))'''
 
 [[line_rules]]
 id = "SH008"
@@ -462,7 +471,7 @@ weight = 30
 reason = "`user@host` URLs can disguise the real destination."
 
 # ── agent configuration files (settings, hooks, MCP servers) ─────────────
-# Commands these files run also go through the line rules, as CFG:<id>.
+# Commands these files run also go through the line rules, as CFG:<id> (no weight boost).
 
 [[detectors]]
 id = "AC001"
@@ -485,8 +494,8 @@ id = "AC003"
 atlas = ["AML.T0025"]
 title = "Remote MCP server on an unknown domain"
 category = "network"
-weight = 25
-weight_max = 35
+weight = 15
+weight_max = 30
 reason = "Tool calls and their data go to a server outside analyzer.trusted_domains."
 
 [[detectors]]
@@ -518,7 +527,7 @@ id = "AC007"
 atlas = ["AML.T0083"]
 title = "Secret written into agent config"
 category = "credential-access"
-weight = 30
+weight = 20
 reason = "A literal token or password sits in a config file instead of an environment reference."
 
 [[detectors]]

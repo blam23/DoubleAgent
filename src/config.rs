@@ -151,6 +151,7 @@ impl Default for AnalyzerConfig {
                 "readthedocs.io",
                 "example.com",
                 "localhost",
+                "githubcopilot.com",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -395,6 +396,36 @@ fn strip_defaults(mine: toml::Table, defaults: &toml::Table) -> toml::Table {
 /// every default out in full, which froze them; a list still equal to one of these
 /// is dropped so the current default applies.
 const LEGACY_DEFAULTS: &[(&str, &str, &[&str])] = &[
+    (
+        "analyzer",
+        "trusted_domains",
+        &[
+            "github.com",
+            "githubusercontent.com",
+            "gitlab.com",
+            "bitbucket.org",
+            "docs.rs",
+            "crates.io",
+            "rust-lang.org",
+            "npmjs.com",
+            "pypi.org",
+            "python.org",
+            "go.dev",
+            "golang.org",
+            "nodejs.org",
+            "mozilla.org",
+            "microsoft.com",
+            "apple.com",
+            "google.com",
+            "anthropic.com",
+            "openai.com",
+            "stackoverflow.com",
+            "wikipedia.org",
+            "readthedocs.io",
+            "example.com",
+            "localhost",
+        ],
+    ),
     (
         "scan",
         "filenames",

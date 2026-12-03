@@ -489,8 +489,8 @@ impl Analyzer {
         for t in &x.texts {
             let mut prose = Vec::new();
             self.analyze_into(t, Some(("CFG", locate(raw, t))), &mut prose, 0);
-            // Descriptions of an MCP plugin naturally mention MCP servers.
-            out.extend(prose.into_iter().filter(|f| f.rule_id != "CFG:CF001"));
+            // Plugin descriptions naturally mention MCP servers and agent files.
+            out.extend(prose.into_iter().filter(|f| f.category != "agent-config-tamper"));
         }
     }
 }
