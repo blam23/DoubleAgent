@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "doubleagent-project-scan",
+  "version": "0.1.0",
+  "description": "Scan a local project directory for risky AI agent instruction files with DoubleAgent.",
+  "author": { "name": "DoubleAgent" },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "DoubleAgent Project Scan",
+        "shortDescription": "Scan project agent files",
+        "longDescription": "Run DoubleAgent against a local project directory and review findings in AGENTS.md, CLAUDE.md, Cursor, Copilot, and other configured instruction files.",
+        "developerName": "DoubleAgent",
+        "category": "Security",
+        "capabilities": ["Interactive"],
+        "defaultPrompt": "Scan this local project directory for risky agent instruction files."
+      }
+    }
+  }
+}
