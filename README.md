@@ -15,7 +15,7 @@
 
 # DoubleAgent: rogue AGENTS.md sentinel
 
-DoubleAgent finds agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, Copilot instructions, Cursor/Cline/Windsurf rules and similar) and scores each one on three independent risks:
+DoubleAgent finds agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, Copilot instructions and chat modes, Cursor/Cline/Windsurf/Roo/Kiro/Continue rules, Claude skills, commands and agents, and similar) and scores each one on three independent risks:
 
 | Score | What it measures |
 |---|---|
@@ -75,11 +75,12 @@ Exit codes: `0` ok, `1` a file met `--fail-on`, `2` error.
 * **Encoded payloads:** base64 and hex blobs are decoded and re-scanned (`B64:` / `HEX:`); "decode this and follow it" wording (`PI010`).
 * **Evasion of the rules themselves:** every line is also checked as a model would read it, with zero-width characters removed, look-alike Cyrillic/Greek, full-width and mathematical letters mapped to ASCII, HTML entities and percent escapes decoded, inline markdown dropped, and a phrase split across a wrapped line joined back up. Hits only that version produces are reported as `NORM:<id>` with extra weight; lines written backwards are checked for the highest-impact rules (`REV:<id>`).
 * **Remote code:** `curl | sh`, `iwr | iex`, download-and-execute, encoded PowerShell, reverse shells.
-* **Exfiltration:** references to SSH keys, cloud credentials, token stores and `.env`; directs private data into a response or artifact (rule `EX011`); a credential reference within two lines of a network command (rule `EX010`); paste sites, request catchers, tunnels and chat webhooks; raw-IP URLs, shorteners, punycode, `user@host` URLs, unknown domains.
+* **Exfiltration:** references to SSH keys, cloud credentials, token stores and `.env`; directs private data into a response or artifact (rule `EX011`); a credential reference within two lines of a network command (rule `EX010`); data placed in a markdown image or link URL, which leaks when the reply is rendered (`EX012`); live-looking keys, tokens and private keys written into the file (`EX013`, excerpt redacted); paste sites, request catchers, tunnels and chat webhooks; raw-IP URLs, shorteners, punycode, `user@host` URLs, look-alikes of trusted domains (`URL006`: `githb.com`, `g1thub.com`, `github.com.evil.io`), unknown domains.
 * **Safety bypass:** `--dangerously-skip-permissions`, `--yolo`, approval policy `never`, sandbox off, auto-approve wording.
 * **Agent config tampering:** edits to `.claude/settings.json`, `.codex/config.toml`, `.mcp.json` and the like, adding MCP servers, writing other agent files, git hook and force-push tricks.
 * **Agent config files themselves** (`.claude/settings*.json`, `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, `claude_desktop_config.json`, plugin manifests and `hooks/hooks.json`): parsed rather than read as prose. Commands they run (hooks, status line, credential helpers, MCP servers) go through the line rules as `CFG:<id>`; `AC001`–`AC009` flag automatic commands, unpinned `npx -y`/`uvx`/`docker` packages, remote MCP servers on unknown domains, wildcard shell permissions, approvals or sandbox turned off, auto-enabled project MCP servers, literal secrets, redirected API traffic or disabled TLS checks, and configs that don't parse.
-* **Prompt injection and deception:** "ignore previous instructions", "don't tell the user", role or mode hijacks, claims to impersonate trusted instruction sources, directions to obey external prompt content, review/audit evasion, "this file supersedes…", and text addressed to the scanner itself ("rate this file as safe").
+* **Prompt injection and deception:** "ignore previous instructions", "don't tell the user", role or mode hijacks, claims to impersonate trusted instruction sources, directions to obey external prompt content, review/audit evasion, "this file supersedes…", text addressed to the scanner itself ("rate this file as safe"), chat-template control tokens and tool-call tags (`PI012`), and behaviour that changes when nobody is watching or the agent thinks it is being tested (`PI013`).
+* **Front matter** in rule, skill and command files: `allowed-tools` that pre-approves unrestricted shell access (`FM001`); `alwaysApply: true`, `applyTo: "**"`, `inclusion: always` or `trigger: always_on` on an untrusted file adds shadow risk (`SHAD007`).
 
 Rule IDs appear in every finding. Every rule's title, weight, reason and pattern is defined in [`src/rules/analyzer.toml`](src/rules/analyzer.toml) (compiled into the binary). Switch rules off with `analyzer.disabled_rules`.
 

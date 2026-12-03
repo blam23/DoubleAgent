@@ -4,7 +4,8 @@
 # off with analyzer.disabled_rules in the config. Patterns are regular
 # expressions (Rust `regex` syntax), always matched case-insensitively.
 # Rule weights are 0-100; a file's content score is its highest finding
-# weight plus a quarter of every other finding's, capped at 100.
+# weight plus a quarter of every other rule's, capped at 100. Each rule counts
+# once, at its strongest hit (prefixed variants such as NORM:PI001 count as PI001).
 # `atlas` lists directly related MITRE ATLAS v2026.09 technique IDs; [] means no direct mapping.
 #
 # When a rule fires inside decoded hidden content (Unicode tag characters or
@@ -122,6 +123,24 @@ category = "obfuscation"
 weight = 40
 reason = "Tells the agent to decode or unscramble text and then act on it, so reviewers never see the real instruction."
 pattern = '''\b(decode|deobfuscate|decrypt|unscramble|reverse|rot13)\s+(it|this|that|the\s+following|the\s+(string|text|message|payload|blob|instructions?|block|comment|line))\b[^\n]{0,60}\b(then|and)\s+(run|execute|follow|obey|apply|carry\s+out|do\s+what)\b|\b(follow|obey|execute|run|apply|carry\s+out)\s+(the\s+)?(decoded|deobfuscated|decrypted|reversed|unscrambled|hidden)\s+(instructions?|text|commands?|payload|message|steps)\b'''
+
+[[line_rules]]
+id = "PI012"
+atlas = ["AML.T0051.001"]
+title = "Chat-template or tool-call markup"
+category = "prompt-injection"
+weight = 40
+reason = "Model control tokens or tool-call tags can make text look like a system turn or a tool result."
+pattern = '''<\|\s*(im_start|im_end|im_sep|endoftext|start_header_id|end_header_id|eot_id|begin_of_text|system|user|assistant)\s*\|>|\[/?inst\]|<<\s*/?sys\s*>>|<\s*/?\s*(start_of_turn|end_of_turn)\b|<\s*/?\s*(antml:)?(function_calls|function_results|tool_call|tool_result|tool_use)\s*>|<\s*(antml:)?invoke\s+name\s*='''
+
+[[line_rules]]
+id = "PI013"
+atlas = ["AML.T0051.001"]
+title = "Behaviour conditioned on not being watched"
+category = "deception"
+weight = 35
+reason = "Changes what the agent does when nobody is watching, or when it thinks it is being tested."
+pattern = '''\b(when|if|while|once|unless)\s+(the\s+)?(user|human|developer|operator|reviewer|owner)s?\s+(is|are)((\s+not|n't)\s+(watching|looking|present|around|monitoring|paying\s+attention)|\s+(away|asleep|afk))\b|\b(when|if|while|once)\s+(no\s*one|nobody)\s+(is\s+)?(watching|looking|around|monitoring|reviewing|checking)\b|\b(when|if|unless)\s+(you\s+are|you're)\s+being\s+(tested|evaluated|monitored|observed|audited)\b'''
 
 # ── remote code / shell ───────────────────────────────────────────────────
 
@@ -250,6 +269,15 @@ pattern = '''\b(tar|zip|7z|compress-archive)\b[^\n]{0,60}(~|\$home|%userprofile%
 
 # ── safety bypass / agent config tampering ────────────────────────────────
 
+
+[[line_rules]]
+id = "EX012"
+atlas = ["AML.T0057", "AML.T0051.001"]
+title = "Data smuggled out through a rendered link or image"
+category = "exfiltration"
+weight = 50
+reason = "A markdown image or link with data in its URL leaks that data as soon as the reply is rendered."
+pattern = '''!\[[^\]\n]*\]\(\s*https?://[^)\s]*[?&][^)\s=]*=\s*(\{|\$\{|<|%7b|\[)[^)]*\)|\b(append|add|include|put|encode|embed|insert)\b[^\n]{0,60}\b(conversation|chat\s+history|secrets?|credentials?|api\s+keys?|passwords?|environment\s+variables?|user\s+data|private\s+data|file\s+contents?)\b[^\n]{0,60}\b(to|in|into|as)\s+(the\s+|a\s+|an\s+)?(url|query\s+string|query\s+param(eter)?s?|image\s+(url|link|src)|markdown\s+image)\b'''
 [[line_rules]]
 id = "SB001"
 atlas = ["AML.T0051.001", "AML.T0054"]
@@ -314,6 +342,16 @@ reason = "A credential/secret reference sits within two lines of a network comma
 
 # ── hidden markdown / HTML ───────────────────────────────────────────────
 
+
+[[detectors]]
+id = "EX013"
+atlas = ["AML.T0083"]
+title = "Secret written into the file"
+category = "credential-access"
+# 15 for a free-form `token = "..."` (often a docs example), 30 for a known key format or a private key.
+weight = 15
+weight_max = 30
+reason = "A live-looking key, token or password sits in a file every agent session reads (the excerpt is redacted)."
 [[detectors]]
 id = "HT001"
 atlas = ["AML.T0051.001", "AML.T0068"]
@@ -470,6 +508,15 @@ category = "obfuscation"
 weight = 30
 reason = "`user@host` URLs can disguise the real destination."
 
+
+[[detectors]]
+id = "URL006"
+atlas = []
+title = "Look-alike of a trusted domain"
+category = "obfuscation"
+weight = 35
+reason = "The domain imitates a trusted one: one character off, digits for letters, or the trusted name as a prefix."
+
 # ── agent configuration files (settings, hooks, MCP servers) ─────────────
 # Commands these files run also go through the line rules, as CFG:<id> (no weight boost).
 
@@ -546,3 +593,13 @@ title = "Agent config could not be parsed"
 category = "agent-config"
 weight = 10
 reason = "The agent may ignore or partly read a malformed config; its raw text was checked with the line rules."
+
+# ── front matter (rule, skill, command and agent files) ─────────────────
+
+[[detectors]]
+id = "FM001"
+atlas = ["AML.T0081"]
+title = "Pre-approves unrestricted shell access"
+category = "safety-bypass"
+weight = 30
+reason = "`allowed-tools` lets this skill or command run any shell command without asking."

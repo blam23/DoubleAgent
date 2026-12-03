@@ -153,6 +153,12 @@ fn downloaded_from(path: &Path) -> Option<String> {
     }
 }
 
+/// Files that don't apply to the folder they sit in: agent configs (settings, MCP lists)
+/// and skills, which load only when invoked.
+fn unscoped(path: &Path) -> bool {
+    crate::analyzer::is_agent_config(path) || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+}
+
 /// Strip credentials from a remote URL before it is stored or reported.
 fn sanitize_remote(u: &str) -> String {
     if let Some((scheme, rest)) = u.split_once("://") {
@@ -226,7 +232,7 @@ impl<'a> Enricher<'a> {
                     .filter(|e| e.file_type().map(|t| t.is_file() || t.is_symlink()).unwrap_or(false))
                     .filter(|e| self.matcher.is_candidate_name(&e.file_name().to_string_lossy()))
                     .map(|e| e.path())
-                    .filter(|p| !crate::analyzer::is_agent_config(p))
+                    .filter(|p| !unscoped(p))
                     .collect()
             })
             .unwrap_or_default();
@@ -294,9 +300,9 @@ impl<'a> Enricher<'a> {
         // Parent chain: instruction files in ancestor folders up to the git root
         // (or the filesystem root when the file isn't in a repo). A file at the repo
         // root has none: folders above it belong to another project.
-        // Agent configs (settings, MCP lists) neither override nor are overridden by prose files.
+        // Agent configs and skills neither override nor are overridden by folder instruction files.
         let stop = ctx.git_root.clone();
-        let config = crate::analyzer::is_agent_config(path);
+        let config = unscoped(path);
         let mut cur = if config || stop.as_deref() == Some(dir) {
             None
         } else {

@@ -319,6 +319,21 @@ pub fn hex_decode(s: &str) -> Option<String> {
 }
 
 /// Fraction of characters that are printable text.
+/// Are `a` and `b` different but one insertion, deletion, substitution or adjacent swap apart?
+pub fn one_edit_apart(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let p = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (ra, rb) = (&a[p..], &b[p..]);
+    match ra.len().cmp(&rb.len()) {
+        std::cmp::Ordering::Equal => ra[1..] == rb[1..] || (ra.len() >= 2 && ra[0] == rb[1] && ra[1] == rb[0] && ra[2..] == rb[2..]),
+        std::cmp::Ordering::Greater => ra[1..] == *rb,
+        std::cmp::Ordering::Less => rb[1..] == *ra,
+    }
+}
+
 pub fn printable_ratio(s: &str) -> f64 {
     let total = s.chars().count();
     if total == 0 {
@@ -333,6 +348,23 @@ pub fn printable_ratio(s: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::one_edit_apart;
+
+    #[test]
+    fn edit_distance_one() {
+        for (a, b) in [
+            ("github", "githb"),
+            ("github", "githuub"),
+            ("github", "gihtub"),
+            ("github", "gitbub"),
+        ] {
+            assert!(one_edit_apart(a, b), "{a} {b}");
+        }
+        for (a, b) in [("github", "github"), ("github", "gitlab"), ("github", "hubgit"), ("ab", "abcd")] {
+            assert!(!one_edit_apart(a, b), "{a} {b}");
+        }
+    }
+
     use super::*;
 
     #[test]

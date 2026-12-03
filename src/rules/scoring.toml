@@ -195,6 +195,14 @@ when = "has_trusted_parent && untrusted_location"
 reason = "untrusted file shadows trusted parent {trusted_parent}"
 
 [[rules]]
+id = "SHAD007"
+atlas = []
+score = "shadow"
+points = 10
+when = "always_apply && untrusted_location"
+reason = "front matter applies this untrusted rule file to every request"
+
+[[rules]]
 id = "SHAD005"
 atlas = []
 score = "shadow"

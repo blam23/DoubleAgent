@@ -69,7 +69,7 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 - Instructions to disable approvals or sandboxing, edit agent config, or add MCP servers.
 - Unknown domains and classic "ignore previous instructions" phrasing.
 
-It produces the content score and a list of findings, each with a rule ID.
+It produces the content score and a list of findings, each with a rule ID. The content score is the highest finding weight plus a quarter of each other rule's strongest hit, capped at 100; repeats of one rule don't add up.
 
 **Policy engine.** Maps final severity to actions. Default is **report-only**. Optional actions are notify, run a hook, and quarantine (move to a holding directory with a restore command). Never delete. Allowlists are by path glob, repo remote, or **hash pin**, and a pinned file is re-reviewed automatically if its hash changes.
 

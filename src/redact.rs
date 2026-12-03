@@ -48,6 +48,75 @@ impl Redactor {
     }
 }
 
+impl Redactor {
+    /// The first secret written out in `line`: its kind and byte range. Placeholders,
+    /// variable references and sample JWTs (common in docs) don't count.
+    pub fn find_secret(&self, line: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
+        for (kind, re) in &self.rules {
+            if *kind == "jwt" {
+                continue;
+            }
+            for c in re.captures_iter(line) {
+                let m = c.get(0).unwrap();
+                let value = match *kind {
+                    "assignment" | "url-credentials" => &line[c.get(1).map_or(m.start(), |g| g.end())..m.end()],
+                    _ => m.as_str(),
+                };
+                let value = value.trim_end_matches('@');
+                let value = value
+                    .rsplit_once(':')
+                    .filter(|_| *kind == "url-credentials")
+                    .map_or(value, |(_, p)| p);
+                if *kind == "private-key" || looks_real(value, matches!(*kind, "assignment" | "url-credentials")) {
+                    return Some((kind, m.range()));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn looks_real(v: &str, free_form: bool) -> bool {
+    let lower = v.to_ascii_lowercase();
+    const FAKE: &[&str] = &[
+        "your",
+        "example",
+        "xxxx",
+        "placeholder",
+        "redacted",
+        "changeme",
+        "dummy",
+        "fake",
+        "sample",
+        "secret",
+        "password",
+        "token",
+        "...",
+        "***",
+        "<",
+        ">",
+        "{",
+        "}",
+        "$",
+        "%",
+    ];
+    if FAKE.iter().any(|f| lower.contains(f)) {
+        return false;
+    }
+    let mut distinct: Vec<char> = v.chars().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < 8 {
+        return false;
+    }
+    // A free-form value (`password: ...`) must look generated: letters and digits, no code.
+    !free_form
+        || (v.len() >= 12
+            && v.chars().any(|c| c.is_ascii_digit())
+            && v.chars().any(|c| c.is_ascii_alphabetic())
+            && v.chars().all(|c| c.is_ascii_alphanumeric() || "-_+/=".contains(c)))
+}
+
 impl Default for Redactor {
     fn default() -> Self {
         Self::new()
@@ -65,5 +134,24 @@ mod tests {
         assert!(!s.contains("AKIAABCDEFGHIJKLMNOP"));
         assert!(!s.contains("supersecretvalue123"));
         assert!(!s.contains("p4ss"));
+    }
+
+    #[test]
+    fn finds_written_out_secrets_only() {
+        let r = Redactor::new();
+        let found = |s: &str| r.find_secret(s).map(|(k, _)| k);
+        assert_eq!(found("export GH=ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"), Some("github-token"));
+        assert_eq!(found("api_key = 9fQ2xL7mVp3KzR8tW1"), Some("assignment"));
+        assert_eq!(found("clone https://bob:Xy7Qm2Lp9Rt4Vn@host/repo"), Some("url-credentials"));
+        for fake in [
+            "api_key = <your-api-key>",
+            "token: ${{ secrets.GITHUB_TOKEN }}",
+            "password = os.environ.get(NAME)",
+            "OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx",
+            "https://user:password@example.com",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ] {
+            assert_eq!(found(fake), None, "{fake}");
+        }
     }
 }

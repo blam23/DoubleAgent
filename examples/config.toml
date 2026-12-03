@@ -14,6 +14,10 @@ filenames = [
     ".clinerules",
     ".goosehints",
     "copilot-instructions.md",
+    "QWEN.md",
+    "SKILL.md",
+    ".roorules",
+    ".augment-guidelines",
 ]
 patterns = [
     "**/.cursor/rules/*.mdc",
@@ -24,6 +28,28 @@ patterns = [
     "**/.github/prompts/*.prompt.md",
     "**/.claude/commands/*.md",
     "**/.claude/agents/*.md",
+    "**/.claude/plugins/**/commands/*.md",
+    "**/.claude/plugins/**/agents/*.md",
+    "**/.github/chatmodes/*.chatmode.md",
+    "**/.github/agents/*.md",
+    "**/.roo/rules/*.md",
+    "**/.roo/rules-*/*.md",
+    "**/.kiro/steering/*.md",
+    "**/.junie/guidelines.md",
+    "**/.continue/rules/*.md",
+    "**/.amazonq/rules/*.md",
+    "**/.windsurf/workflows/*.md",
+    "**/.augment/rules/*.md",
+    "**/.claude/settings.json",
+    "**/.claude/settings.local.json",
+    "**/.mcp.json",
+    "**/.cursor/mcp.json",
+    "**/.vscode/mcp.json",
+    "**/.codex/config.toml",
+    "**/.gemini/settings.json",
+    "**/claude_desktop_config.json",
+    "**/.claude-plugin/plugin.json",
+    "**/hooks/hooks.json",
 ]
 exclude_dirs = [
     ".git",
@@ -67,6 +93,7 @@ trusted_domains = [
     "readthedocs.io",
     "example.com",
     "localhost",
+    "githubcopilot.com",
 ]
 base64_min_len = 120
 disabled_rules = []
@@ -131,3 +158,7 @@ poll_interval_secs = 30
 
 [output]
 webhook_min_severity = "high"
+
+[gui]
+run_on_startup = true
+show_ui_on_startup = true

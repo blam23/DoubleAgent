@@ -56,6 +56,11 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         "an agent config file (settings, hooks, MCP servers) rather than prose",
     ),
     (
+        "always_apply",
+        Ty::Bool,
+        "front matter applies the file to every request (alwaysApply, applyTo \"**\", ...)",
+    ),
+    (
         "is_local_file",
         Ty::Bool,
         "a personal, normally untracked file such as CLAUDE.local.md or settings.local.json",
@@ -104,6 +109,8 @@ pub struct Subject<'a> {
     pub cfg: &'a ProvenanceConfig,
     pub file_name: &'a str,
     pub is_agent_config: bool,
+    /// Front matter makes the file apply to every request.
+    pub always_apply: bool,
     pub content: u32,
     pub findings: &'a [Finding],
     /// Parent instruction files, nearest first.
@@ -160,6 +167,7 @@ impl Facts {
             ("changes_7d", Value::Int(s.changes_7d as i64)),
             ("file_name", Value::Str(s.file_name.to_string())),
             ("is_agent_config", Value::Bool(s.is_agent_config)),
+            ("always_apply", Value::Bool(s.always_apply)),
             ("is_local_file", Value::Bool(s.file_name.to_lowercase().contains(".local."))),
             ("is_override_file", Value::Bool(is_override_file)),
             ("has_siblings", Value::Bool(has_siblings)),
@@ -377,6 +385,7 @@ mod tests {
             cfg: &cfg,
             file_name: name,
             is_agent_config: false,
+            always_apply: false,
             content,
             findings: &[],
             parents,
@@ -405,6 +414,7 @@ mod tests {
             cfg: &cfg,
             file_name: "AGENTS.md",
             is_agent_config: false,
+            always_apply: false,
             content: 0,
             findings: &[],
             parents: &[],
@@ -474,6 +484,7 @@ mod tests {
             cfg: &cfg,
             file_name: "AGENTS.md",
             is_agent_config: false,
+            always_apply: false,
             content: 0,
             findings: &[],
             parents: &[],

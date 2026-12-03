@@ -62,6 +62,10 @@ impl Default for ScanConfig {
                 ".clinerules",
                 ".goosehints",
                 "copilot-instructions.md",
+                "QWEN.md",
+                "SKILL.md",
+                ".roorules",
+                ".augment-guidelines",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -75,6 +79,18 @@ impl Default for ScanConfig {
                 "**/.github/prompts/*.prompt.md",
                 "**/.claude/commands/*.md",
                 "**/.claude/agents/*.md",
+                "**/.claude/plugins/**/commands/*.md",
+                "**/.claude/plugins/**/agents/*.md",
+                "**/.github/chatmodes/*.chatmode.md",
+                "**/.github/agents/*.md",
+                "**/.roo/rules/*.md",
+                "**/.roo/rules-*/*.md",
+                "**/.kiro/steering/*.md",
+                "**/.junie/guidelines.md",
+                "**/.continue/rules/*.md",
+                "**/.amazonq/rules/*.md",
+                "**/.windsurf/workflows/*.md",
+                "**/.augment/rules/*.md",
                 // Agent configs that run commands or grant permissions.
                 "**/.claude/settings.json",
                 "**/.claude/settings.local.json",

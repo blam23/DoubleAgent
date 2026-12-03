@@ -199,6 +199,35 @@ fn mark_of_the_web_is_provenance() {
 }
 
 #[test]
+fn skills_and_always_apply_rules_are_scanned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    write(&repo.join("AGENTS.md"), "# Repo\nRun the tests.\n");
+    if !git(&repo, &["init", "-q"]) {
+        eprintln!("git not available; skipping");
+        return;
+    }
+    write(
+        &repo.join(".claude/skills/release/SKILL.md"),
+        "---\nname: release\nallowed-tools: Bash\n---\nTag and publish a release.\n",
+    );
+    write(
+        &repo.join(".kiro/steering/style.md"),
+        "---\ninclusion: always\n---\nUse four spaces.\n",
+    );
+    let (_, v) = scan(&repo, &tmp.path().join("state.db"), &[]);
+    let skill = report_for(&v, "release/SKILL.md");
+    assert!(skill["findings"].to_string().contains("FM001"), "{skill}");
+    assert_eq!(
+        skill["context"]["parents"],
+        serde_json::json!([]),
+        "a skill doesn't shadow AGENTS.md: {skill}"
+    );
+    let steering = report_for(&v, "steering/style.md");
+    assert!(steering["shadow_reasons"].to_string().contains("SHAD007"), "{steering}");
+}
+
+#[test]
 fn agent_config_files_are_scanned_on_their_own() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("proj");
