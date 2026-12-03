@@ -79,6 +79,8 @@ struct DoubleAgentApp {
     monitor_alive: bool,
     unread: bool,
     visible: bool,
+    /// Started hidden off-screen: centre the window the first time it is shown.
+    offscreen: bool,
     allow_exit: bool,
     monitor: Monitor,
     tray: Option<TrayHandle>,
@@ -156,6 +158,10 @@ impl DoubleAgentApp {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.visible = true;
+        if std::mem::take(&mut self.offscreen) {
+            let centre = egui::ViewportCommand::center_on_screen(ctx);
+            ctx.send_viewport_cmd(centre.unwrap_or(egui::ViewportCommand::OuterPosition([80.0, 80.0].into())));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -240,6 +246,12 @@ impl eframe::App for DoubleAgentApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.visible = false;
+        }
+        // eframe shows the window after its first painted frame whatever `with_visible` said,
+        // and applies viewport commands after that, so hide it again while starting up.
+        if !self.visible && ctx.cumulative_frame_nr() < 3 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         self.show(ui, &ctx);
@@ -385,6 +397,10 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     let mut options = options;
+    if !cfg.gui.show_ui_on_startup {
+        // eframe shows the window for its first frame regardless; keep that frame off-screen.
+        options.viewport = options.viewport.with_position([-30000.0, -30000.0]);
+    }
     if let Ok(icon) = icon::window() {
         options.viewport = options.viewport.with_icon(Arc::new(egui::IconData {
             rgba: icon.pixels,
@@ -416,6 +432,7 @@ fn main() -> Result<()> {
                 monitor_alive: true,
                 unread: false,
                 visible: show_on_start,
+                offscreen: !show_on_start,
                 allow_exit: false,
                 monitor,
                 tray,
