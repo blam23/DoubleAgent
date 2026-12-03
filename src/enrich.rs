@@ -155,6 +155,7 @@ impl<'a> Enricher<'a> {
                     .filter(|e| e.file_type().map(|t| t.is_file() || t.is_symlink()).unwrap_or(false))
                     .filter(|e| self.matcher.is_candidate_name(&e.file_name().to_string_lossy()))
                     .map(|e| e.path())
+                    .filter(|p| !crate::analyzer::is_agent_config(p))
                     .collect()
             })
             .unwrap_or_default();
@@ -211,8 +212,14 @@ impl<'a> Enricher<'a> {
         // Parent chain: instruction files in ancestor folders up to the git root
         // (or the filesystem root when the file isn't in a repo). A file at the repo
         // root has none: folders above it belong to another project.
+        // Agent configs (settings, MCP lists) neither override nor are overridden by prose files.
         let stop = ctx.git_root.clone();
-        let mut cur = if stop.as_deref() == Some(dir) { None } else { dir.parent() };
+        let config = crate::analyzer::is_agent_config(path);
+        let mut cur = if config || stop.as_deref() == Some(dir) {
+            None
+        } else {
+            dir.parent()
+        };
         while let Some(d) = cur {
             for p in self.instruction_files_in(d) {
                 ctx.parents.push(p);
@@ -222,7 +229,9 @@ impl<'a> Enricher<'a> {
             }
             cur = d.parent();
         }
-        ctx.siblings = self.instruction_files_in(dir).into_iter().filter(|p| p != path).collect();
+        if !config {
+            ctx.siblings = self.instruction_files_in(dir).into_iter().filter(|p| p != path).collect();
+        }
         ctx
     }
 }

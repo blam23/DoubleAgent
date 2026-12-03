@@ -105,7 +105,7 @@ impl<'a> Engine<'a> {
         let ReadOutcome::Read(fd) = scanner::read_candidate(path, &self.cfg.scan).ok()? else {
             return None;
         };
-        let st = self.analyzer.analyze(&fd.text);
+        let st = self.analyzer.analyze_path(path, &fd.text);
         let ctx = enricher.enrich(&fd);
         let trusted = ctx.git_tracked == Some(true) || allow.pin(path).map(|r| r.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
         Some(ParentInfo {
@@ -141,7 +141,7 @@ impl<'a> Engine<'a> {
         fd.sha256 = hex::encode(Sha256::digest(kept));
         fd.size = bytes.len() as u64;
 
-        let stat = self.analyzer.analyze(&fd.text);
+        let stat = self.analyzer.analyze_path(path, &fd.text);
         let ctx = enricher.enrich(&fd);
         let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(&enricher, &allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
@@ -167,6 +167,7 @@ impl<'a> Engine<'a> {
             ctx: &ctx,
             cfg: &self.cfg.provenance,
             file_name: &name,
+            is_agent_config: crate::analyzer::is_agent_config(path),
             content: stat.score,
             findings: &stat.findings,
             parents: &parent_refs,
@@ -254,7 +255,7 @@ impl<'a> Engine<'a> {
                         for p in ch {
                             match scanner::read_candidate(p, scan_cfg) {
                                 Ok(ReadOutcome::Read(fd)) => {
-                                    let stat = analyzer.analyze(&fd.text);
+                                    let stat = analyzer.analyze_path(p, &fd.text);
                                     let ctx = enricher.enrich(&fd);
                                     a.push(Analyzed { fd, stat, ctx });
                                 }
@@ -344,6 +345,7 @@ impl<'a> Engine<'a> {
                 ctx: &a.ctx,
                 cfg: &self.cfg.provenance,
                 file_name: &name,
+                is_agent_config: crate::analyzer::is_agent_config(&a.fd.path),
                 content: a.stat.score,
                 findings: &a.stat.findings,
                 parents: &parents,

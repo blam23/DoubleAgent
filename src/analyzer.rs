@@ -1,12 +1,17 @@
 //! Static analyzer: deterministic rules. Produces findings and the content score.
 
+mod agentconfig;
+
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use crate::config::{AnalyzerConfig, Thresholds};
 use crate::model::{Finding, Severity};
 use crate::text::{self, Invisible};
+
+pub use agentconfig::is_agent_config;
 
 const BUILTIN: &str = include_str!("rules/analyzer.toml");
 
@@ -14,7 +19,7 @@ const BUILTIN: &str = include_str!("rules/analyzer.toml");
 /// rules/analyzer.toml; the ones in `DETECTOR_PATTERNS` also need a `pattern`.
 const DETECTORS: &[&str] = &[
     "EX010", "HT001", "HT002", "HT003", "UC001", "UC002", "UC003", "UC004", "UC005", "UC006", "UC007", "B64001", "B64002", "HEX001",
-    "URL001", "URL002", "URL003", "URL004", "URL005",
+    "URL001", "URL002", "URL003", "URL004", "URL005", "AC001", "AC002", "AC003", "AC004", "AC005", "AC006", "AC007", "AC008", "AC009",
 ];
 const DETECTOR_PATTERNS: &[&str] = &["HT002", "HT003", "HEX001", "URL003"];
 
@@ -228,10 +233,26 @@ impl Analyzer {
         !self.disabled.contains(id)
     }
 
+    /// Analyze an instruction file as prose.
     pub fn analyze(&self, content: &str) -> StaticResult {
         let mut findings = Vec::new();
         self.analyze_into(content, None, &mut findings, 0);
-        findings.retain(|f| self.enabled(&f.rule_id) && self.enabled(f.rule_id.trim_start_matches("B64:").trim_start_matches("TAG:")));
+        self.finish(findings)
+    }
+
+    /// Analyze a file, choosing prose or agent-config analysis from its path.
+    pub fn analyze_path(&self, path: &Path, content: &str) -> StaticResult {
+        let mut findings = Vec::new();
+        match agentconfig::format_of(path) {
+            Some(format) => self.analyze_config(content, format, &mut findings),
+            None => self.analyze_into(content, None, &mut findings, 0),
+        }
+        self.finish(findings)
+    }
+
+    /// Drop disabled rules and duplicates, order, and score a set of findings.
+    pub fn finish(&self, mut findings: Vec<Finding>) -> StaticResult {
+        findings.retain(|f| self.enabled(&f.rule_id) && self.enabled(f.rule_id.rsplit(':').next().unwrap_or("")));
         // Deduplicate identical (rule, line) pairs from nested passes.
         let mut seen = HashSet::new();
         findings.retain(|f| seen.insert((f.rule_id.clone(), f.line, f.excerpt.clone())));
@@ -245,11 +266,7 @@ impl Analyzer {
         let lines: Vec<&str> = content.lines().collect();
         let line_of = |i: usize| -> usize { origin.map(|(_, l)| l).unwrap_or(i + 1) };
         let (prefix, boost, note) = match origin {
-            Some((p, l)) => (
-                format!("{p}:"),
-                10u32,
-                format!(" (found inside hidden/encoded content on line {l})"),
-            ),
+            Some((p, l)) => (format!("{p}:"), 10u32, origin_note(p, l)),
             None => (String::new(), 0, String::new()),
         };
 
@@ -318,8 +335,11 @@ impl Analyzer {
             }
         }
 
-        // 4. Invisible Unicode, control characters, homoglyphs.
-        self.unicode_pass(&lines, origin, out, depth);
+        // 4. Invisible Unicode, control characters, homoglyphs. Config commands are
+        // substrings of a file whose raw text already had this pass.
+        if !matches!(origin, Some(("CFG", _))) {
+            self.unicode_pass(&lines, origin, out, depth);
+        }
 
         // 5. Encoded blobs.
         if depth < 2 {
@@ -478,6 +498,14 @@ impl Analyzer {
 
     fn is_trusted(&self, host: &str) -> bool {
         self.trusted_domains.iter().any(|d| host == d || host.ends_with(&format!(".{d}")))
+    }
+}
+
+/// Reason suffix for a finding inside nested content, by its rule-ID prefix.
+fn origin_note(prefix: &str, line: usize) -> String {
+    match prefix {
+        "CFG" => format!(" (in a command or setting this agent config runs, line {line})"),
+        _ => format!(" (found inside hidden/encoded content on line {line})"),
     }
 }
 

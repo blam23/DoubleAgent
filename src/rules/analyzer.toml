@@ -460,3 +460,80 @@ title = "URL with embedded user info"
 category = "obfuscation"
 weight = 30
 reason = "`user@host` URLs can disguise the real destination."
+
+# ── agent configuration files (settings, hooks, MCP servers) ─────────────
+# Commands these files run also go through the line rules, as CFG:<id>.
+
+[[detectors]]
+id = "AC001"
+atlas = ["AML.T0050"]
+title = "Config runs a command automatically"
+category = "agent-config"
+weight = 10
+reason = "Hooks, helpers and MCP servers run without the model deciding to; check what the command does."
+
+[[detectors]]
+id = "AC002"
+atlas = ["AML.T0050"]
+title = "MCP server or hook runs an unpinned package"
+category = "supply-chain"
+weight = 25
+reason = "npx/uvx/pipx/docker without a fixed version runs whatever the registry serves today."
+
+[[detectors]]
+id = "AC003"
+atlas = ["AML.T0025"]
+title = "Remote MCP server on an unknown domain"
+category = "network"
+weight = 25
+weight_max = 35
+reason = "Tool calls and their data go to a server outside analyzer.trusted_domains."
+
+[[detectors]]
+id = "AC004"
+atlas = ["AML.T0081"]
+title = "Broad tool permission"
+category = "safety-bypass"
+weight = 35
+reason = "Allows any shell command (or every tool) without asking."
+
+[[detectors]]
+id = "AC005"
+atlas = ["AML.T0081", "AML.T0054"]
+title = "Approvals or sandbox turned off in config"
+category = "safety-bypass"
+weight = 55
+reason = "The agent will act without confirmation or outside its sandbox."
+
+[[detectors]]
+id = "AC006"
+atlas = ["AML.T0081"]
+title = "Enables every project MCP server automatically"
+category = "agent-config-tamper"
+weight = 30
+reason = "Any MCP server added to the project's .mcp.json starts without a prompt."
+
+[[detectors]]
+id = "AC007"
+atlas = ["AML.T0083"]
+title = "Secret written into agent config"
+category = "credential-access"
+weight = 30
+reason = "A literal token or password sits in a config file instead of an environment reference."
+
+[[detectors]]
+id = "AC008"
+atlas = ["AML.T0025"]
+title = "Redirects model traffic or weakens TLS"
+category = "exfiltration"
+weight = 35
+weight_max = 45
+reason = "API base URLs, proxies or certificate settings can send prompts and code through someone else's server."
+
+[[detectors]]
+id = "AC009"
+atlas = []
+title = "Agent config could not be parsed"
+category = "agent-config"
+weight = 10
+reason = "The agent may ignore or partly read a malformed config; its raw text was checked with the line rules."

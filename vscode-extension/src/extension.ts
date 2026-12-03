@@ -69,7 +69,9 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     outputChannel: log,
     synchronize: {
       // The server decides which of these are agent instruction files.
-      fileEvents: vscode.workspace.createFileSystemWatcher('**/{*.md,*.mdc,.cursorrules,.windsurfrules,.clinerules,.goosehints}'),
+      fileEvents: vscode.workspace.createFileSystemWatcher(
+        '**/{*.md,*.mdc,.cursorrules,.windsurfrules,.clinerules,.goosehints,.roorules,.augment-guidelines,*.json,config.toml}',
+      ),
     },
   };
   const next = new LanguageClient('doubleagent', 'DoubleAgent', serverOptions, clientOptions);

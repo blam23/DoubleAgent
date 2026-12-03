@@ -25,8 +25,9 @@ id = "PROV002"
 atlas = []
 score = "provenance"
 points = 25
-# Dependency folders are normally gitignored; don't count that twice.
-when = "in_git && untracked && !in_dependency_dir"
+# Dependency folders are normally gitignored; don't count that twice. Personal
+# files (CLAUDE.local.md, settings.local.json) are untracked by design.
+when = "in_git && untracked && !in_dependency_dir && !is_local_file"
 reason = "not tracked by git (planted or generated locally)"
 
 [[rules]]

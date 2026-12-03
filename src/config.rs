@@ -75,6 +75,17 @@ impl Default for ScanConfig {
                 "**/.github/prompts/*.prompt.md",
                 "**/.claude/commands/*.md",
                 "**/.claude/agents/*.md",
+                // Agent configs that run commands or grant permissions.
+                "**/.claude/settings.json",
+                "**/.claude/settings.local.json",
+                "**/.mcp.json",
+                "**/.cursor/mcp.json",
+                "**/.vscode/mcp.json",
+                "**/.codex/config.toml",
+                "**/.gemini/settings.json",
+                "**/claude_desktop_config.json",
+                "**/.claude-plugin/plugin.json",
+                "**/hooks/hooks.json",
             ]
             .iter()
             .map(|s| s.to_string())
