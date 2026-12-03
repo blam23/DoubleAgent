@@ -131,8 +131,24 @@ id = "PROV015"
 atlas = []
 score = "provenance"
 points = 50
-when = "location == \"downloads\" && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
-reason = "in downloads and has high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
+reason = "downloaded, and has high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+
+[[rules]]
+id = "PROV016"
+atlas = []
+score = "provenance"
+points = 15
+when = "dirty"
+reason = "tracked by git but changed since the last commit (unreviewed edit)"
+
+[[rules]]
+id = "PROV017"
+atlas = []
+score = "provenance"
+points = 35
+when = "from_internet"
+reason = "marked by the OS as downloaded from the internet {downloaded_from}"
 
 # ── Shadow: overriding other instruction files ────────────────────────────
 

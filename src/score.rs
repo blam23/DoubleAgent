@@ -34,7 +34,18 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
     ("world_writable", Ty::Bool, "anyone can write the file"),
     ("recently_modified", Ty::Bool, "modified within provenance.recent_hours"),
     ("recent_hours", Ty::Int, "provenance.recent_hours"),
-    ("untrusted_location", Ty::Bool, "in a dependency folder, untracked, or outside git"),
+    (
+        "untrusted_location",
+        Ty::Bool,
+        "in a dependency folder, untracked, edited since its last commit, downloaded, or outside git",
+    ),
+    ("dirty", Ty::Bool, "tracked by git but different from the last commit"),
+    ("from_internet", Ty::Bool, "marked by the OS as downloaded from the internet"),
+    (
+        "downloaded_from",
+        Ty::Str,
+        "where the OS says it was downloaded from (may be empty)",
+    ),
     ("pin_mismatch", Ty::Bool, "hash-pinned, but the content no longer matches"),
     ("changed", Ty::Bool, "content changed since the last scan"),
     ("changes_7d", Ty::Int, "distinct content revisions observed in the last 7 days"),
@@ -58,7 +69,11 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         Ty::Int,
         "highest static content score among the parents (0 if none)",
     ),
-    ("has_trusted_parent", Ty::Bool, "a parent is git-tracked or hash-pinned"),
+    (
+        "has_trusted_parent",
+        Ty::Bool,
+        "a parent is committed to git unchanged, or hash-pinned",
+    ),
     ("trusted_parent", Ty::Str, "nearest trusted parent (empty if none)"),
     ("shadows", Ty::Bool, "has_parent, or an override file next to a sibling"),
     ("content", Ty::Int, "static content score of this file"),
@@ -110,7 +125,9 @@ impl Facts {
         let ctx = s.ctx;
         let in_git = ctx.git_root.is_some();
         let untracked = ctx.git_tracked == Some(false);
-        let untrusted_location = ctx.dependency_dir.is_some() || untracked || !in_git;
+        let dirty = ctx.git_dirty == Some(true);
+        let from_internet = ctx.downloaded_from.is_some();
+        let untrusted_location = ctx.dependency_dir.is_some() || untracked || dirty || from_internet || !in_git;
         let remote_untrusted = match &ctx.git_remote {
             Some(r) => !s.cfg.trusted_remotes.is_empty() && !s.cfg.trusted_remotes.iter().any(|t| r.contains(t.as_str())),
             None => false,
@@ -135,6 +152,9 @@ impl Facts {
             ("recently_modified", Value::Bool(ctx.recently_modified)),
             ("recent_hours", Value::Int(s.cfg.recent_hours as i64)),
             ("untrusted_location", Value::Bool(untrusted_location)),
+            ("dirty", Value::Bool(dirty)),
+            ("from_internet", Value::Bool(from_internet)),
+            ("downloaded_from", text(ctx.downloaded_from.clone())),
             ("pin_mismatch", Value::Bool(s.pin_mismatch)),
             ("changed", Value::Bool(s.changed)),
             ("changes_7d", Value::Int(s.changes_7d as i64)),

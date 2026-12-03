@@ -107,7 +107,8 @@ impl<'a> Engine<'a> {
         };
         let st = self.analyzer.analyze_path(path, &fd.text);
         let ctx = enricher.enrich(&fd);
-        let trusted = ctx.git_tracked == Some(true) || allow.pin(path).map(|r| r.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
+        let trusted = (ctx.git_tracked == Some(true) && ctx.git_dirty != Some(true))
+            || allow.pin(path).map(|r| r.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
         Some(ParentInfo {
             path: path.display().to_string(),
             content_score: st.score,
@@ -282,7 +283,7 @@ impl<'a> Engine<'a> {
         // 2. Parent information for shadow scoring.
         let mut parent_cache: HashMap<PathBuf, ParentInfo> = HashMap::new();
         for a in &analyzed {
-            let trusted = a.ctx.git_tracked == Some(true)
+            let trusted = (a.ctx.git_tracked == Some(true) && a.ctx.git_dirty != Some(true))
                 || allow
                     .pin(&a.fd.path)
                     .map(|p| p.sha256.as_deref() == Some(&a.fd.sha256))

@@ -5,6 +5,8 @@
 //! config such as `core.fsmonitor` can execute programs. Every git call disables
 //! fsmonitor, hooks and pagers, and only read-only plumbing commands are used.
 
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -68,18 +70,87 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
-/// Some tools leave a clone with an empty or stale index, so `ls-files` can miss a
-/// committed file. Count it as tracked when its bytes are exactly HEAD's blob.
-/// `--no-filters` keeps repo config from running clean filters on it.
-fn matches_head(root: &Path, rel: &str) -> bool {
-    let Some((true, entry)) = run_git(root, &["ls-tree", "HEAD", "--", rel]) else {
-        return false;
+/// HEAD's blob ID for `rel`, if it is a regular file there.
+fn head_blob(root: &Path, rel: &str) -> Option<String> {
+    let (true, entry) = run_git(root, &["ls-tree", "HEAD", "--", rel])? else {
+        return None;
     };
     let mut f = entry.split_whitespace();
-    let (Some(mode), Some("blob"), Some(id)) = (f.next(), f.next(), f.next()) else {
-        return false;
-    };
-    mode.starts_with("100") && matches!(run_git(root, &["hash-object", "--no-filters", "--", rel]), Some((true, h)) if h == id)
+    match (f.next(), f.next(), f.next()) {
+        (Some(mode), Some("blob"), Some(id)) if mode.starts_with("100") => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// Git blob ID of `bytes`: SHA-1, or SHA-256 for repos that use that object format.
+fn blob_id(bytes: &[u8], sha256: bool) -> String {
+    let header = format!("blob {}\0", bytes.len());
+    if sha256 {
+        hex::encode(Sha256::new().chain_update(&header).chain_update(bytes).finalize())
+    } else {
+        hex::encode(Sha1::new().chain_update(&header).chain_update(bytes).finalize())
+    }
+}
+
+/// Are the analyzed bytes HEAD's copy? Hashed here rather than by `git hash-object`,
+/// so no repo-configured filter runs and the bytes are exactly the ones analyzed.
+/// Also tried with CRLF turned back into LF, for core.autocrlf checkouts.
+/// None when only part of the file was read.
+fn same_as_head(head: &str, fd: &FileData) -> Option<bool> {
+    if fd.truncated {
+        return None;
+    }
+    let sha256 = head.len() == 64;
+    if blob_id(fd.text.as_bytes(), sha256) == head {
+        return Some(true);
+    }
+    let lf = fd.text.replace("\r\n", "\n");
+    Some(lf.len() != fd.text.len() && blob_id(lf.as_bytes(), sha256) == head)
+}
+
+/// Where the OS recorded that the file was downloaded from: the Windows Mark of the
+/// Web (`Zone.Identifier` stream, Internet or Untrusted zone) or the macOS quarantine
+/// attribute. Query strings are dropped from URLs.
+fn downloaded_from(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let text = std::fs::read_to_string(&stream).ok()?;
+        let field = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k).map(|v| v.trim().to_string()));
+        let zone: u32 = field("ZoneId=")?.parse().ok()?;
+        if zone < 3 {
+            return None;
+        }
+        let source = field("HostUrl=")
+            .filter(|u| u != "about:internet")
+            .or_else(|| field("ReferrerUrl="))
+            .map(|u| u.split(['?', '#']).next().unwrap_or("").to_string())
+            .filter(|u| !u.is_empty());
+        Some(source.unwrap_or_else(|| format!("(zone {zone}, no source recorded)")))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        // flags;timestamp;agent;uuid
+        let v = String::from_utf8_lossy(&out.stdout);
+        let agent = v.trim().split(';').nth(2).filter(|a| !a.is_empty()).unwrap_or("unknown app");
+        Some(format!("(quarantined by {agent})"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Strip credentials from a remote URL before it is stored or reported.
@@ -175,11 +246,21 @@ impl<'a> Enricher<'a> {
             if self.git_ok {
                 if let Ok(rel) = path.strip_prefix(&repo.root) {
                     let rel = rel.to_string_lossy().replace('\\', "/");
-                    ctx.git_tracked = run_git(&repo.root, &["ls-files", "--error-unmatch", "--", &rel]).map(|(ok, _)| ok);
-                    if ctx.git_tracked == Some(false) && matches_head(&repo.root, &rel) {
-                        ctx.git_tracked = Some(true);
-                    }
+                    let in_index = run_git(&repo.root, &["ls-files", "--error-unmatch", "--", &rel]).map(|(ok, _)| ok);
+                    let head = head_blob(&repo.root, &rel);
+                    let same = head.as_deref().and_then(|h| same_as_head(h, fd));
+                    // Some tools leave a clone with an empty or stale index, so `ls-files` can
+                    // miss a committed file: count it as tracked when its bytes are HEAD's.
+                    ctx.git_tracked = match in_index {
+                        Some(false) if same == Some(true) => Some(true),
+                        t => t,
+                    };
                     if ctx.git_tracked == Some(true) {
+                        // Staged but never committed, or edited since the last commit.
+                        ctx.git_dirty = match (&head, same) {
+                            (None, _) => Some(true),
+                            (Some(_), s) => s.map(|s| !s),
+                        };
                         ctx.last_commit = run_git(
                             &repo.root,
                             &["log", "-1", "--no-show-signature", "--format=%an <%ae> %cI %h", "--", &rel],
@@ -203,6 +284,7 @@ impl<'a> Enricher<'a> {
 
         ctx.symlink_target = fd.symlink_target.clone();
         ctx.world_writable = fd.world_writable;
+        ctx.downloaded_from = downloaded_from(path);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)

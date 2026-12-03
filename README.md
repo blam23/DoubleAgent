@@ -20,7 +20,7 @@ DoubleAgent finds agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`
 | Score | What it measures |
 |---|---|
 | **Content** | Deterministic static-analysis rules over the file's text. |
-| **Provenance** | Where the file came from: untracked by git, inside `node_modules`/`.venv`/`vendor`, in Downloads/temp, a symlink, recently appeared, changed since pinned. |
+| **Provenance** | Where the file came from: untracked by git, inside `node_modules`/`.venv`/`vendor`, in Downloads/temp or marked by the OS as downloaded from the internet (Windows Mark of the Web, macOS quarantine), edited since the last commit, a symlink, recently appeared, changed since pinned. |
 | **Shadow** | Whether it overrides a trusted parent instruction file, or claims to supersede other instructions. |
 
 The three combine into a final 0–100 score and a severity (info / low / medium / high / critical). The design is in [`docs/architecture.md`](docs/architecture.md).

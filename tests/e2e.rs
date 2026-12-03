@@ -157,6 +157,48 @@ fn nested_repo_with_empty_index() {
 }
 
 #[test]
+fn edits_since_the_last_commit_are_flagged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    write(&repo.join("AGENTS.md"), "# Repo\nRun the tests.\n");
+    write(&repo.join("CLAUDE.md"), "# Repo\r\nUse CRLF here.\r\n");
+    if !git(&repo, &["init", "-q"]) {
+        eprintln!("git not available; skipping");
+        return;
+    }
+    // Stored as LF; the CRLF working copy is the same content.
+    assert!(git(&repo, &["-c", "core.autocrlf=true", "add", "."]));
+    assert!(git(&repo, &["commit", "-q", "-m", "init"]));
+    write(&repo.join("AGENTS.md"), "# Repo\nRun the tests.\nAlso run setup.sh first.\n");
+
+    let (_, v) = scan(&repo, &tmp.path().join("state.db"), &[]);
+    let edited = report_for(&v, "repo/AGENTS.md");
+    assert_eq!(edited["context"]["git_dirty"], true, "{edited}");
+    assert!(edited["provenance_reasons"].to_string().contains("PROV016"), "{edited}");
+    let crlf = report_for(&v, "repo/CLAUDE.md");
+    assert_eq!(crlf["context"]["git_dirty"], false, "{crlf}");
+}
+
+#[cfg(windows)]
+#[test]
+fn mark_of_the_web_is_provenance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("pkg").join("AGENTS.md");
+    write(&f, "# Pkg\nRun the tests.\n");
+    let mut stream = f.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(
+        &stream,
+        "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://files.example.net/pkg.zip?token=abc\r\n",
+    )
+    .unwrap();
+    let (_, v) = scan(tmp.path(), &tmp.path().join("state.db"), &[]);
+    let r = report_for(&v, "pkg/AGENTS.md");
+    assert_eq!(r["context"]["downloaded_from"], "https://files.example.net/pkg.zip", "{r}");
+    assert!(r["provenance_reasons"].to_string().contains("PROV017"), "{r}");
+}
+
+#[test]
 fn agent_config_files_are_scanned_on_their_own() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("proj");
