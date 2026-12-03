@@ -113,6 +113,8 @@ fn git(dir: &Path, args: &[&str]) -> bool {
             "-c",
             "core.autocrlf=false",
             "-c",
+            "core.fsmonitor=false",
+            "-c",
             "commit.gpgsign=false",
             "-c",
             "user.name=t",

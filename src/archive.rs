@@ -56,7 +56,10 @@ pub fn read_entries(path: &Path, cfg: &ScanConfig, matcher: &Matcher) -> Result<
             continue;
         }
         let mut bytes = Vec::new();
-        entry.take(cfg.max_file_size + 1).read_to_end(&mut bytes)?;
+        // A corrupt stream or CRC mismatch drops that entry, not the rest of the archive.
+        if entry.take(cfg.max_file_size.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
         read += bytes.len() as u64;
         if read > MAX_READ_BYTES {
             break;

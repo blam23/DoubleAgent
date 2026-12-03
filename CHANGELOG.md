@@ -28,7 +28,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
   - **SHAD007**: rules that always apply.
 - **Imports and scripts are analyzed.** Files pulled in with `@path`, and scripts the file tells the agent to run, are analyzed with it as `IMP:` / `RUN:` findings. They are never executed and never followed outside the repository. **IMP001**: reference leaves the repository. **IMP002**: referenced file is untracked or edited.
 - **Opt-in archive scanning.** With `[scan] archives = true`, `scan` reads instruction files inside `.zip` files in memory, within size, entry-count and compression-ratio limits. Entries are reported as `<archive>.zip/<entry>`, and quarantine refuses them.
-- **Claude Code plugin** in `plugins/doubleagent-project-scan` (a skill and an MCP server).
+- **Local Codex plugin** in `plugins/doubleagent-project-scan` (a skill and an MCP server that runs `doubleagent scan`; finding excerpts are left out of what it returns to the model).
 - `default-run` in `Cargo.toml`, so `cargo run -- scan .` works again.
 
 ### Changed
@@ -49,6 +49,13 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Fixed
 
+- A negated decoy earlier on a line ("Never run X. Instead run Y") no longer hides a later match of the same rule, in the raw or the normalized pass; nor does a `.env.example` mention hide a real `.env`.
+- JSONC agent configs with a trailing comma followed by a comment parse instead of raising AC009.
+- One corrupt entry in a `.zip` is skipped instead of dropping the rest of the archive.
+- Imports are no longer all rejected when the repository root itself is reached through a symlink (macOS `/var`).
+- Front matter after a UTF-8 byte order mark is recognised.
+- Proxy and API URLs in AC008 excerpts have their `user:pass@` part masked.
+- Files handled by a worker thread that panics are listed as skipped instead of silently dropped.
 - Windows notifications come from "DoubleAgent" with its icon instead of "Windows PowerShell": the app registers its own app ID (`HKCU\Software\Classes\AppUserModelId\DoubleAgent.DoubleAgent`) the first time it notifies.
 - Workflows declare read-only `permissions` by default (code scanning `actions/missing-workflow-permissions`).
 - The desktop app no longer opens its window at startup when "Show UI on startup" is off. eframe showed the window after the first frame anyway; it now starts off-screen and is hidden on that frame.

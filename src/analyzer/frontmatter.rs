@@ -19,7 +19,8 @@ pub struct Field {
 pub fn fields(content: &str) -> Vec<Field> {
     let mut lines = content.lines().enumerate();
     match lines.next() {
-        Some((_, l)) if l.trim_end() == "---" => {}
+        // Editors on Windows may save a UTF-8 byte order mark before the opening fence.
+        Some((_, l)) if l.trim_start_matches('\u{FEFF}').trim_end() == "---" => {}
         _ => return vec![],
     }
     let mut out: Vec<Field> = Vec::new();
@@ -142,6 +143,7 @@ mod tests {
     fn always_apply_forms() {
         for doc in [
             "---\nalwaysApply: true\n---\n",
+            "\u{FEFF}---\nalwaysApply: true\n---\n",
             "---\napplyTo: \"**\"\n---\n",
             "---\ninclusion: always\n---\n",
             "---\ntrigger: always_on\n---\n",

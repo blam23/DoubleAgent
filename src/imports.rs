@@ -105,11 +105,12 @@ fn resolve(dir: &Path, raw: &str, project: &Path, home: Option<&Path>) -> Option
 fn via_symlink(bound: &Path, target: &Path) -> bool {
     let mut p = target;
     loop {
-        if std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
-            return true;
-        }
+        // `bound` itself may be a symlink (macOS /var -> /private/var); only what lies below it counts.
         if p == bound {
             return false;
+        }
+        if std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+            return true;
         }
         match p.parent() {
             Some(parent) if parent.starts_with(bound) => p = parent,

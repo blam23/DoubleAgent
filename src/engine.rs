@@ -297,7 +297,7 @@ impl<'a> Engine<'a> {
                 .chunks(chunk)
                 .map(|ch| {
                     let enricher = &enricher;
-                    s.spawn(move || {
+                    let handle = s.spawn(move || {
                         let mut a = Vec::new();
                         let mut sk = Vec::new();
                         for p in ch {
@@ -329,13 +329,21 @@ impl<'a> Engine<'a> {
                             }
                         }
                         (a, sk)
-                    })
+                    });
+                    (ch, handle)
                 })
                 .collect();
-            for h in handles {
-                if let Ok((a, sk)) = h.join() {
-                    analyzed.extend(a);
-                    out.skipped.extend(sk);
+            for (ch, h) in handles {
+                match h.join() {
+                    Ok((a, sk)) => {
+                        analyzed.extend(a);
+                        out.skipped.extend(sk);
+                    }
+                    // A panic would otherwise drop these files without a word: list them as skipped.
+                    Err(_) => out.skipped.extend(ch.iter().map(|p| Skipped {
+                        path: p.clone(),
+                        reason: "internal error while analyzing (worker panicked)".into(),
+                    })),
                 }
             }
         });

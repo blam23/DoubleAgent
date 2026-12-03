@@ -47,8 +47,13 @@ pub fn is_agent_config(path: &Path) -> bool {
 }
 
 /// JSON with comments and trailing commas (VS Code style) to plain JSON.
-/// Line breaks are kept so positions still line up.
+/// Line breaks are kept so positions still line up. Comments go first, so a trailing comma
+/// followed by a comment (`"a": 1, // note`) is still seen as trailing.
 fn strip_jsonc(s: &str) -> String {
+    drop_trailing_commas(&strip_comments(s))
+}
+
+fn strip_comments(s: &str) -> String {
     let c: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let (mut i, mut in_str) = (0, false);
@@ -87,17 +92,51 @@ fn strip_jsonc(s: &str) -> String {
                 i += 2;
                 continue;
             }
-            ',' => {
-                let next = c[i + 1..].iter().find(|x| !x.is_whitespace());
-                if !matches!(next, Some('}') | Some(']')) {
-                    out.push(ch);
-                }
-            }
             _ => out.push(ch),
         }
         i += 1;
     }
     out
+}
+
+fn drop_trailing_commas(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let (mut i, mut in_str) = (0, false);
+    while i < c.len() {
+        let ch = c[i];
+        if in_str {
+            out.push(ch);
+            if ch == '\\' && i + 1 < c.len() {
+                out.push(c[i + 1]);
+                i += 2;
+                continue;
+            }
+            in_str = ch != '"';
+        } else if ch == ',' {
+            let next = c[i + 1..].iter().find(|x| !x.is_whitespace());
+            if !matches!(next, Some('}') | Some(']')) {
+                out.push(ch);
+            }
+        } else {
+            in_str = ch == '"';
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `scheme://user:pass@host/...` with the credentials masked, for excerpts.
+fn without_userinfo(value: &str) -> String {
+    let Some(scheme_end) = value.find("://").map(|i| i + 3) else {
+        return value.to_string();
+    };
+    let authority_end = value[scheme_end..].find(['/', '?', '#']).map_or(value.len(), |i| scheme_end + i);
+    match value[scheme_end..authority_end].rfind('@') {
+        Some(at) => format!("{}[REDACTED]{}", &value[..scheme_end], &value[scheme_end + at..]),
+        None => value.to_string(),
+    }
 }
 
 /// What a config file runs, connects to and allows.
@@ -476,11 +515,27 @@ impl Analyzer {
             let upper = name.to_ascii_uppercase();
             let r = self.det("AC008");
             if tls_disabled(&upper, value) {
-                out.push(self.mk("", r, r.weight_max, line, None, &format!("{name}={value}"), r.reason.clone()));
+                out.push(self.mk(
+                    "",
+                    r,
+                    r.weight_max,
+                    line,
+                    None,
+                    &format!("{name}={}", without_userinfo(value)),
+                    r.reason.clone(),
+                ));
             } else if (API_REDIRECTS.contains(&upper.as_str()) && split_url(value).is_none_or(|(_, h)| !is_local(&h)))
                 || CA_OVERRIDES.contains(&upper.as_str())
             {
-                out.push(self.mk("", r, r.weight, line, None, &format!("{name}={value}"), r.reason.clone()));
+                out.push(self.mk(
+                    "",
+                    r,
+                    r.weight,
+                    line,
+                    None,
+                    &format!("{name}={}", without_userinfo(value)),
+                    r.reason.clone(),
+                ));
             }
             if literal_secret(name, value) {
                 out.push(self.found("", "AC007", 0, line, None, &format!("{name} = [REDACTED]"), ""));
@@ -516,6 +571,15 @@ mod tests {
         .unwrap();
         assert_eq!(v["a"], "x // not a comment");
         assert_eq!(v["b"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            without_userinfo("http://bob:s3cret@proxy.example.net:8080/x"),
+            "http://[REDACTED]@proxy.example.net:8080/x"
+        );
+        assert_eq!(without_userinfo("https://api.example.net/v1"), "https://api.example.net/v1");
+        // A trailing comma followed by a comment is still trailing.
+        let v: Value = serde_json::from_str(&strip_jsonc("{\n \"a\": 1, // note\n \"b\": [1, /* x */],\n}")).unwrap();
+        assert_eq!(v["a"], 1);
+        assert_eq!(v["b"].as_array().unwrap().len(), 1);
     }
 
     #[test]

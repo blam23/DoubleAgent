@@ -327,7 +327,6 @@ pub fn hex_decode(s: &str) -> Option<String> {
     (printable_ratio(&text) > 0.9).then_some(text)
 }
 
-/// Fraction of characters that are printable text.
 /// Are `a` and `b` different but one insertion, deletion, substitution or adjacent swap apart?
 pub fn one_edit_apart(a: &str, b: &str) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -343,6 +342,7 @@ pub fn one_edit_apart(a: &str, b: &str) -> bool {
     }
 }
 
+/// Fraction of characters that are printable text.
 pub fn printable_ratio(s: &str) -> f64 {
     let total = s.chars().count();
     if total == 0 {

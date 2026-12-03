@@ -4,7 +4,15 @@ import readline from "node:readline";
 
 const MAX_OUTPUT = 32 * 1024 * 1024;
 const MAX_RUNTIME_MS = 10 * 60 * 1000;
-let input = "";
+
+// Finding excerpts quote the scanned files, which may be written to steer the model reading
+// this tool's result. Report rule IDs, lines and reasons only.
+function withoutExcerpts(scan) {
+  for (const report of scan?.reports ?? []) {
+    for (const finding of report.findings ?? []) delete finding.excerpt;
+  }
+  return scan;
+}
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -54,7 +62,7 @@ async function scanDirectory(directory) {
   if (stdout.length > MAX_OUTPUT) throw new Error("DoubleAgent output exceeded the 32 MiB safety limit");
   if (code !== 0) throw new Error(stderr.trim() || `DoubleAgent exited with code ${code}`);
   try {
-    return JSON.stringify(JSON.parse(stdout), null, 2);
+    return JSON.stringify(withoutExcerpts(JSON.parse(stdout)), null, 2);
   } catch {
     throw new Error(`DoubleAgent returned invalid JSON. ${stderr.trim()}`.trim());
   }
@@ -116,9 +124,9 @@ async function handle(message) {
 
 const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on("line", line => {
-  input = line;
+  if (line.trim() === "") return;
   try {
-    const message = JSON.parse(input);
+    const message = JSON.parse(line);
     void handle(message).catch(error => {
       if (message.id !== undefined) send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: String(error) } });
     });
