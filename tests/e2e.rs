@@ -104,7 +104,16 @@ fn git(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+        ])
         .args(args)
         .output()
         .map(|o| o.status.success())
@@ -137,7 +146,12 @@ fn nested_repo_with_empty_index() {
     assert_eq!(root["scores"]["shadow"], 0);
 
     let sub = report_for(&v, "repo/sub/AGENTS.md");
-    let parents: Vec<&str> = sub["context"]["parents"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+    let parents: Vec<&str> = sub["context"]["parents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
     assert_eq!(parents.len(), 1, "{parents:?}");
     assert!(parents[0].replace('\\', "/").ends_with("repo/AGENTS.md"));
 }
