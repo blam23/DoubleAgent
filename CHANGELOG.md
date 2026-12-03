@@ -44,6 +44,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **EX010** needs a real transfer command near the credential reference. `.env.example`, `.sample`, `.template` and `.dist` files are not EX002 hits.
 - **Line wraps and globs.** A `NORM:` hit that only spans an ordinary line wrap gets the rule's own weight (the +15 is kept for real disguises), and glob paths keep their stars when normalized.
 - **Config saving.** The GUI saves only settings that differ from the defaults, and old saved default lists are upgraded on load.
+- **VS Code extension releases** publish with Marketplace Trusted Publishing (GitHub OIDC, `vsce publish --oidc`, vsce 4.1) instead of a stored personal access token.
 - **Default dependency folders** now include `.xmake`, `.conan2`, `vcpkg_installed` and `_deps`.
 
 ### Fixed

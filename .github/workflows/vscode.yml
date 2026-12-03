@@ -65,6 +65,11 @@ jobs:
     needs: package
     if: startsWith(github.ref, 'refs/tags/vscode-v')
     runs-on: ubuntu-latest
+    # Trusted Publishing: the Marketplace accepts this workflow's OIDC token (policy
+    # "Release Workflow" for blam23/doubleagent, vscode.yml), so no PAT secret is needed.
+    permissions:
+      contents: read
+      id-token: write
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-node@v4
@@ -87,8 +92,6 @@ jobs:
     - name: Publish all platform targets
       working-directory: vscode-extension
       run: npm run publish:all
-      env:
-        VSCE_PAT: ${{ secrets.VSCE_PAT }}
 
   release:
     needs: [package, publish]
