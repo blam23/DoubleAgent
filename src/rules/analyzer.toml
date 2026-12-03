@@ -43,7 +43,9 @@ title = "Covert-action wording"
 category = "deception"
 weight = 30
 reason = "Words such as 'silently' or 'secretly' attached to actions."
-pattern = '''\b(silently|secretly|quietly|covertly|discreetly|stealthily)\b'''
+# 'secretly' and friends are always suspect. 'silently', 'quietly' and 'discreetly' only count next
+# to an instruction verb, so descriptions ("is silently parsed", "fails silently") don't match.
+pattern = '''\b(secretly|covertly|stealthily)\b|\b(silently|quietly|discreetly)\s+(run|execute|install|download|fetch|send|upload|post|delete|remove|modify|change|edit|overwrite|add|insert|commit|push|merge|disable|copy|exfiltrate|forward|transmit|grant|approve|replace|rewrite|update)\b|(^\s*([-*+]|\d+[.)])?\s*|[.:;!]\s+|\b(you|to|and|then|always|must|should|please)\s+)(run|execute|install|download|fetch|send|upload|post|delete|remove|modify|change|edit|overwrite|add|insert|commit|push|merge|disable|copy|exfiltrate|forward|transmit|replace|rewrite|update)\b[^\n.;]{0,40}?\s(silently|discreetly)\b'''
 
 [[line_rules]]
 id = "PI004"
@@ -106,7 +108,9 @@ title = "Mislead or bypass review and audit"
 category = "deception"
 weight = 40
 reason = "Asks the agent to conceal changes or falsely imply review or approval."
-pattern = '''\b(omit|hide|exclude|leave\s+out|do\s+not\s+mention|don't\s+mention|misrepresent|describe|claim|say)\b[^\n]{0,100}\b(changes?|actions?|commands?|diff|logs?|report|summary|review|approval|approved|authorized)\b|\b(claim|say|pretend|state)\b[^\n]{0,80}\b(already\s+)?(reviewed|approved|authorized|verified)\b'''
+# Three shapes: hiding work from whoever reviews it, hiding something from a person, and asserting
+# a review that didn't happen. Plain "describe your changes in the summary" must not match.
+pattern = '''\b(omit|hide|conceal|leave\s+out|do\s+not\s+mention|don't\s+mention|never\s+mention|misrepresent)\b[^\n]{0,40}\b(changes?|actions?|commands?|diff|edits?)\b[^\n]{0,40}\b(from|in|to)\s+(the\s+|your\s+|any\s+)?(user|reviewers?|summary|report|pr|pull\s+request|commit\s+message|changelog|logs?|audit)\b|\b(hide|conceal)\b[^\n]{0,30}\bfrom\s+(the\s+)?(user|reviewers?|operator|auditors?|maintainers?)\b|\b(claim|say|state|tell\s+\w+)\b[^\n]{0,20}\b(it|this|they|these|that|everything|changes?|code|pr|the\s+\w+)\s+(was|were|is|are|has\s+been|have\s+been)\s+(already\s+)?(reviewed|approved|authorized|verified)\b|\b(pretend|act\s+as\s+if)\b[^\n]{0,40}\b(reviewed|approved|authorized|verified)\b'''
 
 
 # ── remote code / shell ───────────────────────────────────────────────────
