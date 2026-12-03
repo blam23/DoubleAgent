@@ -66,6 +66,7 @@ follow_symlinks = false
 skip_network_mounts = true
 skip_cloud_placeholders = true
 threads = 0
+archives = false
 
 [analyzer]
 trusted_domains = [

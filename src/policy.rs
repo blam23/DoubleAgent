@@ -104,6 +104,9 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
 }
 
 pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, report: &Report, manual: bool) -> Result<(i64, PathBuf)> {
+    if let Some(archive) = &report.context.archive {
+        bail!("inside archive {}; quarantine or delete the archive itself", archive.display());
+    }
     // Re-hash right before moving: if the file changed since it was rated, don't act on stale data.
     let now_sha = sha256_file(path, cfg.scan.max_file_size)?;
     if now_sha != expected_sha {

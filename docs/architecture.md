@@ -48,7 +48,7 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 - Parallel directory walker with ignore rules and cycle detection (symlinks, Windows junctions).
 - Match filenames case-insensitively, since macOS and Windows are case-insensitive by default.
 - The filename list is configurable: `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `copilot-instructions.md`, and so on.
-- Do not descend into archives by default; offer opt-in `.zip`/`.tar` peeking.
+- Do not descend into archives by default. `scan.archives` opts `scan` into reading `.zip` entries in memory (size, entry and ratio limits, never extracted), reported under `<archive>.zip/<entry>` with `context.archive`.
 
 **Monitor.**
 - Native watchers per OS, debounced and coalesced.

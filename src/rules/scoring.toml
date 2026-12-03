@@ -167,6 +167,14 @@ points = 15
 when = "appended && new_findings > 0"
 reason = "the new findings arrived in text appended to the end of the file"
 
+[[rules]]
+id = "PROV020"
+atlas = []
+score = "provenance"
+points = 15
+when = "in_archive"
+reason = "packed inside {archive}; whoever unpacks it gets this file"
+
 # ── Shadow: overriding other instruction files ────────────────────────────
 
 [[rules]]

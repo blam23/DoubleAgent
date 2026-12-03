@@ -44,6 +44,8 @@ pub struct ScanConfig {
     pub skip_cloud_placeholders: bool,
     /// Walker threads. 0 = automatic.
     pub threads: usize,
+    /// `scan` also looks inside .zip files for instruction files (read in memory, never extracted).
+    pub archives: bool,
 }
 
 impl Default for ScanConfig {
@@ -124,6 +126,7 @@ impl Default for ScanConfig {
             skip_network_mounts: true,
             skip_cloud_placeholders: true,
             threads: 0,
+            archives: false,
         }
     }
 }

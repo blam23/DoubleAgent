@@ -301,6 +301,20 @@ impl<'a> Engine<'a> {
                         let mut a = Vec::new();
                         let mut sk = Vec::new();
                         for p in ch {
+                            if scan_cfg.archives && crate::archive::is_archive(p) {
+                                match crate::archive::read_entries(p, scan_cfg, matcher) {
+                                    Ok(entries) => a.extend(entries.into_iter().map(|fd| {
+                                        let ctx = enricher.enrich_archived(&fd, p);
+                                        let stat = analyzer.analyze_path(&fd.path, &fd.text);
+                                        Analyzed { fd, stat, ctx }
+                                    })),
+                                    Err(e) => sk.push(Skipped {
+                                        path: p.clone(),
+                                        reason: format!("{e:#}"),
+                                    }),
+                                }
+                                continue;
+                            }
                             match scanner::read_candidate(p, scan_cfg) {
                                 Ok(ReadOutcome::Read(fd)) => {
                                     let ctx = enricher.enrich(&fd);

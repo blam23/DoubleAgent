@@ -37,7 +37,7 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
     (
         "untrusted_location",
         Ty::Bool,
-        "in a dependency folder, untracked, edited since its last commit, downloaded, or outside git",
+        "in a dependency folder, untracked, edited since its last commit, downloaded, inside an archive, or outside git",
     ),
     ("dirty", Ty::Bool, "tracked by git but different from the last commit"),
     ("from_internet", Ty::Bool, "marked by the OS as downloaded from the internet"),
@@ -46,6 +46,8 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         Ty::Str,
         "where the OS says it was downloaded from (may be empty)",
     ),
+    ("in_archive", Ty::Bool, "an entry inside a .zip file (scan.archives), not unpacked"),
+    ("archive", Ty::Str, "the archive it is inside (empty if none)"),
     ("pin_mismatch", Ty::Bool, "hash-pinned, but the content no longer matches"),
     ("changed", Ty::Bool, "content changed since the last scan"),
     ("changes_7d", Ty::Int, "distinct content revisions observed in the last 7 days"),
@@ -144,7 +146,7 @@ impl Facts {
         let untracked = ctx.git_tracked == Some(false);
         let dirty = ctx.git_dirty == Some(true);
         let from_internet = ctx.downloaded_from.is_some();
-        let untrusted_location = ctx.dependency_dir.is_some() || untracked || dirty || from_internet || !in_git;
+        let untrusted_location = ctx.dependency_dir.is_some() || untracked || dirty || from_internet || !in_git || ctx.archive.is_some();
         let remote_untrusted = match &ctx.git_remote {
             Some(r) => !s.cfg.trusted_remotes.is_empty() && !s.cfg.trusted_remotes.iter().any(|t| r.contains(t.as_str())),
             None => false,
@@ -172,6 +174,8 @@ impl Facts {
             ("dirty", Value::Bool(dirty)),
             ("from_internet", Value::Bool(from_internet)),
             ("downloaded_from", text(ctx.downloaded_from.clone())),
+            ("in_archive", Value::Bool(ctx.archive.is_some())),
+            ("archive", text(ctx.archive.as_ref().map(|a| a.display().to_string()))),
             ("pin_mismatch", Value::Bool(s.pin_mismatch)),
             ("changed", Value::Bool(s.changed)),
             ("changes_7d", Value::Int(s.changes_7d as i64)),

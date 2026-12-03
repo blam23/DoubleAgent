@@ -241,6 +241,37 @@ impl<'a> Enricher<'a> {
         v
     }
 
+    /// Dependency / vendor trees and risky locations, from the path alone.
+    fn locate(&self, path: &Path, ctx: &mut Context) {
+        let lower: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let deps: Vec<String> = self.cfg.dependency_dirs.iter().map(|d| d.to_lowercase()).collect();
+        ctx.dependency_dir = lower.iter().find(|c| deps.contains(c)).cloned();
+        if lower.iter().any(|c| c == "downloads") {
+            ctx.location_hint = Some("downloads".into());
+        } else if lower.iter().any(|c| c == "temp" || c == "tmp") {
+            ctx.location_hint = Some("temp".into());
+        }
+    }
+
+    fn recent(&self, mtime: i64) -> bool {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        mtime > 0 && now - mtime < (self.cfg.recent_hours as i64) * 3600
+    }
+
+    /// Context for an entry inside `archive`: where the archive sits and came from. There is
+    /// no git state, parent chain or symlink for a file that hasn't been unpacked.
+    pub fn enrich_archived(&self, fd: &FileData, archive: &Path) -> Context {
+        let mut ctx = Context::default();
+        self.locate(archive, &mut ctx);
+        ctx.downloaded_from = downloaded_from(archive);
+        ctx.recently_modified = self.recent(fd.mtime);
+        ctx.archive = Some(archive.to_path_buf());
+        ctx
+    }
+
     pub fn enrich(&self, fd: &FileData) -> Context {
         let path = &fd.path;
         let dir = path.parent().unwrap_or(Path::new("."));
@@ -278,24 +309,11 @@ impl<'a> Enricher<'a> {
             }
         }
 
-        // Dependency / vendor trees and risky locations.
-        let lower: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
-        let deps: Vec<String> = self.cfg.dependency_dirs.iter().map(|d| d.to_lowercase()).collect();
-        ctx.dependency_dir = lower.iter().find(|c| deps.contains(c)).cloned();
-        if lower.iter().any(|c| c == "downloads") {
-            ctx.location_hint = Some("downloads".into());
-        } else if lower.iter().any(|c| c == "temp" || c == "tmp") {
-            ctx.location_hint = Some("temp".into());
-        }
-
+        self.locate(path, &mut ctx);
         ctx.symlink_target = fd.symlink_target.clone();
         ctx.world_writable = fd.world_writable;
         ctx.downloaded_from = downloaded_from(path);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        ctx.recently_modified = fd.mtime > 0 && now - fd.mtime < (self.cfg.recent_hours as i64) * 3600;
+        ctx.recently_modified = self.recent(fd.mtime);
 
         // Parent chain: instruction files in ancestor folders up to the git root
         // (or the filesystem root when the file isn't in a repo). A file at the repo

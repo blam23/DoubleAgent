@@ -103,6 +103,9 @@ pub struct Context {
     pub dependency_dir: Option<String>,
     pub location_hint: Option<String>,
     pub symlink_target: Option<PathBuf>,
+    /// Set when the file is an entry inside this archive (`scan.archives`); `path` is then virtual.
+    #[serde(default)]
+    pub archive: Option<PathBuf>,
     pub world_writable: bool,
     pub recently_modified: bool,
     /// Instruction files in ancestor folders that this file overrides (nearest first).

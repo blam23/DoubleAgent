@@ -150,9 +150,13 @@ quarantine_at = "critical"  # move to the quarantine folder (never deletes)
 
 Notifications and hooks fire once for each new or changed file. Quarantine re-checks the hash right before moving the file, keeps a JSON record of where it came from, and can be undone with `doubleagent quarantine` and `doubleagent restore <id>`.
 
+### Archives
+
+With `scan.archives = true`, `doubleagent scan` also looks inside `.zip` files for instruction files, so an agent file in a download is scored before anyone unpacks it. Matching entries are read in memory (nothing is extracted) within fixed limits: at most 512 MB per archive, 50,000 entries and 32 MB read, and highly compressed large entries are skipped as possible zip bombs. An entry is reported as `<archive>.zip/<entry path>` with `context.archive` set. It is scored as untrusted and gets `PROV020`, plus the archive's download mark if it has one. Quarantine refuses these entries (remove the archive itself). The live monitor doesn't open archives.
+
 ## Outputs
 
-`-f text|json|jsonl|sarif`. You can also set `output.jsonl_path` to append every report to a log, and `output.webhook_url` to POST new or changed reports at or above `webhook_min_severity`. Excerpts are redacted before sending.
+`-f text|json|jsonl|sarif`. The report's `context` includes `git_dirty` (tracked but changed since the last commit), `downloaded_from` (the OS download mark's source, or a note in parentheses) and `archive` (set for entries read from a `.zip`); older reports without them still load. You can also set `output.jsonl_path` to append every report to a log, and `output.webhook_url` to POST new or changed reports at or above `webhook_min_severity`. Excerpts are redacted before sending.
 
 ## Desktop app, daemon and service startup
 

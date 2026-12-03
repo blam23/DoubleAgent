@@ -327,7 +327,13 @@ fn run() -> Result<i32> {
                 skip_unchanged: false,
             };
             let engine = Engine::new(&cfg, &store, &matcher, opts)?;
-            let (found, skipped) = scanner::walk(&roots, &cfg.scan, &matcher);
+            let (mut found, zips, skipped) = if cfg.scan.archives {
+                scanner::walk_with_archives(&roots, &cfg.scan, &matcher)
+            } else {
+                let (found, skipped) = scanner::walk(&roots, &cfg.scan, &matcher);
+                (found, vec![], skipped)
+            };
+            found.extend(zips);
             let mut outcome = engine.process(found)?;
             outcome.skipped.extend(skipped);
 
