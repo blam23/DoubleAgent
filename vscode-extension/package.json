@@ -2,7 +2,7 @@
   "name": "doubleagent",
   "displayName": "DoubleAgent",
   "description": "Finds and rates rogue AI agent instruction files (AGENTS.md, CLAUDE.md, Cursor and Copilot rules) as you open and edit them.",
-  "version": "0.3.0",
+  "version": "0.4.1",
   "publisher": "doubleagent",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -80,7 +80,7 @@
     "render-icons": "node scripts/render-icons.mjs",
     "bundle-server": "node scripts/bundle-server.mjs",
     "package": "npm run compile && vsce package",
-    "publish:all": "vsce publish --target win32-x64 linux-x64 darwin-arm64 darwin-x64 --ignore-other-target-folders --allow-missing-repository --skip-license",
+    "publish:all": "vsce publish --oidc --target win32-x64 linux-x64 darwin-arm64 darwin-x64 --ignore-other-target-folders --allow-missing-repository --skip-license",
     "vscode:prepublish": "npm run compile"
   },
   "dependencies": {
@@ -90,7 +90,7 @@
     "@resvg/resvg-js": "^2.6.2",
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.90.0",
-    "@vscode/vsce": "^3.0.0",
+    "@vscode/vsce": "^4.1.1",
     "typescript": "^5.5.0"
   }
 }

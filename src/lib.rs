@@ -1,11 +1,13 @@
 //! Shared scanner, analysis, scoring, storage, and monitoring library.
 
 pub mod analyzer;
+pub mod archive;
 pub mod atlas;
 pub mod config;
 pub mod engine;
 pub mod enrich;
 pub mod expr;
+pub mod imports;
 pub mod model;
 pub mod output;
 pub mod policy;

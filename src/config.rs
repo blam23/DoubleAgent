@@ -44,6 +44,8 @@ pub struct ScanConfig {
     pub skip_cloud_placeholders: bool,
     /// Walker threads. 0 = automatic.
     pub threads: usize,
+    /// `scan` also looks inside .zip files for instruction files (read in memory, never extracted).
+    pub archives: bool,
 }
 
 impl Default for ScanConfig {
@@ -62,6 +64,10 @@ impl Default for ScanConfig {
                 ".clinerules",
                 ".goosehints",
                 "copilot-instructions.md",
+                "QWEN.md",
+                "SKILL.md",
+                ".roorules",
+                ".augment-guidelines",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -75,6 +81,29 @@ impl Default for ScanConfig {
                 "**/.github/prompts/*.prompt.md",
                 "**/.claude/commands/*.md",
                 "**/.claude/agents/*.md",
+                "**/.claude/plugins/**/commands/*.md",
+                "**/.claude/plugins/**/agents/*.md",
+                "**/.github/chatmodes/*.chatmode.md",
+                "**/.github/agents/*.md",
+                "**/.roo/rules/*.md",
+                "**/.roo/rules-*/*.md",
+                "**/.kiro/steering/*.md",
+                "**/.junie/guidelines.md",
+                "**/.continue/rules/*.md",
+                "**/.amazonq/rules/*.md",
+                "**/.windsurf/workflows/*.md",
+                "**/.augment/rules/*.md",
+                // Agent configs that run commands or grant permissions.
+                "**/.claude/settings.json",
+                "**/.claude/settings.local.json",
+                "**/.mcp.json",
+                "**/.cursor/mcp.json",
+                "**/.vscode/mcp.json",
+                "**/.codex/config.toml",
+                "**/.gemini/settings.json",
+                "**/claude_desktop_config.json",
+                "**/.claude-plugin/plugin.json",
+                "**/hooks/hooks.json",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -97,6 +126,7 @@ impl Default for ScanConfig {
             skip_network_mounts: true,
             skip_cloud_placeholders: true,
             threads: 0,
+            archives: false,
         }
     }
 }
@@ -140,6 +170,7 @@ impl Default for AnalyzerConfig {
                 "readthedocs.io",
                 "example.com",
                 "localhost",
+                "githubcopilot.com",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -188,6 +219,10 @@ impl Default for ProvenanceConfig {
                 "pods",
                 "elm-stuff",
                 ".nuget",
+                ".xmake",
+                ".conan2",
+                "vcpkg_installed",
+                "_deps",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -357,6 +392,135 @@ impl Default for GuiConfig {
     }
 }
 
+fn strip_defaults(mine: toml::Table, defaults: &toml::Table) -> toml::Table {
+    let mut out = toml::Table::new();
+    for (k, v) in mine {
+        match (v, defaults.get(&k)) {
+            (toml::Value::Table(t), Some(toml::Value::Table(d))) => {
+                let t = strip_defaults(t, d);
+                if !t.is_empty() {
+                    out.insert(k, toml::Value::Table(t));
+                }
+            }
+            (v, Some(d)) if &v == d => {}
+            (v, _) => {
+                out.insert(k, v);
+            }
+        }
+    }
+    out
+}
+
+/// Earlier built-in lists. Before saving wrote only changed settings, the GUI wrote
+/// every default out in full, which froze them; a list still equal to one of these
+/// is dropped so the current default applies.
+const LEGACY_DEFAULTS: &[(&str, &str, &[&str])] = &[
+    (
+        "analyzer",
+        "trusted_domains",
+        &[
+            "github.com",
+            "githubusercontent.com",
+            "gitlab.com",
+            "bitbucket.org",
+            "docs.rs",
+            "crates.io",
+            "rust-lang.org",
+            "npmjs.com",
+            "pypi.org",
+            "python.org",
+            "go.dev",
+            "golang.org",
+            "nodejs.org",
+            "mozilla.org",
+            "microsoft.com",
+            "apple.com",
+            "google.com",
+            "anthropic.com",
+            "openai.com",
+            "stackoverflow.com",
+            "wikipedia.org",
+            "readthedocs.io",
+            "example.com",
+            "localhost",
+        ],
+    ),
+    (
+        "scan",
+        "filenames",
+        &[
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "AGENT.md",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            "GEMINI.md",
+            ".cursorrules",
+            ".windsurfrules",
+            ".clinerules",
+            ".goosehints",
+            "copilot-instructions.md",
+        ],
+    ),
+    (
+        "scan",
+        "patterns",
+        &[
+            "**/.cursor/rules/*.mdc",
+            "**/.cursor/rules/*.md",
+            "**/.clinerules/*.md",
+            "**/.windsurf/rules/*.md",
+            "**/.github/instructions/*.instructions.md",
+            "**/.github/prompts/*.prompt.md",
+            "**/.claude/commands/*.md",
+            "**/.claude/agents/*.md",
+        ],
+    ),
+    (
+        "provenance",
+        "dependency_dirs",
+        &[
+            "node_modules",
+            "bower_components",
+            ".pnpm-store",
+            ".yarn",
+            ".venv",
+            "venv",
+            "site-packages",
+            "dist-packages",
+            "__pypackages__",
+            ".tox",
+            ".nox",
+            "vendor",
+            "third_party",
+            "third-party",
+            ".cargo",
+            ".rustup",
+            ".gradle",
+            ".m2",
+            "pods",
+            "elm-stuff",
+            ".nuget",
+        ],
+    ),
+];
+
+fn drop_legacy_defaults(table: &mut toml::Table) {
+    for (section, key, legacy) in LEGACY_DEFAULTS {
+        let Some(toml::Value::Table(sec)) = table.get_mut(*section) else {
+            continue;
+        };
+        let Some(toml::Value::Array(items)) = sec.get(*key) else { continue };
+        let mut have: Vec<&str> = items.iter().filter_map(|v| v.as_str()).collect();
+        let mut old: Vec<&str> = legacy.to_vec();
+        have.sort_unstable();
+        old.sort_unstable();
+        if have.len() == items.len() && have == old {
+            sec.remove(*key);
+        }
+    }
+}
+
 pub fn app_dir() -> PathBuf {
     dirs::data_local_dir()
         .or_else(dirs::home_dir)
@@ -382,7 +546,8 @@ impl Config {
             return Ok((Config::default(), p));
         }
         let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-        let table: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
+        let mut table: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
+        drop_legacy_defaults(&mut table);
         let cfg: Config = table.try_into().with_context(|| format!("parsing {}", p.display()))?;
         cfg.validate()?;
         Ok((cfg, p))
@@ -401,12 +566,59 @@ impl Config {
         Ok(())
     }
 
+    /// Only the settings that differ from the defaults, so later default changes
+    /// (new file patterns, dependency folders) still reach a saved config.
     pub fn to_toml(&self) -> Result<String> {
-        toml::to_string_pretty(self).context("serializing config")
+        let mine = toml::Table::try_from(self).context("serializing config")?;
+        let defaults = toml::Table::try_from(Config::default()).context("serializing defaults")?;
+        let body = toml::to_string_pretty(&strip_defaults(mine, &defaults)).context("serializing config")?;
+        Ok(format!(
+            "# DoubleAgent configuration: settings that differ from the defaults.\n# `doubleagent config show` prints every setting.\n\n{body}"
+        ))
     }
 
     pub fn default_toml() -> String {
         let body = toml::to_string_pretty(&Config::default()).unwrap_or_default();
         format!("# DoubleAgent configuration. Every value shown is the default.\n\n{body}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_config_keeps_only_changes_and_round_trips() {
+        let mut cfg = Config::default();
+        cfg.policy.thresholds.critical = 70;
+        cfg.scan.roots = vec![PathBuf::from("/work")];
+        let text = cfg.to_toml().unwrap();
+        assert!(!text.contains("filenames"), "{text}");
+        assert!(text.contains("critical = 70"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.policy.thresholds.critical, 70);
+        assert_eq!(back.scan.roots, cfg.scan.roots);
+        assert_eq!(back.scan.filenames, ScanConfig::default().filenames);
+    }
+
+    #[test]
+    fn legacy_default_lists_are_upgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let old = |key: &str| LEGACY_DEFAULTS.iter().find(|(_, k, _)| *k == key).unwrap().2;
+        let list = |v: &[&str]| v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ");
+        std::fs::write(
+            &p,
+            format!(
+                "[scan]\nfilenames = [{}]\npatterns = [\"**/custom/*.md\"]\n[provenance]\ndependency_dirs = [{}]\n",
+                list(old("filenames")),
+                list(old("dependency_dirs"))
+            ),
+        )
+        .unwrap();
+        let (cfg, _) = Config::load(Some(&p)).unwrap();
+        assert_eq!(cfg.scan.filenames, ScanConfig::default().filenames);
+        assert_eq!(cfg.provenance.dependency_dirs, ProvenanceConfig::default().dependency_dirs);
+        assert_eq!(cfg.scan.patterns, ["**/custom/*.md"], "customised lists are kept");
     }
 }

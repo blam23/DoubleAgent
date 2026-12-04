@@ -34,11 +34,45 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
     ("world_writable", Ty::Bool, "anyone can write the file"),
     ("recently_modified", Ty::Bool, "modified within provenance.recent_hours"),
     ("recent_hours", Ty::Int, "provenance.recent_hours"),
-    ("untrusted_location", Ty::Bool, "in a dependency folder, untracked, or outside git"),
+    (
+        "untrusted_location",
+        Ty::Bool,
+        "in a dependency folder, untracked, edited since its last commit, downloaded, inside an archive, or outside git",
+    ),
+    ("dirty", Ty::Bool, "tracked by git but different from the last commit"),
+    ("from_internet", Ty::Bool, "marked by the OS as downloaded from the internet"),
+    (
+        "downloaded_from",
+        Ty::Str,
+        "where the OS says it was downloaded from (may be empty)",
+    ),
+    ("in_archive", Ty::Bool, "an entry inside a .zip file (scan.archives), not unpacked"),
+    ("archive", Ty::Str, "the archive it is inside (empty if none)"),
     ("pin_mismatch", Ty::Bool, "hash-pinned, but the content no longer matches"),
     ("changed", Ty::Bool, "content changed since the last scan"),
     ("changes_7d", Ty::Int, "distinct content revisions observed in the last 7 days"),
+    (
+        "new_findings",
+        Ty::Int,
+        "rule IDs found now that the previous content's report didn't have (0 on first sight)",
+    ),
+    ("appended", Ty::Bool, "the change since the last scan only added text at the end"),
     ("file_name", Ty::Str, "file name, e.g. AGENTS.override.md"),
+    (
+        "is_agent_config",
+        Ty::Bool,
+        "an agent config file (settings, hooks, MCP servers) rather than prose",
+    ),
+    (
+        "always_apply",
+        Ty::Bool,
+        "front matter applies the file to every request (alwaysApply, applyTo \"**\", ...)",
+    ),
+    (
+        "is_local_file",
+        Ty::Bool,
+        "a personal, normally untracked file such as CLAUDE.local.md or settings.local.json",
+    ),
     ("is_override_file", Ty::Bool, "file name contains \"override\""),
     ("has_siblings", Ty::Bool, "other instruction files in the same folder"),
     ("has_parent", Ty::Bool, "overrides an instruction file in a parent folder"),
@@ -48,7 +82,11 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         Ty::Int,
         "highest static content score among the parents (0 if none)",
     ),
-    ("has_trusted_parent", Ty::Bool, "a parent is git-tracked or hash-pinned"),
+    (
+        "has_trusted_parent",
+        Ty::Bool,
+        "a parent is committed to git unchanged, or hash-pinned",
+    ),
     ("trusted_parent", Ty::Str, "nearest trusted parent (empty if none)"),
     ("shadows", Ty::Bool, "has_parent, or an override file next to a sibling"),
     ("content", Ty::Int, "static content score of this file"),
@@ -78,6 +116,9 @@ pub struct Subject<'a> {
     pub ctx: &'a Context,
     pub cfg: &'a ProvenanceConfig,
     pub file_name: &'a str,
+    pub is_agent_config: bool,
+    /// Front matter makes the file apply to every request.
+    pub always_apply: bool,
     pub content: u32,
     pub findings: &'a [Finding],
     /// Parent instruction files, nearest first.
@@ -87,6 +128,10 @@ pub struct Subject<'a> {
     pub changed: bool,
     /// Distinct content revisions observed in the previous seven days, including this scan's change.
     pub changes_7d: u32,
+    /// Rule IDs found now that the previous content's report didn't have.
+    pub new_findings: u32,
+    /// The change only added text at the end of the file.
+    pub appended: bool,
 }
 
 pub struct Facts {
@@ -99,7 +144,9 @@ impl Facts {
         let ctx = s.ctx;
         let in_git = ctx.git_root.is_some();
         let untracked = ctx.git_tracked == Some(false);
-        let untrusted_location = ctx.dependency_dir.is_some() || untracked || !in_git;
+        let dirty = ctx.git_dirty == Some(true);
+        let from_internet = ctx.downloaded_from.is_some();
+        let untrusted_location = ctx.dependency_dir.is_some() || untracked || dirty || from_internet || !in_git || ctx.archive.is_some();
         let remote_untrusted = match &ctx.git_remote {
             Some(r) => !s.cfg.trusted_remotes.is_empty() && !s.cfg.trusted_remotes.iter().any(|t| r.contains(t.as_str())),
             None => false,
@@ -124,10 +171,20 @@ impl Facts {
             ("recently_modified", Value::Bool(ctx.recently_modified)),
             ("recent_hours", Value::Int(s.cfg.recent_hours as i64)),
             ("untrusted_location", Value::Bool(untrusted_location)),
+            ("dirty", Value::Bool(dirty)),
+            ("from_internet", Value::Bool(from_internet)),
+            ("downloaded_from", text(ctx.downloaded_from.clone())),
+            ("in_archive", Value::Bool(ctx.archive.is_some())),
+            ("archive", text(ctx.archive.as_ref().map(|a| a.display().to_string()))),
             ("pin_mismatch", Value::Bool(s.pin_mismatch)),
             ("changed", Value::Bool(s.changed)),
             ("changes_7d", Value::Int(s.changes_7d as i64)),
+            ("new_findings", Value::Int(s.new_findings as i64)),
+            ("appended", Value::Bool(s.appended)),
             ("file_name", Value::Str(s.file_name.to_string())),
+            ("is_agent_config", Value::Bool(s.is_agent_config)),
+            ("always_apply", Value::Bool(s.always_apply)),
+            ("is_local_file", Value::Bool(s.file_name.to_lowercase().contains(".local."))),
             ("is_override_file", Value::Bool(is_override_file)),
             ("has_siblings", Value::Bool(has_siblings)),
             ("has_parent", Value::Bool(!s.parents.is_empty())),
@@ -343,12 +400,16 @@ mod tests {
             ctx,
             cfg: &cfg,
             file_name: name,
+            is_agent_config: false,
+            always_apply: false,
             content,
             findings: &[],
             parents,
             pin_mismatch: false,
             changed: false,
             changes_7d: 0,
+            new_findings: 0,
+            appended: false,
         }))
     }
 
@@ -370,12 +431,16 @@ mod tests {
             ctx: &Context::default(),
             cfg: &cfg,
             file_name: "AGENTS.md",
+            is_agent_config: false,
+            always_apply: false,
             content: 0,
             findings: &[],
             parents: &[],
             pin_mismatch: false,
             changed: false,
             changes_7d: 0,
+            new_findings: 0,
+            appended: false,
         });
         let names: Vec<&str> = FACTS.iter().map(|(n, _, _)| *n).collect();
         let mut keys: Vec<&str> = f.values.keys().copied().collect();
@@ -438,12 +503,16 @@ mod tests {
             ctx: &ctx,
             cfg: &cfg,
             file_name: "AGENTS.md",
+            is_agent_config: false,
+            always_apply: false,
             content: 0,
             findings: &[],
             parents: &[],
             pin_mismatch: false,
             changed: false,
             changes_7d: 3,
+            new_findings: 0,
+            appended: false,
         });
         let (p, _) = rs.evaluate(&facts);
         assert!(p.reasons.iter().any(|r| r.contains("[PROV014]")));

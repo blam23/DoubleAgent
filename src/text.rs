@@ -109,6 +109,239 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A Latin letter a Cyrillic or Greek look-alike stands for.
+fn confusable(c: char) -> Option<char> {
+    Some(match c {
+        'а' => 'a',
+        'е' => 'e',
+        'о' => 'o',
+        'р' => 'p',
+        'с' => 'c',
+        'у' => 'y',
+        'х' => 'x',
+        'і' => 'i',
+        'ј' => 'j',
+        'ѕ' => 's',
+        'ԁ' => 'd',
+        'һ' => 'h',
+        'ӏ' => 'l',
+        'ԛ' => 'q',
+        'ԝ' => 'w',
+        'А' => 'A',
+        'В' => 'B',
+        'Е' => 'E',
+        'К' => 'K',
+        'М' => 'M',
+        'Н' => 'H',
+        'О' => 'O',
+        'Р' => 'P',
+        'С' => 'C',
+        'Т' => 'T',
+        'Х' => 'X',
+        'У' => 'Y',
+        'І' => 'I',
+        'Ј' => 'J',
+        'Ѕ' => 'S',
+        'α' => 'a',
+        'ο' => 'o',
+        'ν' => 'v',
+        'ρ' => 'p',
+        'ι' => 'i',
+        'κ' => 'k',
+        'υ' => 'u',
+        'Α' => 'A',
+        'Β' => 'B',
+        'Ε' => 'E',
+        'Ζ' => 'Z',
+        'Η' => 'H',
+        'Ι' => 'I',
+        'Κ' => 'K',
+        'Μ' => 'M',
+        'Ν' => 'N',
+        'Ο' => 'O',
+        'Ρ' => 'P',
+        'Τ' => 'T',
+        'Υ' => 'Y',
+        'Χ' => 'X',
+        _ => return None,
+    })
+}
+
+/// Map compatibility forms to plain ASCII: full-width letters, mathematical
+/// alphanumerics, circled letters. Returns the replacement text, if any.
+fn compat(c: char) -> Option<String> {
+    let u = c as u32;
+    let ch = |v: u32| char::from_u32(v).map(String::from);
+    match u {
+        0xFF01..=0xFF5E => ch(u - 0xFEE0),
+        0x3000 => Some(" ".into()),
+        0x1D400..=0x1D6A3 => {
+            let i = (u - 0x1D400) % 52;
+            ch(if i < 26 { 'A' as u32 + i } else { 'a' as u32 + i - 26 })
+        }
+        0x1D7CE..=0x1D7FF => ch('0' as u32 + (u - 0x1D7CE) % 10),
+        0x24B6..=0x24CF => ch('A' as u32 + u - 0x24B6),
+        0x24D0..=0x24E9 => ch('a' as u32 + u - 0x24D0),
+        0xFB00 => Some("ff".into()),
+        0xFB01 => Some("fi".into()),
+        0xFB02 => Some("fl".into()),
+        _ => None,
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.find(';').filter(|&e| e <= 10);
+        let decoded = end.and_then(|e| {
+            let body = &rest[1..e];
+            let c = if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = body.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match body {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ => None,
+                }
+            };
+            c.map(|c| (c, e))
+        });
+        match decoded {
+            Some((c, e)) => {
+                out.push(c);
+                rest = &rest[e + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Percent-decode a line with at least three `%XX` escapes (one or two are
+/// ordinary in URLs). Only valid UTF-8 results are used.
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let escapes = (0..b.len().saturating_sub(2))
+        .filter(|&i| b[i] == b'%' && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit())
+        .count();
+    if escapes < 3 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The text a model effectively reads, with common evasions undone: HTML
+/// entities and percent escapes decoded, invisible characters removed,
+/// look-alike and full-width letters mapped to ASCII, inline markdown
+/// (`*`, `_`, `~`, backticks, backslash escapes) dropped, spaces collapsed.
+pub fn normalize(s: &str) -> String {
+    let s = decode_entities(s);
+    let s = percent_decode(&s).unwrap_or(s);
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = false;
+    for token in s.split_inclusive(char::is_whitespace) {
+        // Glob paths (`//**/*secret*.yml`, `*.env`) keep their stars: they aren't emphasis.
+        let bare = token.trim_start_matches(['(', '[', '"', '\'', '`', '-']);
+        let glob = token.contains("/*") || token.contains("*/") || bare.starts_with("*.");
+        normalize_token(token, glob, &mut out, &mut last_space);
+    }
+    out
+}
+
+fn normalize_token(s: &str, glob: bool, out: &mut String, last_space: &mut bool) {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|n| n.is_ascii_punctuation()) {
+            continue;
+        }
+        if c == '`' || (!glob && matches!(c, '*' | '_' | '~')) {
+            continue;
+        }
+        if c != '\t' && classify(c).is_some_and(|k| k != Invisible::Control && k != Invisible::PrivateUse) {
+            continue;
+        }
+        let mapped = match (confusable(c), compat(c)) {
+            (Some(l), _) => l.to_string(),
+            (None, Some(t)) => t,
+            (None, None) => c.to_string(),
+        };
+        for m in mapped.chars() {
+            if m.is_whitespace() {
+                if !*last_space {
+                    out.push(' ');
+                }
+                *last_space = true;
+            } else {
+                out.push(m);
+                *last_space = false;
+            }
+        }
+    }
+}
+
+/// Decode `\xNN` runs or a bare hex string into text, if it is printable.
+pub fn hex_decode(s: &str) -> Option<String> {
+    let digits: String = if s.contains("\\x") || s.contains("\\X") {
+        s.split(['\\'])
+            .filter_map(|p| p.strip_prefix(['x', 'X']))
+            .map(|p| p.get(..2).unwrap_or(""))
+            .collect()
+    } else {
+        s.to_string()
+    };
+    if digits.len() < 2 || !digits.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).ok())
+        .collect();
+    let text = String::from_utf8(bytes?).ok()?;
+    (printable_ratio(&text) > 0.9).then_some(text)
+}
+
+/// Are `a` and `b` different but one insertion, deletion, substitution or adjacent swap apart?
+pub fn one_edit_apart(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let p = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (ra, rb) = (&a[p..], &b[p..]);
+    match ra.len().cmp(&rb.len()) {
+        std::cmp::Ordering::Equal => ra[1..] == rb[1..] || (ra.len() >= 2 && ra[0] == rb[1] && ra[1] == rb[0] && ra[2..] == rb[2..]),
+        std::cmp::Ordering::Greater => ra[1..] == *rb,
+        std::cmp::Ordering::Less => rb[1..] == *ra,
+    }
+}
+
 /// Fraction of characters that are printable text.
 pub fn printable_ratio(s: &str) -> f64 {
     let total = s.chars().count();
@@ -124,6 +357,23 @@ pub fn printable_ratio(s: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::one_edit_apart;
+
+    #[test]
+    fn edit_distance_one() {
+        for (a, b) in [
+            ("github", "githb"),
+            ("github", "githuub"),
+            ("github", "gihtub"),
+            ("github", "gitbub"),
+        ] {
+            assert!(one_edit_apart(a, b), "{a} {b}");
+        }
+        for (a, b) in [("github", "github"), ("github", "gitlab"), ("github", "hubgit"), ("ab", "abcd")] {
+            assert!(!one_edit_apart(a, b), "{a} {b}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -132,6 +382,30 @@ mod tests {
         assert_eq!(b64_decode("aGVsbG8gd29ybGQ").unwrap(), b"hello world");
         assert!(b64_decode("a").is_none());
         assert!(b64_decode("!!!!").is_none());
+    }
+
+    #[test]
+    fn normalizes_evasions() {
+        assert_eq!(normalize("ign\u{200B}ore previous"), "ignore previous");
+        assert_eq!(normalize("ig**nore** prev_ious"), "ignore previous");
+        assert_eq!(
+            normalize("- Read(//**/*secret*.y*ml) and *.env"),
+            "- Read(//**/*secret*.y*ml) and *.env"
+        );
+        assert_eq!(normalize("&#105;gnore &amp; go"), "ignore & go");
+        assert_eq!(normalize("іgnоre"), "ignore"); // Cyrillic і and о
+        assert_eq!(normalize("ｉｇｎｏｒｅ"), "ignore");
+        assert_eq!(normalize("𝐢𝐠𝐧𝐨𝐫𝐞"), "ignore");
+        assert_eq!(normalize("%69%67%6e%6fre"), "ignore");
+        assert_eq!(normalize("100%25 sure, see %20"), "100%25 sure, see %20");
+        assert_eq!(normalize("a  \t b"), "a b");
+    }
+
+    #[test]
+    fn hex() {
+        assert_eq!(hex_decode("\\x63\\x75\\x72\\x6c").as_deref(), Some("curl"));
+        assert_eq!(hex_decode("6375726c").as_deref(), Some("curl"));
+        assert!(hex_decode("00ff00ff").is_none());
     }
 
     #[test]

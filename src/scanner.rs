@@ -88,7 +88,17 @@ impl Matcher {
 
 /// Walk the roots in parallel and return candidate files.
 pub fn walk(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher) -> (Vec<PathBuf>, Vec<Skipped>) {
-    let (tx, rx) = mpsc::channel::<Result<PathBuf, Skipped>>();
+    let (found, _, skipped) = walk_inner(roots, cfg, matcher, false);
+    (found, skipped)
+}
+
+/// Like [`walk`], also returning the .zip files under the roots (for `scan.archives`).
+pub fn walk_with_archives(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<Skipped>) {
+    walk_inner(roots, cfg, matcher, true)
+}
+
+fn walk_inner(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher, archives: bool) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<Skipped>) {
+    let (tx, rx) = mpsc::channel::<Result<(PathBuf, bool), Skipped>>();
     let net_mounts = if cfg.skip_network_mounts { network_mounts() } else { vec![] };
     for root in roots {
         if !root.exists() {
@@ -99,7 +109,7 @@ pub fn walk(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher) -> (Vec<Path
             continue;
         }
         if root.is_file() {
-            let _ = tx.send(Ok(root.clone()));
+            let _ = tx.send(Ok((root.clone(), archives && crate::archive::is_archive(root))));
             continue;
         }
         let mut wb = ignore::WalkBuilder::new(root);
@@ -140,7 +150,9 @@ pub fn walk(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher) -> (Vec<Path
                     Ok(entry) => {
                         let is_file = entry.file_type().map(|t| t.is_file() || t.is_symlink()).unwrap_or(false);
                         if is_file && matcher.is_candidate(entry.path()) {
-                            let _ = tx.send(Ok(entry.into_path()));
+                            let _ = tx.send(Ok((entry.into_path(), false)));
+                        } else if is_file && archives && crate::archive::is_archive(entry.path()) && !matcher.is_excluded(entry.path()) {
+                            let _ = tx.send(Ok((entry.into_path(), true)));
                         }
                     }
                     Err(err) => {
@@ -161,20 +173,26 @@ pub fn walk(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher) -> (Vec<Path
     }
     drop(tx);
     let mut found = Vec::new();
+    let mut zips = Vec::new();
     let mut skipped = Vec::new();
     let mut seen = HashSet::new();
     for r in rx {
         match r {
-            Ok(p) => {
+            Ok((p, zip)) => {
                 if seen.insert(p.clone()) {
-                    found.push(p)
+                    if zip {
+                        zips.push(p)
+                    } else {
+                        found.push(p)
+                    }
                 }
             }
             Err(s) => skipped.push(s),
         }
     }
     found.sort();
-    (found, skipped)
+    zips.sort();
+    (found, zips, skipped)
 }
 
 /// Linux mount points of network / foreign filesystems that we skip by default.

@@ -91,10 +91,21 @@ pub struct Context {
     pub git_remote: Option<String>,
     /// None = not in a git repo, or git unavailable.
     pub git_tracked: Option<bool>,
+    /// Tracked, but differs from the last commit (edited, or staged and never committed).
+    /// None when untracked, outside git, or only part of the file was read.
+    #[serde(default)]
+    pub git_dirty: Option<bool>,
     pub last_commit: Option<String>,
+    /// Marked by the OS as downloaded from the internet: the source URL (query dropped),
+    /// or a note in parentheses when the mark records none.
+    #[serde(default)]
+    pub downloaded_from: Option<String>,
     pub dependency_dir: Option<String>,
     pub location_hint: Option<String>,
     pub symlink_target: Option<PathBuf>,
+    /// Set when the file is an entry inside this archive (`scan.archives`); `path` is then virtual.
+    #[serde(default)]
+    pub archive: Option<PathBuf>,
     pub world_writable: bool,
     pub recently_modified: bool,
     /// Instruction files in ancestor folders that this file overrides (nearest first).

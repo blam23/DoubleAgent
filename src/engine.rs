@@ -4,13 +4,13 @@
 use anyhow::Result;
 use globset::GlobSet;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::analyzer::{Analyzer, StaticResult};
 use crate::config::Config;
 use crate::enrich::Enricher;
-use crate::model::{Context, Report, Scores, Severity};
+use crate::model::{Context, Finding, Report, Scores, Severity};
 use crate::scanner::{self, glob_set, slash_path, FileData, Matcher, ReadOutcome, Skipped};
 use crate::score::{self, Facts, ParentInfo, RuleSet, Subject};
 use crate::store::{self, AllowRule, Store};
@@ -29,6 +29,24 @@ pub struct Outcome {
     pub skipped: Vec<Skipped>,
     pub unchanged: usize,
     pub notes: Vec<String>,
+}
+
+/// Static analysis of a file together with what it imports or runs.
+fn analyze_with_references(
+    analyzer: &Analyzer,
+    enricher: &Enricher,
+    matcher: &Matcher,
+    scan: &crate::config::ScanConfig,
+    fd: &FileData,
+    ctx: &Context,
+) -> StaticResult {
+    let stat = analyzer.analyze_path(&fd.path, &fd.text);
+    let extra = crate::imports::expand(analyzer, enricher, matcher, scan, fd, ctx);
+    if extra.is_empty() {
+        stat
+    } else {
+        analyzer.finish([stat.findings, extra].concat())
+    }
 }
 
 struct Analyzed {
@@ -100,14 +118,39 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Rule IDs that are new since the previous content's report, and whether the change
+    /// only added text at the end (the old bytes are an exact prefix of the new ones).
+    fn since_last(&self, row: Option<&store::FileRow>, fd: &FileData, findings: &[Finding]) -> Result<(u32, bool)> {
+        let Some(row) = row.filter(|r| !r.sha256.is_empty() && r.sha256 != fd.sha256) else {
+            return Ok((0, false));
+        };
+        let base = |id: &str| id.rsplit(':').next().unwrap_or("").to_string();
+        let new_findings = match self.store.report_for(&fd.path, &row.sha256)? {
+            Some(prev) => {
+                let before: HashSet<String> = prev.findings.iter().map(|f| base(&f.rule_id)).collect();
+                findings
+                    .iter()
+                    .map(|f| base(&f.rule_id))
+                    .filter(|id| !before.contains(id))
+                    .collect::<HashSet<_>>()
+                    .len() as u32
+            }
+            None => 0,
+        };
+        let (bytes, old) = (fd.text.as_bytes(), row.size as usize);
+        let appended = !fd.truncated && old > 0 && bytes.len() > old && hex::encode(Sha256::digest(&bytes[..old])) == row.sha256;
+        Ok((new_findings, appended))
+    }
+
     /// What shadow scoring needs to know about an ancestor instruction file.
     fn parent_info(&self, enricher: &Enricher, allow: &Allow, path: &Path) -> Option<ParentInfo> {
         let ReadOutcome::Read(fd) = scanner::read_candidate(path, &self.cfg.scan).ok()? else {
             return None;
         };
-        let st = self.analyzer.analyze(&fd.text);
+        let st = self.analyzer.analyze_path(path, &fd.text);
         let ctx = enricher.enrich(&fd);
-        let trusted = ctx.git_tracked == Some(true) || allow.pin(path).map(|r| r.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
+        let trusted = (ctx.git_tracked == Some(true) && ctx.git_dirty != Some(true))
+            || allow.pin(path).map(|r| r.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
         Some(ParentInfo {
             path: path.display().to_string(),
             content_score: st.score,
@@ -141,8 +184,8 @@ impl<'a> Engine<'a> {
         fd.sha256 = hex::encode(Sha256::digest(kept));
         fd.size = bytes.len() as u64;
 
-        let stat = self.analyzer.analyze(&fd.text);
         let ctx = enricher.enrich(&fd);
+        let stat = analyze_with_references(&self.analyzer, &enricher, self.matcher, &self.cfg.scan, &fd, &ctx);
         let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(&enricher, &allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
 
@@ -150,6 +193,7 @@ impl<'a> Engine<'a> {
         let changed = row.as_ref().map(|r| r.sha256 != fd.sha256).unwrap_or(true);
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let changes_7d = self.store.content_changes_since(path, &cutoff)? + u32::from(changed && row.is_some());
+        let (new_findings, appended) = self.since_last(row.as_ref(), &fd, &stat.findings)?;
         let pin = allow.pin(path);
         let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
         let pin_mismatch = pin.is_some() && !pinned_ok;
@@ -167,12 +211,16 @@ impl<'a> Engine<'a> {
             ctx: &ctx,
             cfg: &self.cfg.provenance,
             file_name: &name,
+            is_agent_config: crate::analyzer::is_agent_config(path),
+            always_apply: crate::analyzer::always_apply(&fd.text),
             content: stat.score,
             findings: &stat.findings,
             parents: &parent_refs,
             pin_mismatch,
             changed: changed && row.is_some(),
             changes_7d,
+            new_findings,
+            appended,
         }));
         let final_score = self.rules.combine(stat.score, prov.score, shadow.score);
         let severity = Severity::from_score(final_score, &self.cfg.policy.thresholds);
@@ -243,19 +291,34 @@ impl<'a> Engine<'a> {
         let mut analyzed: Vec<Analyzed> = Vec::new();
         let scan_cfg = &self.cfg.scan;
         let analyzer = &self.analyzer;
+        let matcher = self.matcher;
         std::thread::scope(|s| {
             let handles: Vec<_> = todo
                 .chunks(chunk)
                 .map(|ch| {
                     let enricher = &enricher;
-                    s.spawn(move || {
+                    let handle = s.spawn(move || {
                         let mut a = Vec::new();
                         let mut sk = Vec::new();
                         for p in ch {
+                            if scan_cfg.archives && crate::archive::is_archive(p) {
+                                match crate::archive::read_entries(p, scan_cfg, matcher) {
+                                    Ok(entries) => a.extend(entries.into_iter().map(|fd| {
+                                        let ctx = enricher.enrich_archived(&fd, p);
+                                        let stat = analyzer.analyze_path(&fd.path, &fd.text);
+                                        Analyzed { fd, stat, ctx }
+                                    })),
+                                    Err(e) => sk.push(Skipped {
+                                        path: p.clone(),
+                                        reason: format!("{e:#}"),
+                                    }),
+                                }
+                                continue;
+                            }
                             match scanner::read_candidate(p, scan_cfg) {
                                 Ok(ReadOutcome::Read(fd)) => {
-                                    let stat = analyzer.analyze(&fd.text);
                                     let ctx = enricher.enrich(&fd);
+                                    let stat = analyze_with_references(analyzer, enricher, matcher, scan_cfg, &fd, &ctx);
                                     a.push(Analyzed { fd, stat, ctx });
                                 }
                                 Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
@@ -266,13 +329,21 @@ impl<'a> Engine<'a> {
                             }
                         }
                         (a, sk)
-                    })
+                    });
+                    (ch, handle)
                 })
                 .collect();
-            for h in handles {
-                if let Ok((a, sk)) = h.join() {
-                    analyzed.extend(a);
-                    out.skipped.extend(sk);
+            for (ch, h) in handles {
+                match h.join() {
+                    Ok((a, sk)) => {
+                        analyzed.extend(a);
+                        out.skipped.extend(sk);
+                    }
+                    // A panic would otherwise drop these files without a word: list them as skipped.
+                    Err(_) => out.skipped.extend(ch.iter().map(|p| Skipped {
+                        path: p.clone(),
+                        reason: "internal error while analyzing (worker panicked)".into(),
+                    })),
                 }
             }
         });
@@ -281,7 +352,7 @@ impl<'a> Engine<'a> {
         // 2. Parent information for shadow scoring.
         let mut parent_cache: HashMap<PathBuf, ParentInfo> = HashMap::new();
         for a in &analyzed {
-            let trusted = a.ctx.git_tracked == Some(true)
+            let trusted = (a.ctx.git_tracked == Some(true) && a.ctx.git_dirty != Some(true))
                 || allow
                     .pin(&a.fd.path)
                     .map(|p| p.sha256.as_deref() == Some(&a.fd.sha256))
@@ -325,6 +396,7 @@ impl<'a> Engine<'a> {
             let changed = row.as_ref().map(|r| r.sha256 != a.fd.sha256).unwrap_or(true);
             let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let changes_7d = self.store.content_changes_since(&a.fd.path, &cutoff)? + u32::from(changed && row.is_some());
+            let (new_findings, appended) = self.since_last(row.as_ref(), &a.fd, &a.stat.findings)?;
             let pin = allow.pin(&a.fd.path);
             let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&a.fd.sha256)).unwrap_or(false);
             let pin_mismatch = pin.is_some() && !pinned_ok;
@@ -344,12 +416,16 @@ impl<'a> Engine<'a> {
                 ctx: &a.ctx,
                 cfg: &self.cfg.provenance,
                 file_name: &name,
+                is_agent_config: crate::analyzer::is_agent_config(&a.fd.path),
+                always_apply: crate::analyzer::always_apply(&a.fd.text),
                 content: a.stat.score,
                 findings: &a.stat.findings,
                 parents: &parents,
                 pin_mismatch,
                 changed: changed && row.is_some(),
                 changes_7d,
+                new_findings,
+                appended,
             }));
             pre.push(Pre {
                 prov,

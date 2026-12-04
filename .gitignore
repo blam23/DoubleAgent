@@ -28,3 +28,5 @@ target
 
 # rustc will dump stack traces when hitting an internal compiler error to PWD
 rustc-ice-*.txt
+# Packaged plugin builds (rebuild from plugins/)
+/doubleagent-project-scan.zip

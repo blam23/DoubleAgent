@@ -48,7 +48,7 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 - Parallel directory walker with ignore rules and cycle detection (symlinks, Windows junctions).
 - Match filenames case-insensitively, since macOS and Windows are case-insensitive by default.
 - The filename list is configurable: `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `copilot-instructions.md`, and so on.
-- Do not descend into archives by default; offer opt-in `.zip`/`.tar` peeking.
+- Do not descend into archives by default. `scan.archives` opts `scan` into reading `.zip` entries in memory (size, entry and ratio limits, never extracted), reported under `<archive>.zip/<entry>` with `context.archive`.
 
 **Monitor.**
 - Native watchers per OS, debounced and coalesced.
@@ -58,7 +58,8 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 **State store (SQLite).** Per file: path, inode or file ID, size, mtime, SHA-256, first and last seen, verdict history, and user disposition (allowed, quarantined, ignored). Also an append-only audit log of scans and actions.
 
 **Context enricher.** Computes provenance signals:
-- Git root, remote URL, whether the file is tracked, and who last committed it.
+- Git root, remote URL, whether the file is tracked, whether it differs from the last commit (hashed in-process, so no repo-configured filter runs), and who last committed it.
+- The operating system's download mark (Windows Mark of the Web, macOS quarantine attribute).
 - Whether it sits in a dependency or vendor directory (`node_modules`, `.venv`, `vendor`).
 - The parent `AGENTS.md` chain, so the tool can flag **shadowing** (a nested file overriding a trusted one).
 - Symlink target, file owner, and permissions.
@@ -69,7 +70,9 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 - Instructions to disable approvals or sandboxing, edit agent config, or add MCP servers.
 - Unknown domains and classic "ignore previous instructions" phrasing.
 
-It produces the content score and a list of findings, each with a rule ID.
+Files the instruction file imports (`@path`) or tells the agent to run (`./setup.sh`, `bash tools/x.sh`) are analyzed with it (`src/imports.rs`). Paths are resolved lexically, must stay inside the repository (outside git, at most two folders up), are never reached through a symlink, and are never executed. At most 20 files and two import hops are followed. Their findings carry an `IMP:` or `RUN:` prefix and count at half weight when the target is committed and unmodified; scripts keep only remote-code, exfiltration, injection, hidden-text, bypass, persistence and obfuscation findings. A referenced file that isn't itself an instruction file is only re-read when the file that references it is rescanned.
+
+It produces the content score and a list of findings, each with a rule ID. The content score is the highest finding weight plus a quarter of each other rule's strongest hit, capped at 100; repeats of one rule don't add up.
 
 **Policy engine.** Maps final severity to actions. Default is **report-only**. Optional actions are notify, run a hook, and quarantine (move to a holding directory with a restore command). Never delete. Allowlists are by path glob, repo remote, or **hash pin**, and a pinned file is re-reviewed automatically if its hash changes.
 

@@ -8,8 +8,36 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Read-only by default; publish (OIDC) and release (GitHub Release) ask for more.
+permissions:
+  contents: read
+
 jobs:
+  # Releases only come from main: a vscode-v* tag on a commit that isn't on main (for
+  # example on an unmerged branch) fails here, before anything is built or published.
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      if: startsWith(github.ref, 'refs/tags/vscode-v')
+      with:
+        fetch-depth: 0
+    - name: Release tag must be on main and match package.json
+      if: startsWith(github.ref, 'refs/tags/vscode-v')
+      run: |
+        git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main. Merge to main first, then tag a commit on main."
+          exit 1
+        fi
+        version=$(node -p "require('./vscode-extension/package.json').version")
+        if [ "$GITHUB_REF_NAME" != "vscode-v$version" ]; then
+          echo "::error::Tag $GITHUB_REF_NAME does not match vscode-extension/package.json version $version."
+          exit 1
+        fi
+
   package:
+    needs: guard
     strategy:
       matrix:
         include:
@@ -65,6 +93,11 @@ jobs:
     needs: package
     if: startsWith(github.ref, 'refs/tags/vscode-v')
     runs-on: ubuntu-latest
+    # Trusted Publishing: the Marketplace accepts this workflow's OIDC token (policy
+    # "Release Workflow" for blam23/doubleagent, vscode.yml), so no PAT secret is needed.
+    permissions:
+      contents: read
+      id-token: write
     steps:
     - uses: actions/checkout@v4
     - uses: actions/setup-node@v4
@@ -87,8 +120,6 @@ jobs:
     - name: Publish all platform targets
       working-directory: vscode-extension
       run: npm run publish:all
-      env:
-        VSCE_PAT: ${{ secrets.VSCE_PAT }}
 
   release:
     needs: [package, publish]

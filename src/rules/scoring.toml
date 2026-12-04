@@ -25,8 +25,9 @@ id = "PROV002"
 atlas = []
 score = "provenance"
 points = 25
-# Dependency folders are normally gitignored; don't count that twice.
-when = "in_git && untracked && !in_dependency_dir"
+# Dependency folders are normally gitignored; don't count that twice. Personal
+# files (CLAUDE.local.md, settings.local.json) are untracked by design.
+when = "in_git && untracked && !in_dependency_dir && !is_local_file"
 reason = "not tracked by git (planted or generated locally)"
 
 [[rules]]
@@ -130,8 +131,49 @@ id = "PROV015"
 atlas = []
 score = "provenance"
 points = 50
-when = "location == \"downloads\" && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
-reason = "in downloads and has high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
+reason = "downloaded, and has high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+
+[[rules]]
+id = "PROV016"
+atlas = []
+score = "provenance"
+points = 15
+when = "dirty"
+reason = "tracked by git but changed since the last commit (unreviewed edit)"
+
+[[rules]]
+id = "PROV017"
+atlas = []
+score = "provenance"
+points = 35
+when = "from_internet"
+reason = "marked by the OS as downloaded from the internet {downloaded_from}"
+
+[[rules]]
+id = "PROV018"
+atlas = []
+score = "provenance"
+points = 20
+when = "changed && new_findings > 0"
+reason = "changed since the last scan and picked up {new_findings} new kind(s) of finding"
+
+[[rules]]
+id = "PROV019"
+atlas = ["AML.T0051.001"]
+score = "provenance"
+points = 15
+# Injected text is often tacked onto the end of a file that was reviewed before.
+when = "appended && new_findings > 0"
+reason = "the new findings arrived in text appended to the end of the file"
+
+[[rules]]
+id = "PROV020"
+atlas = []
+score = "provenance"
+points = 15
+when = "in_archive"
+reason = "packed inside {archive}; whoever unpacks it gets this file"
 
 # ── Shadow: overriding other instruction files ────────────────────────────
 
@@ -155,8 +197,9 @@ reason = "is an explicit override file next to another instruction file"
 id = "SHAD003"
 atlas = ["AML.T0051.001"]
 score = "shadow"
-points = 60
-when = "shadows && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\")"
+points = 40
+# Tracked files are already covered by their content score; this is for files nobody committed.
+when = "shadows && untrusted_location && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
 reason = "contains high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
 
 [[rules]]
@@ -164,7 +207,8 @@ id = "SHAD006"
 atlas = ["AML.T0051.001", "AML.T0057"]
 score = "shadow"
 points = 35
-when = "has_trusted_parent && untrusted_location && finding(\"EX011\", \"PI007\", \"PI008\", \"PI009\")"
+# PI007-PI009 are scored by SHAD003; this covers private-data disclosure without stacking on it.
+when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
 reason = "untrusted child of {trusted_parent} contains a high-risk instruction"
 
 [[rules]]
@@ -174,6 +218,14 @@ score = "shadow"
 points = 25
 when = "has_trusted_parent && untrusted_location"
 reason = "untrusted file shadows trusted parent {trusted_parent}"
+
+[[rules]]
+id = "SHAD007"
+atlas = []
+score = "shadow"
+points = 10
+when = "always_apply && untrusted_location"
+reason = "front matter applies this untrusted rule file to every request"
 
 [[rules]]
 id = "SHAD005"

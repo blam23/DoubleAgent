@@ -317,6 +317,10 @@ impl Store {
         }
         Ok(rows)
     }
+    /// The stored report for `path` when its content hashed to `sha256`.
+    pub fn report_for(&self, path: &Path, sha256: &str) -> Result<Option<Report>> {
+        self.verdict_for(&key(path), sha256)
+    }
     fn verdict_for(&self, path: &str, sha256: &str) -> Result<Option<Report>> {
         let text: Option<String> = self
             .conn
