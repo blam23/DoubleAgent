@@ -141,6 +141,37 @@ pub struct AnalyzerConfig {
     pub base64_min_len: usize,
     /// Rule IDs to switch off, e.g. ["URL001"].
     pub disabled_rules: Vec<String>,
+    /// Rules switched off for some paths only (`[[analyzer.overrides]]`).
+    pub overrides: Vec<RuleOverride>,
+}
+
+/// Rule IDs to switch off under one path glob, until an optional date.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RuleOverride {
+    /// Glob matched against the full path, e.g. "**/docs/security/**".
+    pub path: String,
+    pub disabled_rules: Vec<String>,
+    /// Last day the override applies (YYYY-MM-DD). After it, the rules count again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+}
+
+impl RuleOverride {
+    fn expiry(&self) -> Option<Result<chrono::NaiveDate, chrono::ParseError>> {
+        self.expires
+            .as_deref()
+            .map(|d| chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d"))
+    }
+
+    /// Past its `expires` date. An unparsable date counts as expired (and fails `validate`).
+    pub fn expired(&self) -> bool {
+        match self.expiry() {
+            None => false,
+            Some(Ok(d)) => chrono::Local::now().date_naive() > d,
+            Some(Err(_)) => true,
+        }
+    }
 }
 
 impl Default for AnalyzerConfig {
@@ -172,12 +203,40 @@ impl Default for AnalyzerConfig {
                 "example.com",
                 "localhost",
                 "githubcopilot.com",
+                "npmjs.org",
+                "yarnpkg.com",
+                "pnpm.io",
+                "typescriptlang.org",
+                "docker.com",
+                "kubernetes.io",
+                "aws.amazon.com",
+                "vercel.com",
+                "react.dev",
+                "nextjs.org",
+                "tailwindcss.com",
+                "vite.dev",
+                "astral.sh",
+                "pydantic.dev",
+                "pytest.org",
+                "playwright.dev",
+                "w3.org",
+                "ietf.org",
+                "owasp.org",
+                "mitre.org",
+                "apache.org",
+                "gnu.org",
+                "cursor.com",
+                "modelcontextprotocol.io",
+                "schemastore.org",
+                "example.org",
+                "example.net",
             ]
             .iter()
             .map(|s| s.to_string())
             .collect(),
             base64_min_len: 120,
             disabled_rules: vec![],
+            overrides: vec![],
         }
     }
 }
@@ -416,6 +475,38 @@ fn strip_defaults(mine: toml::Table, defaults: &toml::Table) -> toml::Table {
 /// every default out in full, which froze them; a list still equal to one of these
 /// is dropped so the current default applies.
 const LEGACY_DEFAULTS: &[(&str, &str, &[&str])] = &[
+    // 0.1 default, before the 1.0 additions.
+    (
+        "analyzer",
+        "trusted_domains",
+        &[
+            "github.com",
+            "githubusercontent.com",
+            "gitlab.com",
+            "bitbucket.org",
+            "docs.rs",
+            "crates.io",
+            "rust-lang.org",
+            "npmjs.com",
+            "pypi.org",
+            "python.org",
+            "go.dev",
+            "golang.org",
+            "nodejs.org",
+            "mozilla.org",
+            "microsoft.com",
+            "apple.com",
+            "google.com",
+            "anthropic.com",
+            "openai.com",
+            "stackoverflow.com",
+            "wikipedia.org",
+            "readthedocs.io",
+            "example.com",
+            "localhost",
+            "githubcopilot.com",
+        ],
+    ),
     (
         "analyzer",
         "trusted_domains",
@@ -563,6 +654,14 @@ impl Config {
     /// Settings that load but probably don't mean what they used to.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = crate::score::retired_citations(&self.scoring);
+        for o in self.analyzer.overrides.iter().filter(|o| o.expired()) {
+            out.push(format!(
+                "analyzer.overrides for {} expired on {}; {} count again there",
+                o.path,
+                o.expires.as_deref().unwrap_or(""),
+                o.disabled_rules.join(", ")
+            ));
+        }
         if self.scan.max_file_size == LEGACY_MAX_FILE_SIZE {
             out.push(format!(
                 "scan.max_file_size is {LEGACY_MAX_FILE_SIZE}, the old default; files above 256 KB are only partly analyzed (the default is now {})",
@@ -582,6 +681,12 @@ impl Config {
             bail!("scoring.combine percentages must be <= 100");
         }
         crate::score::RuleSet::new(&self.scoring)?;
+        for o in &self.analyzer.overrides {
+            if let Some(Err(e)) = o.expiry() {
+                bail!("analyzer.overrides for {}: expires must be YYYY-MM-DD ({e})", o.path);
+            }
+            crate::scanner::glob_set(std::slice::from_ref(&o.path))?;
+        }
         Ok(())
     }
 

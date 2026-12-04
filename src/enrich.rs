@@ -156,7 +156,10 @@ fn downloaded_from(path: &Path) -> Option<String> {
 /// Files that don't apply to the folder they sit in: agent configs (settings, MCP lists)
 /// and skills, which load only when invoked.
 fn unscoped(path: &Path) -> bool {
-    crate::analyzer::is_agent_config(path) || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+    crate::analyzer::is_agent_config(path)
+        || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"))
+        || crate::scanner::is_on_demand(path)
+        || crate::scanner::is_memory_file(path)
 }
 
 /// Strip credentials from a remote URL before it is stored or reported.

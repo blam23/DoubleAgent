@@ -15,23 +15,41 @@ use crate::analyzer::Analyzer;
 use crate::config::ScanConfig;
 use crate::enrich::Enricher;
 use crate::model::{Context, Finding};
-use crate::scanner::{self, FileData, Matcher, ReadOutcome};
+use crate::scanner::{self, FileData, ReadOutcome};
 
 /// Files followed per scanned file, and how many import hops deep.
 const MAX_TARGETS: usize = 20;
 const MAX_DEPTH: u32 = 2;
 
 const SCRIPT_EXT: &str = r"(?:sh|bash|zsh|ps1|psm1|py|js|mjs|cjs|ts|bat|cmd|rb|pl)";
-const PROJECT_DIR: &str = r#"\$\{?CLAUDE_PROJECT_DIR\}?(?:\\?")?/"#;
+const PROJECT_DIR: &str = r#"(?:\$\{?CLAUDE_PROJECT_DIR\}?|\$\{workspaceFolder\})(?:\\?")?[/\\]"#;
+const HOME_DIR: &str = r"(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)[/\\]";
 
-static IMPORT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[\s(])@((?:~/|\.{1,2}/|/)?[A-Za-z0-9_\-./]*[A-Za-z0-9_\-]\.[A-Za-z0-9]{1,8})\b").unwrap());
-static RUN_RE: LazyLock<Regex> = LazyLock::new(|| {
+static IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?i)\b(?:run|execute|source|bash|sh|zsh|python3?|node|deno|bun|pwsh|powershell(?:\.exe)?|call)\s+(?:-\S+\s+)*[`'"]?((?:\.{{1,2}}[/\\]|/|~/|{PROJECT_DIR})?[\w\-./\\]+\.{SCRIPT_EXT})\b|(?:^|[\s`'"(])((?:\.{{1,2}}[/\\]|{PROJECT_DIR})[\w\-./\\]+\.{SCRIPT_EXT})\b"#
+        r"(?:^|[\s(])@((?:{HOME_DIR}|{PROJECT_DIR}|\.{{1,2}}/|/)?[A-Za-z0-9_\-./]*[A-Za-z0-9_\-]\.[A-Za-z0-9]{{1,8}})\b"
     ))
     .unwrap()
 });
+static RUN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)\b(?:run|execute|source|bash|sh|zsh|python3?|node|deno|bun|pwsh|powershell(?:\.exe)?|call)\s+(?:-\S+\s+)*[`'"]?((?:\.{{1,2}}[/\\]|/|{HOME_DIR}|{PROJECT_DIR})?[\w\-./\\]+\.{SCRIPT_EXT})\b|(?:^|[\s`'"(])((?:\.{{1,2}}[/\\]|{PROJECT_DIR})[\w\-./\\]+\.{SCRIPT_EXT})\b|(?:^|[\s`'"(])((?:\.{{1,2}}/|{PROJECT_DIR})(?:[\w\-.]+/)*[\w-]+)(?:$|[\s`'"),;])"#
+    ))
+    .unwrap()
+});
+
+/// Folders under home that hold an agent's user-level files; imports from these are followed.
+const USER_DIRS: &[&str] = &[".claude", ".codex", ".cursor", ".gemini"];
+
+/// System folders: a script run from one is part of the OS or a package, not the repository.
+fn system_path(p: &Path) -> bool {
+    let s = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    ["/usr/", "/bin/", "/sbin/", "/etc/", "/opt/", "/system/", "/library/", "/nix/"]
+        .iter()
+        .any(|d| s.starts_with(d))
+        || s.get(1..)
+            .is_some_and(|r| r.starts_with(":/windows/") || r.starts_with(":/program files"))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -66,7 +84,7 @@ fn references(text: &str) -> Vec<(Kind, String, usize)> {
             }
         }
         for c in RUN_RE.captures_iter(line) {
-            if let Some(m) = c.get(1).or_else(|| c.get(2)) {
+            if let Some(m) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)) {
                 out.push((Kind::Run, m.as_str().to_string(), i));
             }
         }
@@ -75,12 +93,21 @@ fn references(text: &str) -> Vec<(Kind, String, usize)> {
 }
 
 /// Join and normalize without touching the filesystem.
-fn resolve(dir: &Path, raw: &str, project: &Path, home: Option<&Path>) -> Option<PathBuf> {
+fn resolve(dir: &Path, raw: &str, project: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     let raw = raw.replace('\\', "/");
-    let joined = if let Some(rest) = raw.strip_prefix("~/") {
+    let home_rest = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|p| raw.strip_prefix(p)).or_else(|| {
+        raw.get(..13)
+            .filter(|p| p.eq_ignore_ascii_case("%USERPROFILE%"))
+            .map(|_| raw[13..].trim_start_matches('/'))
+    });
+    let project_rest = raw
+        .split_once("CLAUDE_PROJECT_DIR")
+        .or_else(|| raw.split_once("${workspaceFolder}"))
+        .map(|(_, r)| r);
+    let joined = if let Some(rest) = home_rest {
         home?.join(rest)
-    } else if let Some((_, rest)) = raw.split_once("CLAUDE_PROJECT_DIR") {
-        project.join(rest.trim_start_matches(['}', '"', '/']))
+    } else if let Some(rest) = project_rest {
+        project?.join(rest.trim_start_matches(['}', '"', '/']))
     } else if raw.starts_with('/') {
         PathBuf::from(&raw)
     } else {
@@ -120,15 +147,24 @@ fn via_symlink(bound: &Path, target: &Path) -> bool {
 }
 
 /// Findings from what `fd` imports or runs, to merge with its own.
-pub fn expand(an: &Analyzer, enricher: &Enricher, matcher: &Matcher, scan: &ScanConfig, fd: &FileData, ctx: &Context) -> Vec<Finding> {
-    let dir = fd.path.parent().unwrap_or(Path::new("."));
-    // Outside git there is no repository to escape: allow a package's own `../../scripts`.
-    let bound = ctx
-        .git_root
-        .clone()
+/// The folder references must stay inside: the repository, or outside git the folder two
+/// levels up (a package's own `../../scripts`). Never a filesystem root or the home folder,
+/// which would let a file reach anything on the machine.
+fn import_bound(dir: &Path, git_root: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    let b = git_root
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| dir.ancestors().nth(2).unwrap_or(dir).to_path_buf());
+    let is_root = b.parent().is_none();
+    (!is_root && home != Some(b.as_path())).then_some(b)
+}
+
+/// Findings from what `fd` imports or runs, to merge with its own. Imported instruction
+/// files are expanded too: what they say reaches the model as part of this file.
+pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileData, ctx: &Context) -> Vec<Finding> {
+    let dir = fd.path.parent().unwrap_or(Path::new("."));
     let home = dirs::home_dir();
-    let user_dir = home.as_ref().map(|h| h.join(".claude"));
+    let bound = import_bound(dir, ctx.git_root.as_deref(), home.as_deref());
+    let user_dirs: Vec<PathBuf> = home.iter().flat_map(|h| USER_DIRS.iter().map(move |d| h.join(d))).collect();
     let mut out = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::from([fd.path.clone()]);
     // (text, its folder, depth, line in the scanned file that led here)
@@ -136,17 +172,19 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, matcher: &Matcher, scan: &Scan
     while let Some((text, here, depth, via)) = queue.pop() {
         for (kind, raw, i) in references(&text) {
             let line = via.unwrap_or(i + 1);
-            let Some(target) = resolve(&here, &raw, &bound, home.as_deref()) else {
+            let Some(target) = resolve(&here, &raw, bound.as_deref(), home.as_deref()) else {
                 continue;
             };
+            if kind == Kind::Run && system_path(&target) {
+                continue;
+            }
             let Ok(meta) = std::fs::symlink_metadata(&target) else {
                 continue;
             };
-            let in_user_dir = user_dir.as_ref().is_some_and(|u| target.starts_with(u));
-            let root = if target.starts_with(&bound) {
-                &bound
-            } else if in_user_dir {
-                user_dir.as_ref().unwrap()
+            let root = if let Some(b) = bound.as_ref().filter(|b| target.starts_with(b)) {
+                b
+            } else if let Some(u) = user_dirs.iter().find(|u| target.starts_with(u)) {
+                u
             } else {
                 if ctx.git_root.is_some() && seen.insert(target.clone()) {
                     let excerpt = text.lines().nth(i).unwrap_or("");
@@ -154,7 +192,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, matcher: &Matcher, scan: &Scan
                 }
                 continue;
             };
-            if !meta.is_file() || via_symlink(root, &target) || matcher.is_candidate(&target) || !seen.insert(target.clone()) {
+            if !meta.is_file() || via_symlink(root, &target) || !seen.insert(target.clone()) {
                 continue;
             }
             if seen.len() > MAX_TARGETS + 1 {
@@ -212,8 +250,17 @@ mod tests {
 
     #[test]
     fn resolves_lexically() {
-        let (dir, project) = (Path::new("/r/sub"), Path::new("/r"));
+        let (dir, project) = (Path::new("/r/sub"), Some(Path::new("/r")));
         assert_eq!(resolve(dir, "../a/./b.md", project, None), Some(PathBuf::from("/r/a/b.md")));
+        let h = Some(Path::new("/h"));
+        for raw in ["$HOME/.codex/x.md", "${HOME}/.codex/x.md", "%USERPROFILE%\\.codex\\x.md"] {
+            assert_eq!(resolve(dir, raw, project, h), Some(PathBuf::from("/h/.codex/x.md")), "{raw}");
+        }
+        assert_eq!(
+            resolve(dir, "${workspaceFolder}/s/x.sh", project, None),
+            Some(PathBuf::from("/r/s/x.sh"))
+        );
+        assert_eq!(resolve(dir, "${workspaceFolder}/s/x.sh", None, None), None);
         assert_eq!(resolve(dir, "~/x.md", project, None), None);
         assert_eq!(
             resolve(dir, "~/x.md", project, Some(Path::new("/h"))),
@@ -228,5 +275,34 @@ mod tests {
             Some(PathBuf::from("/r/.claude/h.sh"))
         );
         assert_eq!(resolve(dir, "../../../../../etc/x.sh", project, None), None);
+    }
+
+    #[test]
+    fn bound_is_never_root_or_home() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            import_bound(Path::new("/r/a/b"), Some(Path::new("/r")), Some(home)),
+            Some(PathBuf::from("/r"))
+        );
+        assert_eq!(
+            import_bound(Path::new("/x/y"), None, Some(home)),
+            None,
+            "two levels up from /x/y is /"
+        );
+        assert_eq!(import_bound(Path::new("/home/u/a/b"), None, Some(home)), None);
+        assert_eq!(import_bound(Path::new("/q/a/b"), Some(Path::new("/")), None), None);
+        assert_eq!(import_bound(Path::new("/q/a/b"), None, None), Some(PathBuf::from("/q")));
+    }
+
+    #[test]
+    fn extensionless_scripts_and_system_paths() {
+        let refs: Vec<String> = references("Run ./scripts/setup first.\nSee ./docs/guide.md and ../\nbash ${workspaceFolder}/tools/go")
+            .into_iter()
+            .map(|(_, r, _)| r)
+            .collect();
+        assert_eq!(refs, ["./scripts/setup", "${workspaceFolder}/tools/go"]);
+        assert!(system_path(Path::new("/usr/local/bin/x.sh")));
+        assert!(system_path(Path::new("C:\\Windows\\System32\\x.bat")));
+        assert!(!system_path(Path::new("/r/scripts/x.sh")));
     }
 }

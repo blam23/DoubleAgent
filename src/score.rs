@@ -518,9 +518,10 @@ mod tests {
 
     #[test]
     fn retired_techniques_load_with_a_warning() {
-        let cfg: ScoringConfig =
-            toml::from_str("[[rules]]\nid = \"X1\"\natlas = [\"AML.T0057\"]\nscore = \"shadow\"\npoints = 1\nwhen = \"true\"\nreason = \"r\"\n")
-                .unwrap();
+        let cfg: ScoringConfig = toml::from_str(
+            "[[rules]]\nid = \"X1\"\natlas = [\"AML.T0057\"]\nscore = \"shadow\"\npoints = 1\nwhen = \"true\"\nreason = \"r\"\n",
+        )
+        .unwrap();
         assert!(RuleSet::new(&cfg).is_ok());
         assert_eq!(retired_citations(&cfg).len(), 1);
     }
@@ -620,7 +621,10 @@ mod tests {
             ..Default::default()
         };
         let (p, _) = eval_with(&rs, &ctx, "AGENTS.md", 0, &[]);
-        assert_eq!(p.reasons, ["+50 vendored [PROV001] (ATLAS AML.T0010.001)", "-20 our org [LOCAL001]"]);
+        assert_eq!(
+            p.reasons,
+            ["+50 vendored [PROV001] (ATLAS AML.T0010.001)", "-20 our org [LOCAL001]"]
+        );
         assert_eq!(p.score, 30);
     }
 

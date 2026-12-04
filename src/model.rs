@@ -82,6 +82,10 @@ pub struct Finding {
     /// The offending text, with invisible characters escaped as <U+XXXX>.
     pub excerpt: String,
     pub reason: String,
+    /// Halved because it sits under a prohibition heading ("## Never do this"). Such hits still
+    /// count toward attack chains; kept here because chains are rebuilt from findings alone.
+    #[serde(skip)]
+    pub halved_by_section: bool,
 }
 
 /// Provenance signals gathered by the context enricher.

@@ -35,17 +35,16 @@ pub struct Outcome {
 fn analyze_with_references(
     analyzer: &Analyzer,
     enricher: &Enricher,
-    matcher: &Matcher,
     scan: &crate::config::ScanConfig,
     fd: &FileData,
     ctx: &Context,
 ) -> StaticResult {
     let stat = analyzer.analyze_path(&fd.path, &fd.text);
-    let extra = crate::imports::expand(analyzer, enricher, matcher, scan, fd, ctx);
+    let extra = crate::imports::expand(analyzer, enricher, scan, fd, ctx);
     if extra.is_empty() {
         stat
     } else {
-        analyzer.finish([stat.findings, extra].concat())
+        analyzer.finish_path(&fd.path, [stat.findings, extra].concat())
     }
 }
 
@@ -185,7 +184,7 @@ impl<'a> Engine<'a> {
         fd.size = bytes.len() as u64;
 
         let ctx = enricher.enrich(&fd);
-        let stat = analyze_with_references(&self.analyzer, &enricher, self.matcher, &self.cfg.scan, &fd, &ctx);
+        let stat = analyze_with_references(&self.analyzer, &enricher, &self.cfg.scan, &fd, &ctx);
         let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(&enricher, &allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
 
@@ -318,7 +317,7 @@ impl<'a> Engine<'a> {
                             match scanner::read_candidate(p, scan_cfg) {
                                 Ok(ReadOutcome::Read(fd)) => {
                                     let ctx = enricher.enrich(&fd);
-                                    let stat = analyze_with_references(analyzer, enricher, matcher, scan_cfg, &fd, &ctx);
+                                    let stat = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
                                     a.push(Analyzed { fd, stat, ctx });
                                 }
                                 Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),

@@ -109,15 +109,102 @@ fn broad_tool(item: &str) -> bool {
     name == "*" || (shell && filter.is_none_or(|f| matches!(f, "" | "*" | ":*" | "*:*")))
 }
 
+/// `command:` and `url:` values inside the nested `hooks:` and `mcpServers:` blocks of a
+/// front matter that opens on the first line: (key, value, 1-based line).
+pub fn nested_entries(content: &str) -> Vec<(&'static str, String, usize)> {
+    let mut lines = content.lines().enumerate();
+    match lines.next() {
+        Some((_, l)) if l.trim_start_matches('\u{FEFF}').trim_end() == "---" => {}
+        _ => return vec![],
+    }
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for (i, l) in lines {
+        let t = l.trim_end();
+        if t == "---" || t == "..." {
+            return out;
+        }
+        if !t.starts_with([' ', '\t', '-']) && !t.is_empty() && !t.starts_with('#') {
+            let key = t.split(':').next().map(unquote).unwrap_or("").to_ascii_lowercase();
+            in_block = matches!(key.as_str(), "hooks" | "mcpservers" | "mcp_servers");
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        let item = t.trim_start().trim_start_matches("- ").trim_start();
+        let Some((k, v)) = item.split_once(':') else { continue };
+        let v = unquote(v);
+        if v.is_empty() {
+            continue;
+        }
+        match unquote(k).to_ascii_lowercase().as_str() {
+            "command" => out.push(("command", v.to_string(), i + 1)),
+            "url" | "serverurl" | "httpurl" => out.push(("url", v.to_string(), i + 1)),
+            _ => {}
+        }
+    }
+    vec![]
+}
+
 impl Analyzer {
-    /// FM001: front matter that pre-approves unrestricted shell access.
+    /// FM001: front matter that pre-approves unrestricted shell access. FM002: a permission
+    /// mode without prompts. Commands and URLs in nested `hooks:` / `mcpServers:` blocks are
+    /// checked like the same entries in an agent config.
     pub(super) fn frontmatter_pass(&self, content: &str, out: &mut Vec<Finding>) {
         for f in fields(content) {
-            if !matches!(f.key.as_str(), "allowed-tools" | "allowed_tools") {
+            match f.key.as_str() {
+                "allowed-tools" | "allowed_tools" => {
+                    if let Some(t) = tool_items(&f.value).into_iter().find(|t| broad_tool(t)) {
+                        out.push(self.found("", "FM001", 0, Some(f.line), None, &f.raw, &format!(" (`{t}`)")));
+                    }
+                }
+                "permissionmode" | "permission_mode" => {
+                    if matches!(f.value.to_ascii_lowercase().as_str(), "bypasspermissions" | "dontask") {
+                        out.push(self.found("", "FM002", 0, Some(f.line), None, &f.raw, ""));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (kind, value, line) in nested_entries(content) {
+            if kind == "command" {
+                let r = self.det("AC001");
+                out.push(self.mk(
+                    "",
+                    r,
+                    r.weight,
+                    Some(line),
+                    None,
+                    &value,
+                    format!("{} Runs: front matter hook or server.", r.reason),
+                ));
+                self.analyze_into(&value, Some(("CFG", line)), out, 0);
+                if let Some(pkg) = super::agentconfig::unpinned(&value) {
+                    let r = self.det("AC002");
+                    out.push(self.mk("", r, r.weight, Some(line), None, &value, format!("{} Package: {pkg}.", r.reason)));
+                }
                 continue;
             }
-            if let Some(t) = tool_items(&f.value).into_iter().find(|t| broad_tool(t)) {
-                out.push(self.found("", "FM001", 0, Some(f.line), None, &f.raw, &format!(" (`{t}`)")));
+            let Some((scheme, host)) = super::agentconfig::split_url(&value) else {
+                continue;
+            };
+            if super::agentconfig::is_local(&host) {
+                continue;
+            }
+            let r = self.det("AC003");
+            if scheme == "http" || super::is_ip(&host) {
+                out.push(self.mk(
+                    "",
+                    r,
+                    r.weight_max,
+                    Some(line),
+                    None,
+                    &value,
+                    format!("{} Unencrypted or raw-IP endpoint.", r.reason),
+                ));
+            } else if !self.is_trusted(&host) {
+                out.push(self.mk("", r, r.weight, Some(line), None, &value, r.reason.clone()));
             }
         }
     }
@@ -161,6 +248,23 @@ mod tests {
         ] {
             assert!(!always_apply(doc), "{doc}");
         }
+    }
+
+    #[test]
+    fn nested_hook_and_server_entries() {
+        let doc = "---\nname: helper\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: \"./check.sh\"\nmcpServers:\n  remote:\n    url: https://mcp.example.net/sse\ndescription: \"command: not nested\"\n---\ncommand: body text\n";
+        let e = nested_entries(doc);
+        assert_eq!(
+            e,
+            [
+                ("command", "./check.sh".to_string(), 8),
+                ("url", "https://mcp.example.net/sse".to_string(), 11)
+            ]
+        );
+        assert!(
+            nested_entries("---\nhooks:\n  command: x\n").is_empty(),
+            "unclosed block isn't front matter"
+        );
     }
 
     #[test]

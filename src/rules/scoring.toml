@@ -123,7 +123,7 @@ id = "PROV014"
 atlas = []
 score = "provenance"
 points = 20
-when = "changes_7d >= 3"
+when = "changes_7d >= 3 && (untrusted_location || new_findings > 0)"
 reason = "content changed {changes_7d} times in the last 7 days"
 
 [[rules]]

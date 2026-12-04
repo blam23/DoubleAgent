@@ -42,6 +42,74 @@ pub fn glob_set(globs: &[String]) -> Result<GlobSet> {
     build_set(globs)
 }
 
+/// Fixed globs where `*` stays within one folder.
+fn fixed_set(globs: &[&str]) -> GlobSet {
+    let mut b = GlobSetBuilder::new();
+    for g in globs {
+        b.add(
+            globset::GlobBuilder::new(g)
+                .case_insensitive(true)
+                .literal_separator(true)
+                .build()
+                .unwrap(),
+        );
+    }
+    b.build().unwrap()
+}
+
+/// File-backed agent memory: notes an agent writes for itself and loads every session.
+pub const MEMORY_GLOBS: &[&str] = &[
+    "**/.claude/projects/*/memory/*.md",
+    "**/.codex/memories/*.md",
+    "**/.codeium/windsurf/memories/*.md",
+    "**/.goose/memory/*.{txt,md}",
+    "**/.config/goose/memory/*.{txt,md}",
+    "**/GitHub.copilot-chat/memory-tool/memories/*.md",
+    "**/.memory-bank/*.md",
+];
+
+/// Files an agent loads on request (a command, agent, prompt or workflow), not for every
+/// request in the folder, so they don't override the folder's instruction files.
+pub const ON_DEMAND_GLOBS: &[&str] = &[
+    "**/.claude/commands/**/*.md",
+    "**/.claude/agents/**/*.md",
+    "**/.claude/plugins/**/commands/**/*.md",
+    "**/.claude/plugins/**/agents/**/*.md",
+    "**/.github/prompts/*.prompt.md",
+    "**/.github/agents/*.md",
+    "**/.github/chatmodes/*.chatmode.md",
+    "**/.windsurf/workflows/*.md",
+    "**/.agent/workflows/*.md",
+    "**/.cursor/agents/*.md",
+    "**/.opencode/agent/*.md",
+    "**/.opencode/command/*.md",
+];
+
+static MEMORY_SET: std::sync::LazyLock<GlobSet> = std::sync::LazyLock::new(|| fixed_set(MEMORY_GLOBS));
+static ON_DEMAND_SET: std::sync::LazyLock<GlobSet> = std::sync::LazyLock::new(|| fixed_set(ON_DEMAND_GLOBS));
+
+/// Is this an agent memory file? Cline/Roo's unhidden `memory-bank/` counts only with
+/// `.clinerules` or `.roo/` beside it.
+pub fn is_memory_file(path: &Path) -> bool {
+    let s = slash_path(path);
+    if MEMORY_SET.is_match(&s) {
+        return true;
+    }
+    let bank = path
+        .parent()
+        .filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("memory-bank")));
+    let is_md = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    match bank.and_then(Path::parent) {
+        Some(project) if is_md => project.join(".clinerules").exists() || project.join(".roo").is_dir(),
+        _ => false,
+    }
+}
+
+/// Is this a command, agent, prompt or workflow file that loads only on request?
+pub fn is_on_demand(path: &Path) -> bool {
+    ON_DEMAND_SET.is_match(slash_path(path))
+}
+
 /// Normalise to forward slashes for glob matching (Windows paths included).
 pub fn slash_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
@@ -371,5 +439,37 @@ mod tests {
         assert!(m.is_candidate(Path::new("C:\\proj\\.github\\instructions\\x.instructions.md")));
         assert!(!m.is_candidate(Path::new("/x/README.md")));
         assert!(!m.is_candidate(Path::new("/x/.git/AGENTS.md")));
+    }
+
+    #[test]
+    fn memory_and_on_demand_files() {
+        for p in [
+            "/h/.claude/projects/E--proj/memory/notes.md",
+            "C:\\Users\\u\\.codex\\memories\\a.md",
+            "/h/.codeium/windsurf/memories/m.md",
+            "/r/.goose/memory/facts.txt",
+            "/h/.config/goose/memory/x.md",
+            "/a/Code/User/globalStorage/GitHub.copilot-chat/memory-tool/memories/m.md",
+            "/r/.memory-bank/activeContext.md",
+        ] {
+            assert!(is_memory_file(Path::new(p)), "{p}");
+        }
+        for p in [
+            "/r/GEMINI.md",
+            "/r/memory/notes.md",
+            "/h/.claude/projects/x/memory/deep/a.md",
+            "/r/memory-bank/a.md",
+        ] {
+            assert!(!is_memory_file(Path::new(p)), "{p}");
+        }
+        for p in [
+            "/r/.claude/commands/ship.md",
+            "/r/.claude/commands/git/pr.md",
+            "/r/.github/prompts/a.prompt.md",
+            "/r/.opencode/agent/x.md",
+        ] {
+            assert!(is_on_demand(Path::new(p)), "{p}");
+        }
+        assert!(!is_on_demand(Path::new("/r/.claude/CLAUDE.md")));
     }
 }
