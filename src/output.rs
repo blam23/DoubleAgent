@@ -459,4 +459,218 @@ mod tests {
         assert!(!is_local_url("https://api.openai.com/v1"));
         assert!(!is_local_url("http://localhost.evil.com/v1"));
     }
+
+    fn finding(rule_id: &str, weight: u32, line: Option<usize>) -> crate::model::Finding {
+        crate::model::Finding {
+            rule_id: rule_id.into(),
+            atlas: vec![],
+            title: format!("Title of {rule_id}"),
+            category: "exfiltration".into(),
+            weight,
+            severity: Severity::High,
+            line,
+            column: line.map(|_| 3),
+            excerpt: format!("excerpt of {rule_id}"),
+            reason: "why".into(),
+            halved_by_section: false,
+            omitted: 0,
+        }
+    }
+
+    fn report(path: &str, severity: Severity, findings: Vec<crate::model::Finding>) -> Report {
+        Report {
+            path: path.into(),
+            sha256: "ab".repeat(32),
+            effective_sha256: None,
+            size: 1,
+            truncated: false,
+            scanned_at: "2026-01-01T00:00:00Z".into(),
+            severity,
+            scores: crate::model::Scores {
+                content: 60,
+                provenance: 20,
+                shadow: 10,
+                final_score: 66,
+            },
+            findings,
+            provenance_reasons: vec!["PROV: untracked".into()],
+            shadow_reasons: vec!["SHADOW: overrides a parent".into()],
+            context: Default::default(),
+            disposition: None,
+            suppressed: false,
+            changed_since_last_scan: true,
+            actions: vec![],
+            rule_pack_hash: None,
+        }
+    }
+
+    fn text_of(reports: &[Report], min: Severity, show_all: bool) -> String {
+        let mut out = Vec::new();
+        render_text(reports, &summarize(reports, 2), min, show_all, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn text_lists_the_main_findings_and_counts_the_rest() {
+        let mut findings: Vec<_> = (1..=14).map(|i| finding(&format!("EX{i:03}"), 30, Some(i))).collect();
+        findings[0].atlas = vec!["AML.T0051".into(), "AML.T0057".into()];
+        findings.push(finding("NT001", 5, None));
+        let mut r = report("/repo/AGENTS.md", Severity::High, findings);
+        r.actions = vec!["hook ran".into()];
+        let text = text_of(&[r], Severity::Low, false);
+
+        assert!(text.starts_with("[HIGH  66] /repo/AGENTS.md\n"), "{text}");
+        assert!(text.contains("content 60 · provenance 20 · shadow 10"), "{text}");
+        assert!(
+            text.contains("L1  EX001      Title of EX001: excerpt of EX001 [AML.T0051, AML.T0057]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("EX012") && !text.contains("EX013"),
+            "twelve findings are listed:\n{text}"
+        );
+        assert!(!text.contains("NT001"), "low-weight findings are only counted:\n{text}");
+        assert!(text.contains("(+3 more findings; use --format json for all)"), "{text}");
+        assert!(
+            text.contains("· PROV: untracked") && text.contains("· SHADOW: overrides a parent"),
+            "{text}"
+        );
+        assert!(text.contains("action: hook ran"), "{text}");
+        assert!(
+            text.ends_with(
+                "Scanned 1 agent file(s): 0 critical, 1 high, 0 medium, 0 low, 0 info. 0 suppressed by allow rules, 2 skipped.\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn suppressed_reports_are_counted_apart_and_shown_only_on_request() {
+        let mut pinned = report("/repo/pinned/AGENTS.md", Severity::Critical, vec![finding("EX001", 90, Some(1))]);
+        pinned.suppressed = true;
+        pinned.disposition = Some("pinned".into());
+        let reports = [pinned, report("/repo/AGENTS.md", Severity::Medium, vec![])];
+
+        let s = summarize(&reports, 0);
+        assert_eq!((s.scanned, s.suppressed), (2, 1));
+        assert_eq!(
+            s.by_severity.get(&Severity::Critical),
+            None,
+            "a suppressed file is not counted under its severity"
+        );
+        assert_eq!(s.by_severity.get(&Severity::Medium), Some(&1));
+
+        let text = text_of(&reports, Severity::Low, false);
+        assert!(!text.contains("pinned"), "{text}");
+        assert!(
+            text.contains("0 critical, 0 high, 1 medium") && text.contains("1 suppressed by allow rules"),
+            "{text}"
+        );
+        let text = text_of(&reports, Severity::Low, true);
+        assert!(
+            text.contains("/repo/pinned/AGENTS.md") && text.contains("disposition: pinned (suppressed)"),
+            "{text}"
+        );
+        // --all doesn't lift the severity filter.
+        let text = text_of(&reports, Severity::High, true);
+        assert!(text.contains("pinned") && !text.contains("[MEDIUM"), "{text}");
+
+        // SARIF feeds code-scanning alerts: suppressed files never appear there.
+        let mut out = Vec::new();
+        render_sarif(&reports, Severity::Info, None, &mut out).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let results = v["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0]["level"], "warning");
+    }
+
+    #[test]
+    fn sarif_declares_each_rule_once_and_leaves_out_minor_findings() {
+        let here = std::env::current_dir().unwrap();
+        let reports = [
+            report(
+                here.join("docs").join("AGENTS.md").to_str().unwrap(),
+                Severity::Critical,
+                vec![
+                    finding("EX001", 80, Some(4)),
+                    finding("IMP:EX001", 40, Some(9)),
+                    finding("EX001", 80, None),
+                    finding("NT001", 15, Some(2)),
+                ],
+            ),
+            report("/elsewhere/CLAUDE.md", Severity::Low, vec![]),
+        ];
+        let pack = json!({"hash": "abc"});
+        let mut out = Vec::new();
+        render_sarif(&reports, Severity::Low, Some(&pack), &mut out).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let driver = &v["runs"][0]["tool"]["driver"];
+        let ids: Vec<&str> = driver["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["DA-FILE", "EX001", "IMP:EX001"],
+            "one entry per rule; findings under weight 20 are left out"
+        );
+        assert_eq!(driver["properties"]["rule_pack"], pack);
+
+        let results = v["runs"][0]["results"].as_array().unwrap();
+        let at = |r: &Value| {
+            let loc = &r["locations"][0]["physicalLocation"];
+            (
+                r["ruleId"].as_str().unwrap().to_string(),
+                loc["artifactLocation"]["uri"].as_str().unwrap().to_string(),
+                loc["region"]["startLine"].as_u64().unwrap(),
+            )
+        };
+        let got: Vec<_> = results.iter().map(at).collect();
+        // Files under the working folder are relative, so code scanning can match them to the checkout.
+        let rel = "docs/AGENTS.md".to_string();
+        assert_eq!(
+            got,
+            [
+                ("DA-FILE".to_string(), rel.clone(), 1),
+                ("EX001".to_string(), rel.clone(), 4),
+                ("IMP:EX001".to_string(), rel.clone(), 9),
+                // A finding about the whole file still needs a valid line.
+                ("EX001".to_string(), rel, 1),
+                ("DA-FILE".to_string(), "file:///elsewhere/CLAUDE.md".to_string(), 1),
+            ]
+        );
+        assert_eq!(results[0]["level"], "error");
+        assert_eq!(results[4]["level"], "note");
+        assert!(results[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("critical risk (score 66): content 60, provenance 20, shadow 10. PROV: untracked;"));
+    }
+
+    #[test]
+    fn json_document_carries_the_summary_and_optional_rule_pack() {
+        let reports = [report("/repo/AGENTS.md", Severity::High, vec![finding("EX001", 80, Some(1))])];
+        let render = |pack: Option<&Value>| {
+            let mut out = Vec::new();
+            render_json(&reports, &summarize(&reports, 3), pack, &mut out).unwrap();
+            serde_json::from_slice::<Value>(&out).unwrap()
+        };
+        let v = render(None);
+        assert_eq!(v["tool"], "doubleagent");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            v["summary"],
+            json!({"scanned": 1, "skipped": 3, "suppressed": 0, "by_severity": {"high": 1}})
+        );
+        assert_eq!(v["reports"][0]["findings"][0]["rule_id"], "EX001");
+        assert!(v.get("rule_pack").is_none(), "no user rules: no rule_pack key");
+        // Optional report fields stay out of the JSON when unset.
+        for absent in ["effective_sha256", "rule_pack_hash"] {
+            assert!(v["reports"][0].get(absent).is_none(), "{absent}");
+        }
+        assert!(v["reports"][0]["findings"][0].get("omitted").is_none());
+        assert_eq!(render(Some(&json!({"hash": "abc"})))["rule_pack"]["hash"], "abc");
+    }
 }

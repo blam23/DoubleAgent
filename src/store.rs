@@ -521,4 +521,142 @@ mod tests {
         assert_eq!(store.content_changes_since(Path::new("f"), "2026-10-19T00:00:00Z").unwrap(), 3);
         assert_eq!(store.content_changes_since(Path::new("f"), "2026-10-22T12:00:00Z").unwrap(), 1);
     }
+
+    fn temp_store() -> (tempfile::TempDir, Store) {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        (tmp, store)
+    }
+
+    #[test]
+    fn audit_verify_names_edited_and_removed_entries() {
+        let (_tmp, store) = temp_store();
+        assert_eq!(store.audit_verify().unwrap(), 0, "an empty log is intact");
+        for i in 1..=4 {
+            store.audit("scan", &format!("{i} files")).unwrap();
+        }
+        assert_eq!(store.audit_verify().unwrap(), 4);
+        let shown = store.audit_entries(2).unwrap();
+        assert_eq!(
+            shown.iter().map(|e| e.3.as_str()).collect::<Vec<_>>(),
+            ["3 files", "4 files"],
+            "the newest entries, oldest first"
+        );
+
+        // Rewriting what an entry says.
+        store.conn.execute("UPDATE audit SET detail='0 files' WHERE id=2", []).unwrap();
+        let err = store.audit_verify().unwrap_err().to_string();
+        assert!(err.contains("entry 2") && err.contains("modified"), "{err}");
+        store.conn.execute("UPDATE audit SET detail='2 files' WHERE id=2", []).unwrap();
+        assert_eq!(store.audit_verify().unwrap(), 4);
+
+        // Backdating an entry.
+        let ts: String = store.conn.query_row("SELECT ts FROM audit WHERE id=3", [], |r| r.get(0)).unwrap();
+        store
+            .conn
+            .execute("UPDATE audit SET ts='2020-01-01T00:00:00Z' WHERE id=3", [])
+            .unwrap();
+        assert!(store.audit_verify().unwrap_err().to_string().contains("entry 3"));
+        store.conn.execute("UPDATE audit SET ts=?1 WHERE id=3", params![ts]).unwrap();
+
+        // Removing an entry breaks the link from the one after it.
+        store.conn.execute("DELETE FROM audit WHERE id=2", []).unwrap();
+        let err = store.audit_verify().unwrap_err().to_string();
+        assert!(err.contains("chain broken at entry 3"), "{err}");
+
+        // Later entries don't paper over the break.
+        store.audit("scan", "5 files").unwrap();
+        assert!(store.audit_verify().is_err());
+    }
+
+    #[test]
+    fn a_rewritten_entry_with_a_recomputed_hash_still_breaks_the_chain() {
+        let (_tmp, store) = temp_store();
+        for i in 1..=3 {
+            store.audit("scan", &format!("{i} files")).unwrap();
+        }
+        let (ts, prev): (String, String) = store
+            .conn
+            .query_row("SELECT ts, prev_hash FROM audit WHERE id=2", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        let forged = chain_hash(&prev, &ts, "scan", "0 files");
+        store
+            .conn
+            .execute("UPDATE audit SET detail='0 files', hash=?1 WHERE id=2", params![forged])
+            .unwrap();
+        let err = store.audit_verify().unwrap_err().to_string();
+        assert!(err.contains("chain broken at entry 3"), "{err}");
+    }
+
+    /// A report as 0.1 stored it: none of the fields added since.
+    const OLD_REPORT: &str = r#"{"path":"/repo/AGENTS.md","sha256":"aa11","size":10,"truncated":false,
+        "scanned_at":"2026-01-01T00:00:00Z","severity":"high",
+        "scores":{"content":70,"provenance":10,"shadow":0,"final_score":72},
+        "findings":[{"rule_id":"PI001","title":"t","category":"prompt-injection","weight":70,"severity":"high",
+                     "line":1,"column":1,"excerpt":"e","reason":"r"}],
+        "provenance_reasons":[],"shadow_reasons":[],
+        "context":{"git_root":null,"git_remote":null,"git_tracked":null,"last_commit":null,"dependency_dir":null,
+                   "location_hint":null,"symlink_target":null,"world_writable":false,"recently_modified":false,
+                   "parents":[],"siblings":[]},
+        "disposition":null,"suppressed":false,"changed_since_last_scan":true,"actions":[]}"#;
+
+    #[test]
+    fn a_database_from_an_older_version_opens_with_its_data() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let db = tmp.path().join("state.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files(path TEXT PRIMARY KEY, file_id TEXT, size INTEGER, mtime INTEGER, sha256 TEXT,
+                   first_seen TEXT, last_seen TEXT, last_severity TEXT, last_score INTEGER, present INTEGER DEFAULT 1);
+                 CREATE TABLE verdicts(id INTEGER PRIMARY KEY, path TEXT, sha256 TEXT, ts TEXT, severity TEXT, score INTEGER, report TEXT);
+                 CREATE TABLE ai_cache(k TEXT);
+                 CREATE TABLE allow_rules(id INTEGER PRIMARY KEY, kind TEXT, pattern TEXT, sha256 TEXT, note TEXT, created TEXT);
+                 CREATE TABLE quarantine(id INTEGER PRIMARY KEY, original_path TEXT, stored_path TEXT, sha256 TEXT, ts TEXT,
+                   restored INTEGER DEFAULT 0);
+                 CREATE TABLE audit(id INTEGER PRIMARY KEY, ts TEXT, action TEXT, detail TEXT, prev_hash TEXT, hash TEXT);
+                 INSERT INTO files VALUES('/repo/AGENTS.md','id1',10,5,'aa11','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','high',72,1);
+                 INSERT INTO allow_rules(kind,pattern,sha256,note,created)
+                   VALUES('pin','/repo/AGENTS.md','aa11',NULL,'2026-01-01T00:00:00Z');
+                 INSERT INTO quarantine(original_path,stored_path,sha256,ts)
+                   VALUES('/repo/AGENTS.md','/q/x.quarantined','aa11','2026-01-02T00:00:00Z');",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO verdicts(path,sha256,ts,severity,score,report)
+                 VALUES('/repo/AGENTS.md','aa11','2026-01-01T00:00:00Z','high',72,?1)",
+                params![OLD_REPORT],
+            )
+            .unwrap();
+        }
+        // Twice: the upgrade must also be safe to repeat.
+        for _ in 0..2 {
+            let store = Store::open(&db).unwrap();
+            let path = Path::new("/repo/AGENTS.md");
+            let row = store.get_file(path).unwrap().expect("the file row survives");
+            assert_eq!((row.sha256.as_str(), row.size, row.mtime), ("aa11", 10, 5));
+            assert_eq!(
+                row.effective_sha256, "aa11",
+                "rows from before effective hashes compare by their own hash"
+            );
+            assert_eq!(row.last_severity.as_deref(), Some("high"));
+
+            let reports = store.latest_reports(Severity::Info).unwrap();
+            assert_eq!(reports.len(), 1, "stored reports still parse");
+            assert_eq!(reports[0].effective(), "aa11");
+            assert_eq!(reports[0].findings[0].rule_id, "PI001");
+            assert!(store.latest_reports(Severity::Critical).unwrap().is_empty());
+
+            let pins = store.list_allow().unwrap();
+            assert_eq!((pins[0].kind.as_str(), pins[0].sha256.as_deref()), ("pin", Some("aa11")));
+            let held = store.list_quarantine().unwrap();
+            assert_eq!(held.len(), 1);
+            assert!(!held[0].manual && !held[0].restored);
+            let why = held[0].report.as_ref().expect("the verdict for that content explains the entry");
+            assert_eq!(why.severity, Severity::High);
+
+            // The content seen before the upgrade is the starting point for change counting.
+            assert_eq!(store.content_changes_since(path, "2000-01-01T00:00:00Z").unwrap(), 0);
+        }
+    }
 }

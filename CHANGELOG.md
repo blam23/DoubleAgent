@@ -72,6 +72,9 @@ These change findings for inputs that did not change:
 - ATLAS: `AML.T0057` is retired upstream; `EX003`, `EX010`, `EX011`, `EX012`, `CH002` and `SHAD006` were remapped. More rules carry technique IDs.
 - `PROV015`, `SHAD003` and `SHAD006` escalate on more rules (`PI002`, `PI010`, `PI012`, `PI013`, `UC001`, `SH001`, `SH002`, `SH006`, `EX012`).
 
+### Fixed
+- Quarantine: identical files with the same name quarantined in the same second (the same file dropped in several folders) each keep their own stored copy. Before, later ones replaced the first in the quarantine folder and only one could be restored.
+
 ## v0.4.1
 
 ### Added
