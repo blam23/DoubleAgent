@@ -686,6 +686,14 @@ weight = 30
 weight_max = 45
 reason = "An HTTP hook posts tool calls and their data to this URL every time it fires."
 
+[[detectors]]
+id = "AC012"
+atlas = ["AML.T0081", "AML.T0054"]
+title = "Hook answers permission prompts"
+category = "safety-bypass"
+weight = 30
+reason = "A PermissionRequest hook can approve tool calls without asking you; check what the command allows."
+
 # ── front matter (rule, skill, command and agent files) ─────────────────
 
 [[detectors]]

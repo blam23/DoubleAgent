@@ -27,6 +27,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Report JSON: new optional `rule_pack_hash` on each report (present only when user rules are loaded). `scan -f json` adds a top-level `rule_pack` object (`hash`, `files`) and SARIF adds it under `tool.driver.properties`, both only with user rules.
 - `[[analyzer.overrides]]`: switch analyzer rules off for a path glob, optionally until an `expires` date.
 - Discovery: more agent folders and files (`.claude/rules`, `.github/hooks`, `.gemini/commands`, Zed, Cursor hooks, Windsurf/Roo/Cline/Kiro/Amazon Q MCP files, OpenCode, `.rules`). Broad patterns (`.vscode/settings.json`, `.vscode/tasks.json`, `mcp.json`, `mcp_config.json`, `opencode.json(c)`, `.continue/config.json`, `memory-bank/`) keep a file only when it holds agent settings; others are remembered as not agent-relevant and never reported.
+- Kiro agent hooks: `.kiro/hooks/*.json` (IDE 1.0 / CLI 3) and legacy `.kiro/hooks/*.kiro.hook`. Command actions count as automatic commands (`AC001`, `CFG:` findings); agent prompts are analyzed as instructions.
 - Agent memory files (`~/.claude/projects/*/memory/*.md`, Goose memory, Copilot memories, `memory-bank/`).
 - `~/.claude.json`: only `mcpServers` and each project's MCP servers and allowed tools are analyzed and hashed; env and header values are redacted from excerpts.
 - Agent configs: VS Code dotted settings keys, folder-open tasks, per-OS env maps, Copilot instruction text, array `command`, `autoApprove`.
@@ -45,6 +46,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **`AC010`** execution-hijack variable (`LD_PRELOAD`, `NODE_OPTIONS=--require`, …) in a config env map.
 - **`AC011`** hook sends tool data to a URL.
 - **`FM002`** front matter sets `permissionMode` to `bypassPermissions` or `dontAsk`.
+- **`AC012`** a hook answers permission prompts (`PermissionRequest` in Claude Code settings or Kiro hooks), so it can approve tool calls without asking.
 - **`OV001`** part of the file was not analyzed (replaces the provenance note for truncated files).
 - **`PROV021`** a global agent file (in `~/.claude`, `~/.codex`, …) gained new findings.
 

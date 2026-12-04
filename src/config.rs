@@ -122,6 +122,8 @@ impl Default for ScanConfig {
                 "**/.roo/mcp.json",
                 "**/cline_mcp_settings.json",
                 "**/.kiro/settings/mcp.json",
+                "**/.kiro/hooks/*.json",
+                "**/.kiro/hooks/*.kiro.hook",
                 "**/.amazonq/mcp.json",
                 // Broad names, kept only when they hold an agent key (agentconfig::content_gated).
                 "**/.vscode/settings.json",

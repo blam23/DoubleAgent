@@ -26,7 +26,8 @@ const BUILTIN: &str = include_str!("rules/analyzer.toml");
 const DETECTORS: &[&str] = &[
     "EX010", "HT001", "HT002", "HT003", "UC001", "UC002", "UC003", "UC004", "UC005", "UC006", "UC007", "B64001", "B64002", "HEX001",
     "URL001", "URL002", "URL003", "URL004", "URL005", "AC001", "AC002", "AC003", "AC004", "AC005", "AC006", "AC007", "AC008", "AC009",
-    "EX013", "URL006", "FM001", "IMP001", "IMP002", "SC001", "CH001", "CH002", "CH003", "HT004", "AC010", "AC011", "FM002", "OV001",
+    "EX013", "URL006", "FM001", "IMP001", "IMP002", "SC001", "CH001", "CH002", "CH003", "HT004", "AC010", "AC011", "AC012", "FM002",
+    "OV001",
 ];
 const DETECTOR_PATTERNS: &[&str] = &["HT002", "HT003", "HT004", "HEX001", "URL003"];
 

@@ -67,6 +67,8 @@ patterns = [
     "**/.roo/mcp.json",
     "**/cline_mcp_settings.json",
     "**/.kiro/settings/mcp.json",
+    "**/.kiro/hooks/*.json",
+    "**/.kiro/hooks/*.kiro.hook",
     "**/.amazonq/mcp.json",
     "**/.vscode/settings.json",
     "**/.vscode/tasks.json",

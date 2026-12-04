@@ -20,7 +20,7 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 | `AML.T0074` | Masquerading | Look-alike and deceptive URLs (`URL004`-`URL006`). |
 | `AML.T0077` | LLM Response Rendering | Data leaked through rendered links and images (`EX012`). |
 | `AML.T0080.000` | AI Agent Context Poisoning: Memory | Instructions to write into the agent's memory (`CF004`). |
-| `AML.T0081` | Modify AI Agent Configuration | Changes to agent settings, rules that always apply, global files gaining findings (`PROV021`). |
+| `AML.T0081` | Modify AI Agent Configuration | Changes to agent settings, rules that always apply, global files gaining findings (`PROV021`), hooks that answer permission prompts (`AC012`). |
 | `AML.T0083` | Credentials from AI Agent Configuration | Credentials held in agent or tool configuration. |
 | `AML.T0086` | Exfiltration via AI Agent Tool Invocation | Data sent out through tools the agent calls. |
 | `AML.T0098` | AI Agent Tool Credential Harvesting | Credentials fetched through agent tools. |
