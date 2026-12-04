@@ -232,12 +232,14 @@ enum ServiceCmd {
     Files { directory: Option<PathBuf> },
 }
 
-fn main() {
+// Returning instead of calling process::exit lets destructors and atexit handlers run
+// (on Windows, ExitProcess skips the latter, which drops coverage profiles).
+fn main() -> std::process::ExitCode {
     match run() {
-        Ok(code) => std::process::exit(code),
+        Ok(code) => std::process::ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("error: {e:#}");
-            std::process::exit(2);
+            std::process::ExitCode::from(2)
         }
     }
 }
