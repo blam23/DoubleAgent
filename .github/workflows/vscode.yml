@@ -79,7 +79,7 @@ jobs:
       run: |
         npm ci
         node scripts/bundle-server.mjs ../target/release/${{ matrix.exe }} ${{ matrix.target }}
-        npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders --allow-missing-repository --skip-license
+        npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders --allow-missing-repository
     - uses: actions/upload-artifact@v4
       with:
         name: doubleagent-vsix-${{ matrix.target }}
