@@ -36,6 +36,24 @@ fn fixture(root: &Path) {
     );
 }
 
+/// `allow pin` with the same config of its own as `scan`, never the user's.
+fn pin(db: &Path, file: &Path) {
+    let config = db.with_file_name("test-config.toml");
+    if !config.exists() {
+        std::fs::write(&config, "").unwrap();
+    }
+    let st = Command::new(BIN)
+        .arg("--config")
+        .arg(&config)
+        .arg("--db")
+        .arg(db)
+        .args(["allow", "pin"])
+        .arg(file)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
 fn scan(root: &Path, db: &Path, extra: &[&str]) -> (i32, Value) {
     scan_with(root, db, extra, "")
 }
@@ -439,14 +457,7 @@ fn a_changed_import_changes_the_effective_hash() {
     let (_, v) = scan(tmp.path(), &db, &[]);
     assert_eq!(report_for(&v, "repo/AGENTS.md")["changed_since_last_scan"], false);
 
-    let st = Command::new(BIN)
-        .arg("--db")
-        .arg(&db)
-        .args(["allow", "pin"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    pin(&db, &file);
     let (_, v) = scan(tmp.path(), &db, &["--all"]);
     assert_eq!(report_for(&v, "repo/AGENTS.md")["disposition"], "pinned");
 
@@ -471,14 +482,7 @@ fn pin_suppresses_until_changed() {
     fixture(tmp.path());
     let db = tmp.path().join("state.db");
     let file = tmp.path().join("repo/sub/AGENTS.md");
-    let st = Command::new(BIN)
-        .arg("--db")
-        .arg(&db)
-        .args(["allow", "pin"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    pin(&db, &file);
 
     let (_, v) = scan(tmp.path(), &db, &[]);
     assert!(
@@ -506,7 +510,14 @@ fn audit_log_verifies() {
     fixture(tmp.path());
     let db = tmp.path().join("state.db");
     scan(tmp.path(), &db, &[]);
-    let out = Command::new(BIN).arg("--db").arg(&db).args(["audit", "verify"]).output().unwrap();
+    let out = Command::new(BIN)
+        .arg("--config")
+        .arg(db.with_file_name("test-config.toml"))
+        .arg("--db")
+        .arg(&db)
+        .args(["audit", "verify"])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
