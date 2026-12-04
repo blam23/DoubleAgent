@@ -145,7 +145,7 @@ impl Allow {
         }
         if let Some(remote) = &ctx.git_remote {
             for r in self.rules.iter().filter(|r| r.kind == "remote") {
-                if remote.contains(&r.pattern) {
+                if score::remote_matches(remote, &r.pattern) {
                     return Some(format!("allowed by remote rule #{}", r.id));
                 }
             }
@@ -265,6 +265,7 @@ impl<'a> Engine<'a> {
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (prov, shadow) = self.rules.evaluate(&Facts::new(&Subject {
+            path,
             ctx: &ctx,
             cfg: &self.cfg.provenance,
             file_name: &name,
@@ -484,6 +485,7 @@ impl<'a> Engine<'a> {
             let parents: Vec<&ParentInfo> = a.ctx.parents.iter().filter_map(|p| parent_cache.get(p)).collect();
             let name = a.fd.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (prov, shadow) = self.rules.evaluate(&Facts::new(&Subject {
+                path: &a.fd.path,
                 ctx: &a.ctx,
                 cfg: &self.cfg.provenance,
                 file_name: &name,

@@ -869,6 +869,9 @@ fn run() -> Result<i32> {
                 AllowCmd::Remote { pattern, note } => {
                     let id = store.add_allow("remote", &pattern, None, note.as_deref())?;
                     println!("Added remote rule #{id}: {pattern} (critical findings still surface)");
+                    for w in doubleagent::score::remote_warnings([pattern.as_str()], "remote rule") {
+                        eprintln!("warning: {w}");
+                    }
                 }
                 AllowCmd::List => {
                     let rules = store.list_allow()?;

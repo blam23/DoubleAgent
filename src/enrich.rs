@@ -241,6 +241,30 @@ fn unscoped(path: &Path) -> bool {
         || crate::scanner::is_memory_file(path)
 }
 
+/// Folders under home holding user-level agent settings, rules and memory.
+const USER_AGENT_DIRS: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cursor",
+    ".codeium",
+    ".config/goose",
+    ".config/opencode",
+];
+
+/// A user-level agent file outside any repository: `~/.claude.json`, files under the
+/// agents' home folders, Copilot's memory under app data. Such files are rewritten by the
+/// tools themselves and never live in a repo, so repo-based provenance doesn't apply.
+pub fn is_global(path: &Path, ctx: &Context) -> bool {
+    if ctx.git_root.is_some() || ctx.archive.is_some() {
+        return false;
+    }
+    if crate::analyzer::is_home_claude_json(path) || crate::scanner::slash_path(path).contains("/GitHub.copilot-chat/") {
+        return true;
+    }
+    dirs::home_dir().is_some_and(|h| USER_AGENT_DIRS.iter().any(|d| path.starts_with(h.join(d))))
+}
+
 /// Strip credentials from a remote URL before it is stored or reported.
 fn sanitize_remote(u: &str) -> String {
     if let Some((scheme, rest)) = u.split_once("://") {
@@ -289,10 +313,20 @@ impl<'a> Enricher<'a> {
         if let Some(r) = self.repos.lock().unwrap().get(&root) {
             return r.clone();
         }
+        // `origin`, or else the first other remote (a fork's `upstream`, a renamed remote).
         let remote = if self.git_ok {
-            run_git(&root, &["config", "--get", "remote.origin.url"])
+            run_git(&root, &["config", "--get-regexp", r"^remote\..*\.url$"])
                 .filter(|(ok, _)| *ok)
-                .map(|(_, s)| sanitize_remote(&s))
+                .and_then(|(_, s)| {
+                    let urls: Vec<(String, String)> = s
+                        .lines()
+                        .filter_map(|l| l.split_once(' ').map(|(k, v)| (k.to_string(), v.trim().to_string())))
+                        .collect();
+                    urls.iter()
+                        .find(|(k, _)| k == "remote.origin.url")
+                        .or_else(|| urls.first())
+                        .map(|(_, v)| sanitize_remote(v))
+                })
                 .filter(|s| !s.is_empty())
         } else {
             None
@@ -375,6 +409,33 @@ impl<'a> Enricher<'a> {
             .unwrap_or_default();
         v.sort();
         self.dir_listing.lock().unwrap().insert(dir.to_path_buf(), v.clone());
+        v
+    }
+
+    /// Folder-wide rule files kept in subfolders of `dir` (`.github/instructions/`,
+    /// `.cursor/rules/`, ...): they apply to `dir` like its own instruction files (cached).
+    fn rule_folder_files_in(&self, dir: &Path) -> Vec<PathBuf> {
+        let key = dir.join("\0rule-folders");
+        if let Some(v) = self.dir_listing.lock().unwrap().get(&key) {
+            return v.clone();
+        }
+        let mut v: Vec<PathBuf> = Vec::new();
+        let copilot = dir.join(".github").join("copilot-instructions.md");
+        if copilot.is_file() {
+            v.push(copilot);
+        }
+        for sub in [".github/instructions", ".cursor/rules", ".claude/rules", ".windsurf/rules"] {
+            if let Ok(rd) = std::fs::read_dir(dir.join(sub)) {
+                v.extend(
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                        .map(|e| e.path())
+                        .filter(|p| self.matcher.is_candidate(p) && !unscoped(p)),
+                );
+            }
+        }
+        v.sort();
+        self.dir_listing.lock().unwrap().insert(key, v.clone());
         v
     }
 
@@ -469,6 +530,12 @@ impl<'a> Enricher<'a> {
             for p in self.instruction_files_in(d) {
                 ctx.parents.push(p);
             }
+            // Not the file itself or its peers in the same rules folder: they don't shadow each other.
+            for p in self.rule_folder_files_in(d) {
+                if p != *path && p.parent() != Some(dir) {
+                    ctx.parents.push(p);
+                }
+            }
             if stop.as_deref() == Some(d) {
                 break;
             }
@@ -486,6 +553,45 @@ mod tests {
     use super::*;
     use crate::config::ScanConfig;
     use crate::scanner::{read_candidate, ReadOutcome};
+
+    #[test]
+    fn rule_folders_in_ancestors_are_parents() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let r = tmp.path();
+        for f in [
+            ".github/copilot-instructions.md",
+            ".cursor/rules/style.mdc",
+            "sub/AGENTS.md",
+            "sub/.cursor/rules/a.mdc",
+            "sub/.cursor/rules/b.mdc",
+        ] {
+            std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+            std::fs::write(r.join(f), "x\n").unwrap();
+        }
+        let cfg = ProvenanceConfig {
+            use_git: false,
+            ..ProvenanceConfig::default()
+        };
+        let scan = ScanConfig::default();
+        let matcher = Matcher::new(&scan).unwrap();
+        let en = Enricher::new(&cfg, &matcher);
+        let parents = |f: &str| {
+            let ReadOutcome::Read(fd) = read_candidate(&r.join(f), &scan).unwrap() else {
+                panic!()
+            };
+            en.enrich(&fd).parents
+        };
+        let p = parents("sub/AGENTS.md");
+        assert!(p.contains(&r.join(".github/copilot-instructions.md")), "{p:?}");
+        assert!(p.contains(&r.join(".cursor/rules/style.mdc")), "{p:?}");
+        // A rules file is not shadowed by itself or its peers.
+        let p = parents("sub/.cursor/rules/a.mdc");
+        assert!(
+            !p.contains(&r.join("sub/.cursor/rules/a.mdc")) && !p.contains(&r.join("sub/.cursor/rules/b.mdc")),
+            "{p:?}"
+        );
+        assert!(p.contains(&r.join("sub/AGENTS.md")), "{p:?}");
+    }
 
     #[test]
     fn parses_ls_files_z() {

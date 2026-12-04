@@ -35,7 +35,8 @@ id = "PROV003"
 atlas = []
 score = "provenance"
 points = 10
-when = "!in_git"
+# User-level agent files (is_global) never live in a repository.
+when = "!in_git && !is_global"
 reason = "not inside a git repository"
 
 [[rules]]
@@ -44,7 +45,7 @@ atlas = []
 score = "provenance"
 points = 5
 when = "in_git && !has_remote"
-reason = "repository has no origin remote"
+reason = "repository has no remote"
 
 [[rules]]
 id = "PROV005"
@@ -91,7 +92,8 @@ id = "PROV010"
 atlas = []
 score = "provenance"
 points = 10
-when = "recently_modified && untrusted_location"
+# Global files are rewritten by the tools themselves: only a change that adds findings counts.
+when = "recently_modified && untrusted_location && (!is_global || new_findings > 0)"
 reason = "appeared/changed within the last {recent_hours}h"
 
 [[rules]]
@@ -107,7 +109,7 @@ id = "PROV012"
 atlas = []
 score = "provenance"
 points = 5
-when = "changed && untrusted_location"
+when = "changed && untrusted_location && (!is_global || new_findings > 0)"
 reason = "changed since the last scan"
 
 [[rules]]
@@ -123,7 +125,7 @@ id = "PROV014"
 atlas = []
 score = "provenance"
 points = 20
-when = "changes_7d >= 3 && (untrusted_location || new_findings > 0)"
+when = "changes_7d >= 3 && (untrusted_location || new_findings > 0) && (!is_global || new_findings > 0)"
 reason = "content changed {changes_7d} times in the last 7 days"
 
 [[rules]]
@@ -235,3 +237,11 @@ score = "shadow"
 points = 20
 when = "has_parent && content >= parent_content + 30"
 reason = "much riskier than its parent(s) (content {content} vs {parent_content})"
+
+[[rules]]
+id = "PROV021"
+atlas = ["AML.T0081"]
+score = "provenance"
+points = 25
+when = "is_global && new_findings > 0"
+reason = "a user-level agent file outside any repository gained {new_findings} new kind(s) of finding; every project on this machine loads it"

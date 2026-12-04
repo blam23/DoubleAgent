@@ -794,6 +794,10 @@ impl Config {
     /// Settings that load but probably don't mean what they used to.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = crate::score::retired_citations(&self.scoring);
+        out.extend(crate::score::remote_warnings(
+            self.provenance.trusted_remotes.iter().map(String::as_str),
+            "provenance.trusted_remotes entry",
+        ));
         for o in self.analyzer.overrides.iter().filter(|o| o.expired()) {
             out.push(format!(
                 "analyzer.overrides for {} expired on {}; {} count again there",
