@@ -27,6 +27,8 @@ pub struct FileRow {
     pub first_seen: String,
     pub last_seen: String,
     pub last_severity: Option<String>,
+    /// Fingerprint of the baseline entries applied when it was last rated ("" for none).
+    pub baseline_key: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -132,6 +134,7 @@ impl Store {
         )?;
         add_column(&tx, "files", "effective_sha256", "TEXT")?;
         add_column(&tx, "files", "agent_relevant", "INTEGER DEFAULT 1")?;
+        add_column(&tx, "files", "baseline_key", "TEXT")?;
         // Databases created before manual / report existed.
         add_column(&tx, "quarantine", "manual", "INTEGER DEFAULT 0")?;
         add_column(&tx, "quarantine", "report", "TEXT")?;
@@ -144,7 +147,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,effective_sha256 FROM files WHERE path=?1",
+                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,effective_sha256,baseline_key FROM files WHERE path=?1",
                 params![key(path)],
                 |r| {
                     let sha256 = r.get::<_, Option<String>>(4)?.unwrap_or_default();
@@ -158,6 +161,7 @@ impl Store {
                         first_seen: r.get(5)?,
                         last_seen: r.get(6)?,
                         last_severity: r.get(7)?,
+                        baseline_key: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
                     })
                 },
             )
@@ -244,6 +248,13 @@ impl Store {
                 params![p, serde_json::to_string(r)?, ts, r.scores.final_score as i64],
             )?;
         }
+        Ok(())
+    }
+
+    /// Remember which baseline entries the file's stored verdict was rated with.
+    pub fn set_baseline_key(&self, path: &Path, baseline_key: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE files SET baseline_key=?2 WHERE path=?1", params![key(path), baseline_key])?;
         Ok(())
     }
 

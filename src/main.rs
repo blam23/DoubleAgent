@@ -336,25 +336,6 @@ fn print_scoring_rules(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Baselines of the repositories holding the scan roots. A baseline counts only when it is
-/// committed and unchanged since HEAD; an edited or untracked one could accept findings
-/// that nobody reviewed, so it is ignored with a warning.
-fn worktree_baselines(roots: &[PathBuf]) -> Vec<(PathBuf, baseline::Baseline)> {
-    let mut out: Vec<(PathBuf, baseline::Baseline)> = Vec::new();
-    for r in roots {
-        let Some(root) = gitdiff::repo_root(r) else { continue };
-        if out.iter().any(|(p, _)| *p == root) {
-            continue;
-        }
-        match baseline::committed(&root) {
-            Ok(Some(b)) => out.push((root, b)),
-            Ok(None) => {}
-            Err(warning) => eprintln!("warning: {warning}"),
-        }
-    }
-    out
-}
-
 /// The repository holding `path` (default: the current folder).
 fn repo_of(path: Option<PathBuf>) -> Result<PathBuf> {
     let start = absolute(path.as_deref().unwrap_or(Path::new(".")));
@@ -628,6 +609,9 @@ fn run() -> Result<i32> {
             no_baseline,
         } => {
             let mut baselines = Vec::new();
+            // Without --diff, each file's repository's committed baseline (looked up per file,
+            // so nested repositories under a scan root count too).
+            let repo_baselines = diff.is_none() && !no_baseline;
             let (found, skipped) = if let Some(base) = &diff {
                 if paths.len() > 1 {
                     bail!("--diff takes at most one path (a folder in the repository)");
@@ -639,7 +623,9 @@ fn run() -> Result<i32> {
                 }
                 let changes = gitdiff::diff_tree(&root, base)?;
                 let mut targets = gitdiff::select(&root, &changes, &matcher, &cfg.scan);
-                targets.retain(|p| p.starts_with(&start));
+                // Compared like the diff's own paths: git's casing can differ from the argument's.
+                let start_key = gitdiff::path_key(&start);
+                targets.retain(|p| gitdiff::path_key(p).starts_with(&start_key));
                 if !no_baseline {
                     // The base's copy: a change under review can't accept its own findings.
                     if let Some(bytes) = gitdiff::blob_at(&root, base, baseline::FILE_NAME)? {
@@ -652,9 +638,6 @@ fn run() -> Result<i32> {
                 (targets, vec![])
             } else {
                 let roots = resolve_roots(paths, &cfg)?;
-                if !no_baseline {
-                    baselines = worktree_baselines(&roots);
-                }
                 let (mut found, zips, skipped) = if cfg.scan.archives {
                     scanner::walk_with_archives(&roots, &cfg.scan, &matcher)
                 } else {
@@ -669,7 +652,10 @@ fn run() -> Result<i32> {
                 skip_unchanged: false,
             };
             // Accepted findings are dropped inside the engine, before actions, recording and outputs.
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_baselines(baselines);
+            let mut engine = Engine::new(&cfg, &store, &matcher, opts)?.with_baselines(baselines);
+            if repo_baselines {
+                engine = engine.with_repo_baselines();
+            }
             let mut outcome = engine.process(found)?;
             outcome.skipped.extend(skipped);
             if outcome.accepted > 0 {
@@ -705,8 +691,9 @@ fn run() -> Result<i32> {
                 apply_actions: false,
                 skip_unchanged: false,
             };
-            // Read-only: nothing is stored, acted on, logged or posted.
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?.read_only();
+            // Read-only: nothing is stored, acted on, logged or posted. Findings the file's
+            // repository has accepted are left out, as `scan` leaves them out.
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.read_only().with_repo_baselines();
             let outcome = engine.process(vec![p.clone()])?;
             let Some(report) = outcome.reports.first() else {
                 if !outcome.not_agent.is_empty() {
@@ -739,8 +726,9 @@ fn run() -> Result<i32> {
                 apply_actions: false,
                 skip_unchanged: false,
             };
-            // Verdicts are recorded as by `scan --no-actions`, but nothing goes to the JSONL log or webhook.
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?.without_outputs();
+            // Read-only: recording verdicts here would make the next `scan` treat the files as
+            // already seen, and skip its first-seen notifications, hooks and webhooks.
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.read_only();
             run_baseline(cmd, &engine, &matcher, &cfg)
         }
         Cmd::GitHook { cmd } => run_git_hook(cmd),

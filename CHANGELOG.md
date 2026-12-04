@@ -10,7 +10,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - The default `scan.max_file_size` is 4 MB. A saved config that still has the old 256 KB value gets a warning; remove the line to use the new default.
 - Saved configs with the old default `filenames`, `patterns` or `trusted_domains` lists pick up the new defaults automatically (`LEGACY_DEFAULTS`). A customized list is left alone; compare it with `examples/config.toml`.
 - If `~/.claude.json` runs scripts, its effective hash now covers them: it shows as changed once on the first scan with this build, and a pin on it needs renewing.
-- The database gains `effective_sha256` and `agent_relevant` columns and a `file_references` table; existing databases are migrated on open.
+- The database gains `effective_sha256`, `agent_relevant` and `baseline_key` columns and a `file_references` table; existing databases are migrated on open.
 
 ### Report JSON
 - **New** `effective_sha256`: the file's own hash combined with the hashes of the files it imports or runs. Present only when it differs from `sha256`.
@@ -73,13 +73,13 @@ These change findings for inputs that did not change:
 - `PROV015`, `SHAD003` and `SHAD006` escalate on more rules (`PI002`, `PI010`, `PI012`, `PI013`, `UC001`, `SH001`, `SH002`, `SH006`, `EX012`).
 
 ### Fixed
-- Quarantine: identical files with the same name quarantined in the same second (the same file dropped in several folders) each keep their own stored copy. Before, later ones replaced the first in the quarantine folder and only one could be restored.
-- Security: a remote URL with `@` in its path (`https://evil.com/x@github.com/acme/repo.git`) can no longer pose as a trusted remote; userinfo is only removed from the host part (`trusted_remotes`, `allow remote`, `PROV005`).
+- Quarantine: identical files with the same name quarantined in the same second (the same file dropped in several folders) each keep their own stored copy. Before, later ones replaced the first in the quarantine folder and only one could be restored. The stored name is reserved atomically, so this also holds when a scan and the monitor quarantine at the same moment.
+- Security: a remote URL with `@` in its path (`https://evil.com/x@github.com/acme/repo.git`) can no longer pose as a trusted remote; userinfo is only removed from the host part, which ends at the first `/`, `?` or `#` (`trusted_remotes`, `allow remote`, `PROV005`).
 - Security: references to missing files no longer use up the 20-file import budget, so they can't hide a real imported or run file.
 - Security: documentation examples of a command no longer use up its 15-finding limit. Decoys in a doc fence had hidden later live hits, `NORM:` hits, `EX010` and `CH001`–`CH003`; the count of findings not listed is now exact.
 - Security: hosts such as `127.evil.com` or `127.0.0.1.nip.io` are no longer treated as local (`AC003`, `AC008`, `AC011`).
 - Security: a `.vscode/settings.json` key with thousands of dots no longer overflows the stack (dotted keys expand at most 16 levels).
-- Front matter checks (`FM001`, `FM002`, `alwaysApply`, MCP and hook commands) handle inline `#` comments, lists over several lines, values on the next line and MCP/hook `args:`. Front-matter `AC001` excerpts now include the arguments.
+- Front matter checks (`FM001`, `FM002`, `alwaysApply`, MCP and hook commands) handle `#` comments (inline and on lines of their own, at any indent), `\"` escapes in double-quoted values, lists over several lines, values on the next line and MCP/hook `args:` (also on the line below). Front-matter `AC001` excerpts now include the arguments.
 - Agent configs saved with a UTF-8 byte order mark are parsed instead of reported as `AC009`.
 - `AC003` excerpts no longer include credentials embedded in URLs.
 - Markdown files in subfolders of `memory-bank/` need `.clinerules` or `.roo/` beside the folder, like top-level ones; a filename match such as `memory-bank/CLAUDE.md` is always scanned.
@@ -91,17 +91,16 @@ These change findings for inputs that did not change:
 - `HT004` strips only matched code spans, so a stray backtick no longer hides a hidden HTML element later on the line.
 - Every run of variation-selector text on a line is decoded and analyzed (up to 64), not just the longest.
 - A crash when hex-decoding certain non-ASCII text.
-- Findings accepted in `.doubleagent-baseline.json` are dropped before scoring and actions: they no longer trigger quarantine, notifications, hooks, webhooks or JSONL entries, and stored verdicts reflect the baseline. `watch`, the service, the desktop app and the language server use the committed baseline of each file's repository too (re-read when it changes, and at least every minute).
-- `explain` no longer writes to the database or sends webhooks/JSONL, and says why a file with nothing for an agent isn't rated. `baseline create | update` no longer post webhooks or append JSONL.
+- Findings accepted in `.doubleagent-baseline.json` are dropped before scoring and actions: they no longer trigger quarantine, notifications, hooks, webhooks or JSONL entries, and stored verdicts reflect the baseline. `scan` (without `--diff`), `explain`, `watch`, the service, the desktop app and the language server use the committed baseline of each file's repository, including repositories nested under a scan root (re-read when it changes, and at least every minute). The monitors re-rate an unchanged file when the baseline entries for it change.
+- `explain` no longer writes to the database or sends webhooks/JSONL, and says why a file with nothing for an agent isn't rated. `baseline create | update` no longer write to the database, post webhooks or append JSONL, so a later `scan` still treats the files as first seen.
 - Change detection follows the effective hash everywhere: scripts referenced by `~/.claude.json` count as a change to it; findings that arrive through an imported or run file raise `PROV018`/`PROV021` and the global-file gating of `PROV010`/`PROV012`/`PROV014`; a pinned parent that imports files is trusted in subdirectory scans, watch events and the editor (`SHAD004`, `SHAD006`); the language server no longer keeps a stale service suppression after an imported file changes.
 - Opening an older database from several processes at once no longer fails with "duplicate column name" or "database is locked".
-- Identical files quarantined at the same moment can't overwrite each other's stored copy (the name is reserved atomically).
 - `report --history` shows the current score when it changes within the same severity.
 - A file that once scored at `quarantine_at` and was then edited into a file with nothing for an agent is no longer re-read on every reconcile.
 - Copilot Chat files count as global only under the editor's app-data storage, and user agent folders are matched without case on Windows.
 - File names with glob characters no longer pick up another file's git status.
 - `@` imports with Windows backslash paths (`@%USERPROFILE%\.claude\rules.md`) are followed, within the usual folder limits.
-- `scan --diff` finds files that reference a changed file even when the casing differs (Windows, macOS), and keeps non-UTF-8 file names on Unix.
+- `scan --diff` finds files that reference a changed file even when the casing differs (Windows, macOS), lists each file once and applies the folder argument without case there, and keeps non-UTF-8 file names on Unix.
 - `git-hook install`: a binary path containing `$`, backticks or quotes is no longer expanded by the shell in the not-found message.
 
 ## v0.4.1

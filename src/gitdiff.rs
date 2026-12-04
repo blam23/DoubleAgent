@@ -43,7 +43,7 @@ fn join_raw(root: &Path, raw: &[u8]) -> PathBuf {
 
 /// A path as `scan --diff` compares it: case folded where the file system usually ignores
 /// case (Windows, macOS), so a reference written `Docs/Setup.sh` matches git's `docs/setup.sh`.
-fn path_key(p: &Path) -> PathBuf {
+pub fn path_key(p: &Path) -> PathBuf {
     if cfg!(any(windows, target_os = "macos")) {
         PathBuf::from(p.to_string_lossy().to_lowercase())
     } else {
@@ -226,7 +226,7 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |p: PathBuf, out: &mut Vec<PathBuf>| {
-        if p.is_file() && seen.insert(p.clone()) {
+        if p.is_file() && seen.insert(path_key(&p)) {
             out.push(p);
         }
     };

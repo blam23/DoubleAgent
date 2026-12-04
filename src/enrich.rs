@@ -318,15 +318,13 @@ fn in_copilot_storage(path: &Path, config: Option<&Path>, home: Option<&Path>, f
 }
 
 /// Strip credentials from a remote URL before it is stored or reported. Userinfo is only
-/// in the authority (before the first `/`); an `@` in the path is kept.
+/// in the authority (before the first `/`, `?` or `#`); an `@` after it is kept.
 fn sanitize_remote(u: &str) -> String {
     if let Some((scheme, rest)) = u.split_once("://") {
-        let (authority, path) = rest.split_once('/').map_or((rest, None), |(a, p)| (a, Some(p)));
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
         if let Some((_, host)) = authority.rsplit_once('@') {
-            return match path {
-                Some(p) => format!("{scheme}://{host}/{p}"),
-                None => format!("{scheme}://{host}"),
-            };
+            return format!("{scheme}://{host}{tail}");
         }
     }
     u.to_string()
@@ -891,5 +889,12 @@ mod tests {
             sanitize_remote("https://tok@evil.com/x@github.com/acme/repo.git"),
             "https://evil.com/x@github.com/acme/repo.git"
         );
+        for spoof in [
+            "https://evil.com?@github.com/acme/repo.git",
+            "https://evil.com#@github.com/acme/repo.git",
+        ] {
+            assert_eq!(sanitize_remote(spoof), spoof);
+        }
+        assert_eq!(sanitize_remote("https://tok@host.example?x=1"), "https://host.example?x=1");
     }
 }

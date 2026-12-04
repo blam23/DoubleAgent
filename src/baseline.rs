@@ -110,6 +110,33 @@ impl Baseline {
         });
         before - findings.len()
     }
+
+    /// A short fingerprint of the entries for the file at `path` under `root`; "" when
+    /// there are none. Changes whenever an entry for that file is added or removed.
+    pub fn key_for(&self, root: &Path, path: &Path) -> String {
+        let Some(rel) = crate::gitdiff::rel_path(root, path) else {
+            return String::new();
+        };
+        let from = Entry {
+            path: rel.clone(),
+            rule_id: String::new(),
+            excerpt_hash: String::new(),
+        };
+        let mut h = Sha256::new();
+        let mut any = false;
+        for e in self.entries.range(from..).take_while(|e| e.path == rel) {
+            any = true;
+            h.update(e.rule_id.as_bytes());
+            h.update([0]);
+            h.update(e.excerpt_hash.as_bytes());
+            h.update([0]);
+        }
+        if any {
+            hex::encode(h.finalize())[..16].to_string()
+        } else {
+            String::new()
+        }
+    }
 }
 
 /// The baseline of the repository at `root`. It counts only when it is committed and

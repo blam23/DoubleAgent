@@ -225,7 +225,7 @@ pub struct Engine<'a> {
     rules: RuleSet,
     pub opts: RunOptions,
     /// (repository root, baseline): accepted findings are left out before scoring.
-    baselines: Vec<(PathBuf, Baseline)>,
+    baselines: Vec<(PathBuf, std::sync::Arc<Baseline>)>,
     /// Long-running monitors: also look up the committed baseline of each file's repository.
     repo_baselines: Option<RepoBaselines>,
     /// Write verdicts, references and the audit log to the store.
@@ -252,7 +252,7 @@ impl<'a> Engine<'a> {
 
     /// Leave out findings these baselines accept, before scoring, actions and recording.
     pub fn with_baselines(mut self, baselines: Vec<(PathBuf, Baseline)>) -> Self {
-        self.baselines = baselines;
+        self.baselines = baselines.into_iter().map(|(r, b)| (r, std::sync::Arc::new(b))).collect();
         self
     }
 
@@ -271,29 +271,44 @@ impl<'a> Engine<'a> {
         self
     }
 
-    /// Record verdicts but send nothing to the JSONL log or webhook (`baseline create`).
-    pub fn without_outputs(mut self) -> Self {
-        self.outputs = false;
-        self
-    }
-
-    /// Drop findings a baseline accepts and score the rest. Returns how many were dropped.
-    fn accept(&self, path: &Path, stat: &mut StaticResult) -> usize {
-        let mut removed: usize = self
-            .baselines
-            .iter()
-            .map(|(root, b)| b.accept(root, path, &mut stat.findings))
-            .sum();
+    /// The baselines that can accept findings of the file at `path`: the ones `scan` was
+    /// given, then the committed baseline of the file's repository (monitors, `scan`
+    /// without `--diff`), unless that root was already given.
+    fn applicable_baselines(&self, path: &Path) -> Vec<(PathBuf, std::sync::Arc<Baseline>)> {
+        let mut out: Vec<(PathBuf, std::sync::Arc<Baseline>)> = self.baselines.clone();
         if let Some(repos) = &self.repo_baselines {
             if let Some(root) = crate::gitdiff::repo_root(path) {
-                // A root `scan` already passed a baseline for is not looked up again.
-                if !stat.findings.is_empty() && !self.baselines.iter().any(|(r, _)| *r == root) {
+                if !out.iter().any(|(r, _)| *r == root) {
                     if let Some(b) = repos.get(&root) {
-                        removed += b.accept(&root, path, &mut stat.findings);
+                        out.push((root, b));
                     }
                 }
             }
         }
+        out
+    }
+
+    /// Fingerprint of the baseline entries for `path` ("" when none). Stored with the file,
+    /// so the reconcile fast path re-rates a file when a baseline entry for it comes or goes.
+    fn baseline_key(&self, path: &Path) -> String {
+        self.applicable_baselines(path)
+            .iter()
+            .map(|(root, b)| b.key_for(root, path))
+            .filter(|k| !k.is_empty())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    /// Drop findings a baseline accepts and score the rest. Returns how many were dropped.
+    fn accept(&self, path: &Path, stat: &mut StaticResult) -> usize {
+        if stat.findings.is_empty() {
+            return 0;
+        }
+        let removed: usize = self
+            .applicable_baselines(path)
+            .iter()
+            .map(|(root, b)| b.accept(root, path, &mut stat.findings))
+            .sum();
         if removed > 0 {
             stat.score = crate::analyzer::aggregate(&stat.findings);
         }
@@ -469,7 +484,13 @@ impl<'a> Engine<'a> {
                             .quarantine_at
                             .is_some_and(|at| row.last_severity.as_deref().and_then(Severity::parse).is_some_and(|s| s >= at));
                     let targets_changed = self.store.references(&p)?.iter().any(Target::stale);
-                    if row.size == size && row.mtime == mtime && row.file_id == fid && !due_for_quarantine && !targets_changed {
+                    if row.size == size
+                        && row.mtime == mtime
+                        && row.file_id == fid
+                        && !due_for_quarantine
+                        && !targets_changed
+                        && row.baseline_key == self.baseline_key(&p)
+                    {
                         out.unchanged += 1;
                         continue;
                     }
@@ -690,6 +711,7 @@ impl<'a> Engine<'a> {
             }
             if self.record {
                 self.store.record_report(&report, &a.fd.file_id, a.fd.mtime)?;
+                self.store.set_baseline_key(&report.path, &self.baseline_key(&report.path))?;
                 if report.context.archive.is_none() {
                     self.store.set_references(&report.path, &a.targets)?;
                 }
@@ -924,6 +946,65 @@ mod tests {
         assert_eq!(line.severity, r.severity);
     }
 
+    fn git_in(root: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
+    }
+
+    #[test]
+    fn the_reconcile_fast_path_rerates_files_when_their_baseline_entries_change() {
+        if !crate::gitdiff::available() {
+            return;
+        }
+        let mut f = fixture();
+        f.cfg.policy.quarantine_at = None;
+        let bad = f.root.join("vendor").join("AGENTS.md");
+        write(&bad, &injected());
+        git_in(&f.root, &["init", "-q"]);
+        fn reconcile(e: Engine<'_>) -> Engine<'_> {
+            let mut e = e.with_repo_baselines();
+            e.opts.skip_unchanged = true;
+            e.opts.apply_actions = false;
+            e
+        }
+        let first = f.run(std::slice::from_ref(&bad), reconcile);
+        let n = first.reports[0].findings.len();
+        assert!(n > 0);
+        assert_eq!(f.run(std::slice::from_ref(&bad), reconcile).unchanged, 1, "nothing changed");
+
+        // A baseline entry for the file is committed: the file is untouched but re-rated.
+        let file = f.root.join(crate::baseline::FILE_NAME);
+        let accepted = crate::baseline::Baseline::from_reports(&f.root, &first.reports);
+        std::fs::write(&file, accepted.to_json().unwrap()).unwrap();
+        git_in(&f.root, &["add", crate::baseline::FILE_NAME]);
+        git_in(&f.root, &["commit", "-q", "-m", "baseline"]);
+        let out = f.run(std::slice::from_ref(&bad), reconcile);
+        assert_eq!(out.unchanged, 0);
+        assert!(out.reports[0].findings.is_empty(), "{:?}", out.reports[0].findings);
+        assert_eq!(f.run(std::slice::from_ref(&bad), reconcile).unchanged, 1);
+
+        // The entries are revoked: re-rated again, with the findings back.
+        let none = crate::baseline::Baseline::from_reports(&f.root, &[]);
+        std::fs::write(&file, none.to_json().unwrap()).unwrap();
+        git_in(&f.root, &["commit", "-q", "-am", "revoke"]);
+        let out = f.run(std::slice::from_ref(&bad), reconcile);
+        assert_eq!(out.unchanged, 0);
+        assert_eq!(out.reports[0].findings.len(), n);
+    }
+
     #[test]
     fn monitors_use_the_committed_baseline_of_each_files_repository() {
         if !crate::gitdiff::available() {
@@ -936,23 +1017,7 @@ mod tests {
         assert!(!raw.reports[0].findings.is_empty());
         let accepted = crate::baseline::Baseline::from_reports(&f.root, &raw.reports);
         std::fs::write(f.root.join(crate::baseline::FILE_NAME), accepted.to_json().unwrap()).unwrap();
-        let git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&f.root)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
-        };
+        let git = |args: &[&str]| git_in(&f.root, args);
         git(&["init", "-q"]);
 
         // Not committed yet: it could accept findings nobody reviewed, so it is ignored.
@@ -988,11 +1053,5 @@ mod tests {
         assert!(f.store.get_file(&bad).unwrap().is_none());
         assert!(f.store.latest_reports(Severity::Info).unwrap().is_empty());
         assert!(f.store.audit_entries(10).unwrap().is_empty());
-
-        // Without outputs: recorded, but neither logged nor posted.
-        let out = f.run(std::slice::from_ref(&bad), |e| e.without_outputs());
-        assert!(out.notes.is_empty(), "{:?}", out.notes);
-        assert!(!jsonl.exists());
-        assert!(f.store.get_file(&bad).unwrap().is_some());
     }
 }

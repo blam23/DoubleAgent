@@ -154,8 +154,11 @@ fn parse_last_commit(s: &str) -> Option<(String, i64)> {
 pub fn parse_remote(s: &str) -> Option<(String, Vec<String>)> {
     let s = s.trim().to_ascii_lowercase();
     let (host, path) = if let Some((_, rest)) = s.split_once("://") {
-        // Userinfo is only in the authority: an `@` in the path must not move the host.
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        // Userinfo is only in the authority, which ends at `/`, `?` or `#` (RFC 3986): an
+        // `@` after any of them must not move the host.
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        let path = tail.strip_prefix('/').unwrap_or("");
         let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
         (authority.split(':').next().unwrap_or("").to_string(), path.to_string())
     } else if let Some((user_host, path)) = s.split_once(':').filter(|(h, _)| !h.contains('/')) {
@@ -549,6 +552,9 @@ mod tests {
             // An `@` in the path is not userinfo: the host stays evil.com.
             ("https://evil.com/x@github.com/acme/repo.git", "github.com/acme"),
             ("ssh://evil.com/x@github.com/acme/repo.git", "github.com/acme"),
+            // The authority also ends at `?` and `#`.
+            ("https://evil.com?@github.com/acme/repo.git", "github.com/acme"),
+            ("https://evil.com#@github.com/acme/repo.git", "github.com/acme"),
         ] {
             assert!(!remote_matches(remote, pattern), "{remote} !~ {pattern}");
         }

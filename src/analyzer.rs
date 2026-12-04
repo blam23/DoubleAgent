@@ -705,6 +705,7 @@ impl Analyzer {
             let third =
                 (next.is_some() && i + 2 < lines.len() && joinable(&lines, &fenced, i + 1)).then(|| (lines[i + 2], norm[i + 2].as_str()));
             let pair = next.map(|(_, nn)| format!("{n} {nn}"));
+            let triple = pair.as_ref().zip(third).map(|(p, (_, nt))| format!("{p} {nt}"));
             for (r, rule) in self.rules.iter().enumerate() {
                 let re = rule.re();
                 // Pass 1 already reported a hit that counts; negated decoys don't stop this pass.
@@ -726,12 +727,11 @@ impl Analyzer {
                     }
                 }
                 // Three lines: the match starts on this line and ends on the third.
-                if let (false, Some(p), Some((raw_next, norm_next)), Some((raw_third, norm_third))) = (hit, &pair, next, third) {
-                    let p3 = format!("{p} {norm_third}");
+                if let (false, Some(p3), Some((raw_next, norm_next)), Some((raw_third, norm_third))) = (hit, &triple, next, third) {
                     let second_end = n.len() + 1 + norm_next.len();
                     let spans = re
-                        .find_iter(&p3)
-                        .any(|m| m.start() < n.len() && m.end() > second_end + 1 && counts(rule, &p3, prev(i), &m));
+                        .find_iter(p3)
+                        .any(|m| m.start() < n.len() && m.end() > second_end + 1 && counts(rule, p3, prev(i), &m));
                     // Checked only when the match spans all three lines.
                     let later_own = || {
                         next_has_own(norm_next, line)
