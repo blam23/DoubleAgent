@@ -77,6 +77,7 @@ These change findings for inputs that did not change:
 - Security: documentation examples of a command no longer use up its 15-finding limit. Decoys in a doc fence could hide later live hits, `NORM:` hits, `EX010` and `CH001`–`CH003`.
 - Security: hosts such as `127.evil.com` or `127.0.0.1.nip.io` are no longer treated as local (`AC003`, `AC008`).
 - Front matter: `allowed-tools` (`FM001`) and `alwaysApply` are read with inline `#` comments, `\"` escapes in double-quoted values, lists over several lines and values on the next line.
+- `watch` and `daemon` on Linux no longer re-rate files they have only read. inotify reports reads, including the monitor's own, and each one was treated as a change.
 - Agent configs saved with a UTF-8 byte order mark are parsed instead of reported as `AC009`.
 - `AC003` excerpts no longer include credentials embedded in URLs.
 - An inline ```` ```code``` ```` span at the start of a line no longer opens a code fence (which had halved the weight of everything after it).
