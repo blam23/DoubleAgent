@@ -2,8 +2,8 @@
 //!
 //! An entry matches a finding by repo-relative path, rule ID and a hash of the
 //! normalized excerpt, never by line number, so edits elsewhere in a file don't
-//! un-accept it. Matching findings are left out of a report before it is rendered
-//! and before `--fail-on` is checked.
+//! un-accept it. Matching findings are left out before a file is scored, so they
+//! affect neither its severity, actions, stored verdict and outputs, nor `--fail-on`.
 
 use anyhow::{bail, Context as _, Result};
 use regex::Regex;
@@ -13,9 +13,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use crate::config::Thresholds;
-use crate::model::{Report, Severity};
-use crate::score::RuleSet;
+use crate::model::{Finding, Report};
 
 pub const FILE_NAME: &str = ".doubleagent-baseline.json";
 const VERSION: u32 = 1;
@@ -92,33 +90,25 @@ impl Baseline {
         (kept, next.entries.len() - kept, self.entries.len() - kept)
     }
 
-    /// Remove accepted findings from reports under `root`. Where a report loses findings,
-    /// its content score is aggregated again from the rest and the final score and
-    /// severity recombined with its existing provenance and shadow scores. Returns how
-    /// many findings were removed.
-    pub fn apply(&self, root: &Path, reports: &mut [Report], rules: &RuleSet, t: &Thresholds) -> usize {
-        let mut removed = 0;
-        for r in reports.iter_mut() {
-            let Some(path) = crate::gitdiff::rel_path(root, &r.path) else {
-                continue;
-            };
-            let before = r.findings.len();
-            r.findings.retain(|f| {
-                !self.entries.contains(&Entry {
-                    path: path.clone(),
-                    rule_id: f.rule_id.clone(),
-                    excerpt_hash: excerpt_hash(&f.excerpt),
-                })
-            });
-            if r.findings.len() == before {
-                continue;
-            }
-            removed += before - r.findings.len();
-            r.scores.content = crate::analyzer::aggregate(&r.findings);
-            r.scores.final_score = rules.combine(r.scores.content, r.scores.provenance, r.scores.shadow);
-            r.severity = Severity::from_score(r.scores.final_score, t);
+    /// Remove the findings this baseline accepts from `findings` of the file at `path`, if
+    /// it lies under `root`. Returns how many were removed. The engine calls this before
+    /// scoring, so accepted findings take no part in severity, actions or stored verdicts.
+    pub fn accept(&self, root: &Path, path: &Path, findings: &mut Vec<Finding>) -> usize {
+        if self.entries.is_empty() {
+            return 0;
         }
-        removed
+        let Some(path) = crate::gitdiff::rel_path(root, path) else {
+            return 0;
+        };
+        let before = findings.len();
+        findings.retain(|f| {
+            !self.entries.contains(&Entry {
+                path: path.clone(),
+                rule_id: f.rule_id.clone(),
+                excerpt_hash: excerpt_hash(&f.excerpt),
+            })
+        });
+        before - findings.len()
     }
 }
 

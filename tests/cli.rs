@@ -783,3 +783,113 @@ fn a_config_with_mistakes_stops_the_run() {
     }
     assert!(!env.db.exists(), "and nothing is recorded");
 }
+
+// ---------- read-only commands and baselines ----------
+
+/// Webhook and JSONL log configured, so a test can check neither is used.
+fn outputs_config(env: &Env, url: &str) -> (String, PathBuf) {
+    let log = env.tmp.path().join("reports.jsonl");
+    let text = format!(
+        "[output]\nwebhook_url = \"{url}\"\nwebhook_min_severity = \"info\"\njsonl_path = {}\n",
+        toml_str(&log)
+    );
+    (text, log)
+}
+
+fn stored(env: &Env) -> (usize, usize) {
+    let store = doubleagent::store::Store::open(&env.db).unwrap();
+    let reports = store.latest_reports(doubleagent::model::Severity::Info).unwrap().len();
+    (reports, store.audit_entries(100).unwrap().len())
+}
+
+#[test]
+fn explain_records_nothing_and_sends_nothing() {
+    let (url, bodies) = webhook_server();
+    let env = Env::new("");
+    let (config, log) = outputs_config(&env, &url);
+    env.set_config(&config);
+    let out = env.run(&["explain", env.rogue_file().to_str().unwrap()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("Verdict: CRITICAL"), "{}", text(&out.stdout));
+    assert!(bodies.recv_timeout(Duration::from_millis(500)).is_err(), "explain posts nothing");
+    assert!(!log.exists(), "explain appends nothing to the JSONL log");
+    assert_eq!(stored(&env), (0, 0), "no verdict and no audit entry");
+}
+
+#[test]
+fn explain_says_why_a_file_with_nothing_for_an_agent_is_not_rated() {
+    let env = Env::new("");
+    let settings = env.tree.join("app/.vscode/settings.json");
+    write(&settings, "{\"editor.tabSize\": 2}\n");
+    let out = env.run(&["explain", settings.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = text(&out.stderr);
+    assert!(err.contains("holds nothing for an agent"), "{err}");
+    assert!(!err.contains(": \n") && !err.trim_end().ends_with(':'), "a reason is given: {err}");
+}
+
+fn git(dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "core.autocrlf=false", "-c", "core.hooksPath=", "-c", "commit.gpgsign=false"])
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn accepted_findings_take_no_action_and_are_not_sent() {
+    let (url, bodies) = webhook_server();
+    let env = Env::new("");
+    if !git(&env.tree, &["init", "-q"]) {
+        eprintln!("git not available; skipping");
+        return;
+    }
+    let (outputs, log) = outputs_config(&env, &url);
+    env.set_config(&outputs);
+
+    // baseline create records verdicts but sends nothing.
+    let out = env.command(&["baseline", "create"]).current_dir(&env.tree).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        bodies.recv_timeout(Duration::from_millis(500)).is_err(),
+        "baseline create posts nothing"
+    );
+    assert!(!log.exists(), "baseline create appends nothing to the JSONL log");
+    assert!(git(&env.tree, &["add", "-A"]) && git(&env.tree, &["commit", "-q", "-m", "accept"]));
+
+    // A scan with the committed baseline: the accepted critical file is neither quarantined
+    // nor reported at its old severity anywhere.
+    env.set_config(&format!("{outputs}{}", env.quarantine_config()));
+    let (code, v) = env.scan_json(&[]);
+    assert_eq!(code, 0);
+    let r = report_for(&v, "app/sub/AGENTS.md");
+    assert_eq!(r["findings"], json!([]), "{r}");
+    assert_ne!(r["severity"], "critical", "{r}");
+    assert!(actions(r).is_empty(), "{r}");
+    assert!(env.rogue_file().exists(), "an accepted file stays where it is");
+    assert!(files_in(&env.quarantine_dir()).is_empty());
+    let logged: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let line = logged
+        .iter()
+        .find(|l| l["path"].as_str().unwrap().replace('\\', "/").ends_with("app/sub/AGENTS.md"))
+        .unwrap();
+    assert_eq!(line["severity"], r["severity"], "the JSONL log has the baselined verdict");
+    if let Ok(body) = bodies.recv_timeout(Duration::from_secs(5)) {
+        assert!(!body.contains("\"critical\""), "the webhook has the baselined verdict: {body}");
+    }
+    let store = doubleagent::store::Store::open(&env.db).unwrap();
+    let kept = store.get_file(Path::new(r["path"].as_str().unwrap())).unwrap().unwrap();
+    assert_ne!(
+        kept.last_severity.as_deref(),
+        Some("critical"),
+        "the stored verdict is the baselined one"
+    );
+}

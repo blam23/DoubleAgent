@@ -170,6 +170,27 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Claim a free `<stem>[-n].quarantined` name in `dir` by creating it empty. The same file
+/// found in two folders in the same second gets the same stem; creating the name with
+/// `create_new` (rather than checking it exists) means two quarantines running at once can't
+/// both pick it, so neither move replaces the copy the other stored. The move then replaces
+/// only our own empty placeholder (rename, or the cross-volume copy).
+fn reserve(dir: &Path, stem: &str) -> Result<PathBuf> {
+    for n in 0..10_000u32 {
+        let dest = if n == 0 {
+            dir.join(format!("{stem}.quarantined"))
+        } else {
+            dir.join(format!("{stem}-{n}.quarantined"))
+        };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
+        }
+    }
+    bail!("no free name for {stem} in {}", dir.display())
+}
+
 pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, report: &Report, manual: bool) -> Result<(i64, PathBuf)> {
     if let Some(archive) = &report.context.archive {
         bail!("inside archive {}; quarantine or delete the archive itself", archive.display());
@@ -187,15 +208,11 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     let stem = format!("{stamp}-{}-{name}", &expected_sha[..12]);
-    // The same file found in two folders in the same second gets the same name; a move onto
-    // it would replace the copy stored first.
-    let mut dest = dir.join(format!("{stem}.quarantined"));
-    let mut n = 1;
-    while dest.exists() {
-        dest = dir.join(format!("{stem}-{n}.quarantined"));
-        n += 1;
+    let dest = reserve(&dir, &stem)?;
+    if let Err(e) = move_file(path, &dest) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e);
     }
-    move_file(path, &dest)?;
     let meta = serde_json::json!({"original_path": path, "sha256": expected_sha, "quarantined_at": crate::store::now(), "manual": manual});
     let _ = std::fs::write(dest.with_extension("json"), serde_json::to_string_pretty(&meta)?);
     let id = store.add_quarantine(path, &dest, expected_sha, manual, Some(report))?;
@@ -349,6 +366,65 @@ mod tests {
         let err = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap_err().to_string();
         assert!(err.contains("inside archive") && err.contains("bundle.zip"), "{err}");
         nothing_moved(&f);
+    }
+
+    #[test]
+    fn a_reserved_name_is_never_handed_out_twice() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let a = reserve(tmp.path(), "s").unwrap();
+        let b = reserve(tmp.path(), "s").unwrap();
+        assert_eq!(a, tmp.path().join("s.quarantined"));
+        assert_eq!(b, tmp.path().join("s-1.quarantined"));
+        // Released only by removal.
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(reserve(tmp.path(), "s").unwrap(), a);
+    }
+
+    #[test]
+    fn twins_quarantined_at_the_same_moment_are_all_kept() {
+        let f = fixture();
+        let twins: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let p = f.tmp.path().join(format!("twin{i}")).join("AGENTS.md");
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &p,
+                    "as scanned
+",
+                )
+                .unwrap();
+                p
+            })
+            .collect();
+        let db = f.tmp.path().join("state.db");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(twins.len()));
+        let handles: Vec<_> = twins
+            .iter()
+            .map(|p| {
+                let (p, db, cfg, start) = (p.clone(), db.clone(), f.cfg.clone(), start.clone());
+                let mut r = report(&f, Severity::High);
+                r.path = p.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&db).unwrap();
+                    start.wait();
+                    quarantine(&p, &r.sha256, &cfg, &store, &r, false)
+                        .map(|(_, d)| d)
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        let mut stored: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+        stored.sort();
+        stored.dedup();
+        assert_eq!(stored.len(), twins.len(), "each twin has its own name: {stored:?}");
+        for d in &stored {
+            assert_eq!(
+                std::fs::read_to_string(d).unwrap(),
+                "as scanned
+"
+            );
+        }
+        assert!(twins.iter().all(|p| !p.exists()));
     }
 
     #[test]

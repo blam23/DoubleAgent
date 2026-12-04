@@ -635,11 +635,6 @@ fn run() -> Result<i32> {
             diff,
             no_baseline,
         } => {
-            let opts = RunOptions {
-                apply_actions: !no_actions,
-                skip_unchanged: false,
-            };
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?;
             let mut baselines = Vec::new();
             let (found, skipped) = if let Some(base) = &diff {
                 if paths.len() > 1 {
@@ -677,20 +672,16 @@ fn run() -> Result<i32> {
                 found.extend(zips);
                 (found, skipped)
             };
+            let opts = RunOptions {
+                apply_actions: !no_actions,
+                skip_unchanged: false,
+            };
+            // Accepted findings are dropped inside the engine, before actions, recording and outputs.
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_baselines(baselines);
             let mut outcome = engine.process(found)?;
             outcome.skipped.extend(skipped);
-            if !baselines.is_empty() {
-                let rules = score::RuleSet::new(&cfg.scoring)?;
-                let accepted: usize = baselines
-                    .iter()
-                    .map(|(root, b)| b.apply(root, &mut outcome.reports, &rules, &cfg.policy.thresholds))
-                    .sum();
-                if accepted > 0 {
-                    eprintln!("note: {accepted} finding(s) accepted in {} left out", baseline::FILE_NAME);
-                }
-                outcome
-                    .reports
-                    .sort_by(|a, b| b.scores.final_score.cmp(&a.scores.final_score).then(a.path.cmp(&b.path)));
+            if outcome.accepted > 0 {
+                eprintln!("note: {} finding(s) accepted in {} left out", outcome.accepted, baseline::FILE_NAME);
             }
 
             for n in &outcome.notes {
@@ -722,10 +713,21 @@ fn run() -> Result<i32> {
                 apply_actions: false,
                 skip_unchanged: false,
             };
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?;
+            // Read-only: nothing is stored, acted on, logged or posted.
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.read_only();
             let outcome = engine.process(vec![p.clone()])?;
             let Some(report) = outcome.reports.first() else {
-                let why = outcome.skipped.first().map(|s| s.reason.clone()).unwrap_or_default();
+                if !outcome.not_agent.is_empty() {
+                    bail!(
+                        "{} is not rated: it matches only a broad file pattern and holds nothing for an agent",
+                        p.display()
+                    );
+                }
+                let why = outcome
+                    .skipped
+                    .first()
+                    .map(|s| s.reason.as_str())
+                    .unwrap_or("no report was produced");
                 bail!("could not analyze {}: {why}", p.display());
             };
             let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
@@ -745,7 +747,8 @@ fn run() -> Result<i32> {
                 apply_actions: false,
                 skip_unchanged: false,
             };
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?;
+            // Verdicts are recorded as by `scan --no-actions`, but nothing goes to the JSONL log or webhook.
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.without_outputs();
             run_baseline(cmd, &engine, &matcher, &cfg)
         }
         Cmd::GitHook { cmd } => run_git_hook(cmd),

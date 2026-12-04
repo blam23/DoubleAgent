@@ -61,6 +61,39 @@ fn key(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Add a column that databases from older versions lack. A "duplicate column" error means
+/// another process added it first, which is what was wanted.
+fn add_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name=?2",
+        params![table, column],
+        |r| r.get(0),
+    )?;
+    if has {
+        return Ok(());
+    }
+    match conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}")) {
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        r => r.with_context(|| format!("adding {table}.{column}")),
+    }
+}
+
+/// Switch to WAL. The switch needs the database to itself and SQLite answers "busy" without
+/// waiting while another connection is opening it, so retry for as long as `busy_timeout`.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r.map(|_| ()).context("switching the database to WAL"),
+        }
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(d) = path.parent() {
@@ -68,10 +101,13 @@ impl Store {
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA foreign_keys=ON;
-             CREATE TABLE IF NOT EXISTS files(
+        enable_wal(&conn)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        // Schema setup and upgrades in one write transaction: another process opening the same
+        // database waits here instead of racing the column checks below.
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS files(
                path TEXT PRIMARY KEY, file_id TEXT, size INTEGER, mtime INTEGER, sha256 TEXT,
                first_seen TEXT, last_seen TEXT, last_severity TEXT, last_score INTEGER, present INTEGER DEFAULT 1);
              CREATE TABLE IF NOT EXISTS content_revisions(
@@ -94,33 +130,12 @@ impl Store {
                PRIMARY KEY(path, target));
              CREATE INDEX IF NOT EXISTS file_references_target ON file_references(target);",
         )?;
-        let has_effective: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('files') WHERE name='effective_sha256'",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_effective {
-            conn.execute_batch("ALTER TABLE files ADD COLUMN effective_sha256 TEXT")?;
-        }
-        let has_relevant: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('files') WHERE name='agent_relevant'",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_relevant {
-            conn.execute_batch("ALTER TABLE files ADD COLUMN agent_relevant INTEGER DEFAULT 1")?;
-        }
+        add_column(&tx, "files", "effective_sha256", "TEXT")?;
+        add_column(&tx, "files", "agent_relevant", "INTEGER DEFAULT 1")?;
         // Databases created before manual / report existed.
-        for (column, ddl) in [("manual", "INTEGER DEFAULT 0"), ("report", "TEXT")] {
-            let has: bool = conn.query_row(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('quarantine') WHERE name=?1",
-                params![column],
-                |r| r.get(0),
-            )?;
-            if !has {
-                conn.execute_batch(&format!("ALTER TABLE quarantine ADD COLUMN {column} {ddl}"))?;
-            }
-        }
+        add_column(&tx, "quarantine", "manual", "INTEGER DEFAULT 0")?;
+        add_column(&tx, "quarantine", "report", "TEXT")?;
+        tx.commit()?;
         Ok(Store { conn })
     }
 
@@ -225,22 +240,23 @@ impl Store {
             )?;
         } else {
             self.conn.execute(
-                "UPDATE verdicts SET report=?2, ts=?3 WHERE id=(SELECT id FROM verdicts WHERE path=?1 ORDER BY id DESC LIMIT 1)",
-                params![p, serde_json::to_string(r)?, ts],
+                "UPDATE verdicts SET report=?2, ts=?3, score=?4 WHERE id=(SELECT id FROM verdicts WHERE path=?1 ORDER BY id DESC LIMIT 1)",
+                params![p, serde_json::to_string(r)?, ts, r.scores.final_score as i64],
             )?;
         }
         Ok(())
     }
 
     /// A file matched only by a broad pattern that holds nothing for an agent: remembered
-    /// (so reconcile skips it while unchanged) and hidden from reports.
+    /// (so reconcile skips it while unchanged) and hidden from reports. Its last verdict is
+    /// cleared, so an old severity can't keep it due for quarantine.
     pub fn mark_not_agent(&self, path: &Path, size: u64, mtime: i64, file_id: &str, sha256: &str) -> Result<()> {
         let ts = now();
         self.conn.execute(
             "INSERT INTO files(path,file_id,size,mtime,sha256,first_seen,last_seen,present,agent_relevant,effective_sha256)
              VALUES(?1,?2,?3,?4,?5,?6,?6,1,0,?5)
              ON CONFLICT(path) DO UPDATE SET file_id=?2,size=?3,mtime=?4,sha256=?5,last_seen=?6,present=1,agent_relevant=0,
-               effective_sha256=?5",
+               effective_sha256=?5,last_severity=NULL,last_score=NULL",
             params![key(path), file_id, size as i64, mtime, sha256, ts],
         )?;
         self.conn.execute("DELETE FROM file_references WHERE path=?1", params![key(path)])?;
@@ -657,6 +673,73 @@ mod tests {
 
             // The content seen before the upgrade is the starting point for change counting.
             assert_eq!(store.content_changes_since(path, "2000-01-01T00:00:00Z").unwrap(), 0);
+        }
+    }
+    fn old_report(score: u32, severity: Severity) -> Report {
+        let mut r: Report = serde_json::from_str(OLD_REPORT).unwrap();
+        r.scores.final_score = score;
+        r.severity = severity;
+        r
+    }
+
+    #[test]
+    fn history_shows_the_latest_score_within_a_severity_band() {
+        let (_tmp, store) = temp_store();
+        let path = Path::new("/repo/AGENTS.md");
+        store.record_report(&old_report(72, Severity::High), "id1", 5).unwrap();
+        store.record_report(&old_report(78, Severity::High), "id1", 5).unwrap();
+        let h = store.history(path).unwrap();
+        assert_eq!(h.len(), 1, "same content and severity: one history entry");
+        assert_eq!(h[0].3, 78, "its score is the latest");
+        assert_eq!(store.latest_reports(Severity::Info).unwrap()[0].scores.final_score, 78);
+    }
+
+    #[test]
+    fn a_file_that_stops_being_agent_relevant_loses_its_last_verdict() {
+        let (_tmp, store) = temp_store();
+        let path = Path::new("/repo/AGENTS.md");
+        store.record_report(&old_report(95, Severity::Critical), "id1", 5).unwrap();
+        assert_eq!(store.get_file(path).unwrap().unwrap().last_severity.as_deref(), Some("critical"));
+        store.mark_not_agent(path, 3, 6, "id1", "bb22").unwrap();
+        let row = store.get_file(path).unwrap().unwrap();
+        assert_eq!(row.last_severity, None, "an old severity must not keep it due for quarantine");
+        let score: Option<i64> = store
+            .conn
+            .query_row("SELECT last_score FROM files WHERE path=?1", params![key(path)], |r| r.get(0))
+            .unwrap();
+        assert_eq!(score, None);
+        assert!(store.latest_reports(Severity::Info).unwrap().is_empty());
+    }
+
+    #[test]
+    fn processes_opening_an_old_database_together_all_succeed() {
+        for _ in 0..10 {
+            let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+            let db = tmp.path().join("state.db");
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE files(path TEXT PRIMARY KEY, file_id TEXT, size INTEGER, mtime INTEGER, sha256 TEXT,
+                       first_seen TEXT, last_seen TEXT, last_severity TEXT, last_score INTEGER, present INTEGER DEFAULT 1);
+                     CREATE TABLE quarantine(id INTEGER PRIMARY KEY, original_path TEXT, stored_path TEXT, sha256 TEXT, ts TEXT,
+                       restored INTEGER DEFAULT 0);",
+                )
+                .unwrap();
+            let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (db, start) = (db.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        Store::open(&db).map(|_| ()).map_err(|e| format!("{e:#}"))
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().expect("every concurrent open upgrades or sees the upgrade");
+            }
+            let store = Store::open(&db).unwrap();
+            assert!(store.get_file(Path::new("/x")).unwrap().is_none());
         }
     }
 }

@@ -381,16 +381,7 @@ impl<'a> Server<'a> {
                 return;
             }
         };
-        // With a private database the user's allow rules aren't visible; the service's verdict
-        // for the same content carries them.
-        if !report.suppressed {
-            if let Some(known) = self.service_reports.get(&path_key(path)) {
-                if known.sha256 == report.sha256 && known.suppressed {
-                    report.suppressed = true;
-                    report.disposition = known.disposition.clone();
-                }
-            }
-        }
+        inherit_suppression(&mut report, self.service_reports.get(&path_key(path)));
         let mut params = json!({"uri": uri_text, "diagnostics": diagnostics(&report, text)});
         if let Some(version) = version {
             params["version"] = json!(version);
@@ -662,9 +653,74 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// With a private database the user's allow rules aren't visible; the service's verdict
+/// for the same content carries them. "Same" is the effective hash: a changed import or
+/// script makes the service's verdict stale.
+fn inherit_suppression(report: &mut Report, known: Option<&Report>) {
+    if report.suppressed {
+        return;
+    }
+    if let Some(known) = known.filter(|k| k.suppressed && k.effective() == report.effective()) {
+        report.suppressed = true;
+        report.disposition = known.disposition.clone();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(sha256: &str, effective: Option<&str>, suppressed: bool) -> Report {
+        Report {
+            path: PathBuf::from("/r/AGENTS.md"),
+            sha256: sha256.into(),
+            effective_sha256: effective.map(str::to_owned),
+            size: 1,
+            truncated: false,
+            scanned_at: String::new(),
+            severity: Severity::High,
+            scores: doubleagent::model::Scores {
+                content: 70,
+                provenance: 0,
+                shadow: 0,
+                final_score: 70,
+            },
+            findings: vec![],
+            provenance_reasons: vec![],
+            shadow_reasons: vec![],
+            context: Default::default(),
+            disposition: suppressed.then(|| "pinned".to_string()),
+            suppressed,
+            changed_since_last_scan: false,
+            actions: vec![],
+            rule_pack_hash: None,
+        }
+    }
+
+    #[test]
+    fn a_service_suppression_holds_only_for_the_same_effective_content() {
+        let known = report("aa", Some("e1"), true);
+        let mut same = report("aa", Some("e1"), false);
+        inherit_suppression(&mut same, Some(&known));
+        assert!(same.suppressed);
+        assert_eq!(same.disposition.as_deref(), Some("pinned"));
+
+        // The file is unchanged but a script it runs was edited: the service's verdict is stale.
+        let mut script_changed = report("aa", Some("e2"), false);
+        inherit_suppression(&mut script_changed, Some(&known));
+        assert!(!script_changed.suppressed);
+        assert_eq!(script_changed.disposition, None);
+
+        // Without references the effective hash is the file's own.
+        let mut plain = report("bb", None, false);
+        inherit_suppression(&mut plain, Some(&report("bb", None, true)));
+        assert!(plain.suppressed);
+        let mut not_suppressed = report("bb", None, false);
+        inherit_suppression(&mut not_suppressed, Some(&report("bb", None, false)));
+        assert!(!not_suppressed.suppressed);
+        inherit_suppression(&mut not_suppressed, None);
+        assert!(!not_suppressed.suppressed);
+    }
 
     #[test]
     fn columns_are_utf16_units_not_bytes() {
