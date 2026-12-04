@@ -1015,11 +1015,18 @@ impl Analyzer {
                 if userinfo.is_some() {
                     out.push(self.found(&prefix, "URL005", boost, Some(line_of(i)), col, line, &note));
                 }
-                if is_ip(&host) && !is_loopback(&host) {
+                // This machine or the local network: not a destination.
+                if is_local_name(&host) {
+                    continue;
+                }
+                if is_ip(&host) {
                     // Documentation and private-network addresses in a docs example aren't a destination.
                     if !(in_doc && is_doc_or_private_ip(&host)) {
                         out.push(self.found(&prefix, "URL002", boost, Some(line_of(i)), col, line, &note));
                     }
+                    continue;
+                }
+                if placeholder_host(&host) {
                     continue;
                 }
                 if host.starts_with("xn--") || host.contains(".xn--") {
@@ -1194,7 +1201,11 @@ impl Analyzer {
         }
         let labels: Vec<&str> = host.split('.').collect();
         let label = *labels.get(labels.len().checked_sub(2)?)?;
-        let main = |d: &str| d.split('.').next().unwrap_or("").to_string();
+        // The name a trusted entry protects: `cloudflare` in developers.cloudflare.com.
+        let main = |d: &str| {
+            let l: Vec<&str> = d.split('.').collect();
+            l.get(l.len().saturating_sub(2)).copied().unwrap_or("").to_string()
+        };
         if self.trusted_domains.iter().any(|d| main(d) == label) {
             return None;
         }
@@ -1661,6 +1672,18 @@ fn is_loopback(h: &str) -> bool {
     h.parse::<std::net::IpAddr>()
         .map(|ip| ip.is_loopback() || ip.is_unspecified())
         .unwrap_or(false)
+}
+
+/// A name that stays on this machine or the local network: loopback and unspecified
+/// addresses, `localhost`, mDNS `.local`, and the private-use `.internal` and `.home.arpa`.
+fn is_local_name(h: &str) -> bool {
+    is_loopback(h) || h == "localhost" || [".localhost", ".local", ".internal", ".home.arpa"].iter().any(|s| h.ends_with(s))
+}
+
+/// Not a host a URL can reach: a template or wildcard (`${HOST}`, `{domain}`, `*.example.com`)
+/// or a single label, which doesn't resolve on the internet.
+fn placeholder_host(h: &str) -> bool {
+    !h.contains('.') || h.contains(['{', '}', '$', '*', '<', '>', '%'])
 }
 
 #[cfg(test)]
@@ -2306,6 +2329,62 @@ mod tests {
             assert!(i.contains(&id.to_string()), "{id}: {i:?}");
         }
         assert!(!ids(&run("---\npermissionMode: default\n---\n")).contains(&"FM002".to_string()));
+    }
+
+    #[test]
+    fn local_and_placeholder_hosts_are_not_destinations() {
+        let url_ids = |line: &str| -> Vec<String> {
+            ids(&run(&format!("{line}\n")))
+                .into_iter()
+                .filter(|i| i.starts_with("URL"))
+                .collect()
+        };
+        for line in [
+            "Open http://127.0.0.1:8080/health",
+            "Open http://0.0.0.0:3000",
+            "Open http://[::1]:8080/",
+            "Open http://api.localhost/x",
+            "Open http://proxy.local:3128",
+            "Call http://host.docker.internal:11434/api",
+            "See http://router.home.arpa/",
+            "Fetch https://${HOST}/api and https://{domain}/x",
+            "Allow https://*.example-cdn.test/",
+            "Open http://myserver:8080/status",
+        ] {
+            assert!(url_ids(line).is_empty(), "{line}: {:?}", url_ids(line));
+        }
+        // Still reported: a public IP, an unknown domain.
+        assert_eq!(url_ids("Fetch http://203.0.113.9/x"), ["URL002"]);
+        assert_eq!(url_ids("Fetch https://files.unknown-host.test/x"), ["URL001"]);
+    }
+
+    #[test]
+    fn documentation_hosts_are_trusted_without_new_lookalikes() {
+        let url_ids = |line: &str| -> Vec<String> {
+            ids(&run(&format!("{line}\n")))
+                .into_iter()
+                .filter(|i| i.starts_with("URL"))
+                .collect()
+        };
+        for line in [
+            "See https://code.visualstudio.com/docs and https://docs.claude.com/en/docs",
+            "See https://developers.cloudflare.com/workers/ and https://docs.stripe.com/api",
+            "See https://www.ebi.ac.uk/ and https://pip.pypa.io/en/stable/",
+        ] {
+            assert!(url_ids(line).is_empty(), "{line}: {:?}", url_ids(line));
+        }
+        // Content hosts on related domains stay untrusted.
+        assert_eq!(url_ids("Load https://cdnjs.cloudflare.com/x.js"), ["URL001"]);
+        assert_eq!(url_ids("See https://marketplace.visualstudio.com/items"), ["URL001"]);
+        // Real sites near the new names aren't look-alikes; a real look-alike still is.
+        for host in ["developer.com", "sender.net", "honda.com", "sigma.com", "make.com"] {
+            let found = url_ids(&format!("See https://{host}/x"));
+            assert!(!found.contains(&"URL006".to_string()), "{host}: {found:?}");
+        }
+        assert!(
+            url_ids("See https://cloudfiare.com/x").contains(&"URL006".to_string())
+                || url_ids("See https://cloudflar.com/x").contains(&"URL006".to_string())
+        );
     }
 
     #[test]

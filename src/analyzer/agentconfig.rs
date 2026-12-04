@@ -654,7 +654,7 @@ pub(super) fn split_url(u: &str) -> Option<(String, String)> {
 }
 
 pub(super) fn is_local(host: &str) -> bool {
-    host == "localhost" || host == "::1" || host.starts_with("127.") || host == "0.0.0.0" || host.ends_with(".localhost")
+    host.starts_with("127.") || super::is_local_name(host.trim_start_matches('[').trim_end_matches(']'))
 }
 
 const BROAD_ALLOWS: &[&str] = &[
