@@ -2,6 +2,11 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## v1.0.1
+
+### Added
+- The MIT license is now included explicitly: a `LICENSE` file in the repository, the VS Code extension and the release archives. The project was already declared MIT; only the license text was missing.
+
 ## v1.0.0
 
 ### Upgrading from 0.x
