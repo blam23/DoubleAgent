@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context as _, Result};
 use clap::{Parser, Subcommand};
-use doubleagent::{atlas, config, engine, model, output, policy, scanner, score, service, store, tui, watch};
+use doubleagent::{analyzer, atlas, baseline, config, engine, gitdiff, model, output, policy, scanner, score, service, store, tui, watch};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +55,29 @@ enum Cmd {
         /// List files that were skipped (unreadable, cloud placeholders, loops).
         #[arg(long, short)]
         verbose: bool,
+        /// CI mode: scan only what changed between this git ref and HEAD (one repository).
+        #[arg(long, value_name = "BASE_REF")]
+        diff: Option<String>,
+        /// Don't leave out findings accepted in .doubleagent-baseline.json.
+        #[arg(long)]
+        no_baseline: bool,
+    },
+    /// Explain how one file's score was reached: findings, arithmetic, advice.
+    Explain {
+        file: PathBuf,
+        /// Also print the matched text. It comes from the scanned file and is untrusted.
+        #[arg(long)]
+        show_excerpts: bool,
+    },
+    /// Accept a repository's current findings (.doubleagent-baseline.json at its root).
+    Baseline {
+        #[command(subcommand)]
+        cmd: BaselineCmd,
+    },
+    /// Git hooks that scan a repository on checkout, merge and commit.
+    GitHook {
+        #[command(subcommand)]
+        cmd: GitHookCmd,
     },
     /// Watch folders continuously and report new or changed agent files.
     Watch {
@@ -163,6 +186,26 @@ enum AuditCmd {
 }
 
 #[derive(Subcommand)]
+enum BaselineCmd {
+    /// Scan the repository and write every finding to the baseline.
+    Create {
+        /// A folder in the repository (default: the current folder).
+        path: Option<PathBuf>,
+        /// Replace an existing baseline.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Rescan: keep entries still found, add new findings, drop ones no longer found.
+    Update { path: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum GitHookCmd {
+    /// Install post-checkout, post-merge and pre-commit hooks in this clone.
+    Install { path: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
 enum ServiceCmd {
     /// Write the current platform's service/task files into a directory.
     Files { directory: Option<PathBuf> },
@@ -262,6 +305,124 @@ fn print_scoring_rules(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Baselines of the repositories holding the scan roots. A baseline counts only when it is
+/// committed and unchanged since HEAD; an edited or untracked one could accept findings
+/// that nobody reviewed, so it is ignored with a warning.
+fn worktree_baselines(roots: &[PathBuf]) -> Vec<(PathBuf, baseline::Baseline)> {
+    let mut out: Vec<(PathBuf, baseline::Baseline)> = Vec::new();
+    for r in roots {
+        let Some(root) = gitdiff::repo_root(r) else { continue };
+        if out.iter().any(|(p, _)| *p == root) {
+            continue;
+        }
+        let file = root.join(baseline::FILE_NAME);
+        let Ok(bytes) = std::fs::read(&file) else { continue };
+        if !gitdiff::available() || !gitdiff::same_as_head(&root, baseline::FILE_NAME, &bytes) {
+            eprintln!(
+                "warning: {} is not committed or differs from HEAD; ignoring it (commit it to use it)",
+                file.display()
+            );
+            continue;
+        }
+        match baseline::Baseline::parse(&bytes) {
+            Ok(b) => out.push((root, b)),
+            Err(e) => eprintln!("warning: {}: {e:#}; ignoring it", file.display()),
+        }
+    }
+    out
+}
+
+/// The repository holding `path` (default: the current folder).
+fn repo_of(path: Option<PathBuf>) -> Result<PathBuf> {
+    let start = absolute(path.as_deref().unwrap_or(Path::new(".")));
+    gitdiff::repo_root(&start).with_context(|| format!("{} is not in a git repository", start.display()))
+}
+
+fn run_baseline(cmd: BaselineCmd, engine: &Engine, matcher: &Matcher, cfg: &Config) -> Result<i32> {
+    let (path, create, force) = match cmd {
+        BaselineCmd::Create { path, force } => (path, true, force),
+        BaselineCmd::Update { path } => (path, false, false),
+    };
+    let root = repo_of(path)?;
+    let file = root.join(baseline::FILE_NAME);
+    let old = if create {
+        if file.exists() && !force {
+            bail!(
+                "{} already exists (use `baseline update`, or --force to replace it)",
+                file.display()
+            );
+        }
+        None
+    } else {
+        let bytes = std::fs::read(&file).with_context(|| format!("reading {} (run `baseline create` first)", file.display()))?;
+        Some(baseline::Baseline::parse(&bytes).with_context(|| file.display().to_string())?)
+    };
+    let (found, _) = scanner::walk(std::slice::from_ref(&root), &cfg.scan, matcher);
+    let outcome = engine.process(found)?;
+    let next = baseline::Baseline::from_reports(&root, &outcome.reports);
+    std::fs::write(&file, next.to_json()?).with_context(|| format!("writing {}", file.display()))?;
+    let files: std::collections::HashSet<&str> = next.entries.iter().map(|e| e.path.as_str()).collect();
+    match old {
+        None => println!(
+            "Wrote {}: {} accepted finding(s) in {} file(s).",
+            file.display(),
+            next.entries.len(),
+            files.len()
+        ),
+        Some(old) => {
+            let (kept, added, dropped) = old.diff_counts(&next);
+            println!("Updated {}: {kept} kept, {added} added, {dropped} dropped.", file.display());
+        }
+    }
+    println!("Review it and commit it: outside --diff a baseline is used only while it matches HEAD.");
+    Ok(0)
+}
+
+fn run_git_hook(cmd: GitHookCmd) -> Result<i32> {
+    let GitHookCmd::Install { path } = cmd;
+    let root = repo_of(path)?;
+    if !gitdiff::available() {
+        bail!("git is not on PATH");
+    }
+    let exe = std::env::current_exe().context("resolving executable path")?;
+    let not_cloned = "Hooks are not cloned, so the first `git clone` of a repository is not covered: \
+                      run `doubleagent watch` or `doubleagent daemon` to catch files as they arrive.";
+    if let Some(hp) = gitdiff::hooks_path_setting(&root) {
+        println!("core.hooksPath is set to {hp} (Husky or similar), so nothing was written.");
+        println!("Add these lines to the hooks in that folder:");
+        for (name, blocking) in gitdiff::HOOKS {
+            println!("\n# {hp}/{name}\n{}", gitdiff::hook_body(&exe, blocking));
+        }
+        println!("{not_cloned}");
+        return Ok(0);
+    }
+    let dir = gitdiff::hooks_dir(&root)?;
+    for o in gitdiff::install_hooks(&dir, &exe)? {
+        match o {
+            gitdiff::HookOutcome::Written(p) => println!("Installed {}", p.display()),
+            gitdiff::HookOutcome::Updated(p) => println!("Updated {}", p.display()),
+            gitdiff::HookOutcome::Chained {
+                existing,
+                ours,
+                line,
+                already_called,
+            } => {
+                if already_called {
+                    println!("Updated {} (already called from {})", ours.display(), existing.display());
+                } else {
+                    println!(
+                        "{} already exists and was left alone. Wrote {}; to run it, add this line to the existing hook:\n    {line}",
+                        existing.display(),
+                        ours.display()
+                    );
+                }
+            }
+        }
+    }
+    println!("{not_cloned}");
+    Ok(0)
+}
+
 fn run() -> Result<i32> {
     let cli = Cli::parse();
     // `config init` must work before the file exists (and even if an old one is broken).
@@ -320,22 +481,66 @@ fn run() -> Result<i32> {
             all,
             no_actions,
             verbose,
+            diff,
+            no_baseline,
         } => {
-            let roots = resolve_roots(paths, &cfg)?;
             let opts = RunOptions {
                 apply_actions: !no_actions,
                 skip_unchanged: false,
             };
             let engine = Engine::new(&cfg, &store, &matcher, opts)?;
-            let (mut found, zips, skipped) = if cfg.scan.archives {
-                scanner::walk_with_archives(&roots, &cfg.scan, &matcher)
+            let mut baselines = Vec::new();
+            let (found, skipped) = if let Some(base) = &diff {
+                if paths.len() > 1 {
+                    bail!("--diff takes at most one path (a folder in the repository)");
+                }
+                let start = absolute(paths.first().map(PathBuf::as_path).unwrap_or(Path::new(".")));
+                let root = gitdiff::repo_root(&start).with_context(|| format!("--diff: {} is not in a git repository", start.display()))?;
+                if !gitdiff::available() {
+                    bail!("--diff needs git on PATH");
+                }
+                let changes = gitdiff::diff_tree(&root, base)?;
+                let mut targets = gitdiff::select(&root, &changes, &matcher, &cfg.scan);
+                targets.retain(|p| p.starts_with(&start));
+                if !no_baseline {
+                    // The base's copy: a change under review can't accept its own findings.
+                    if let Some(bytes) = gitdiff::blob_at(&root, base, baseline::FILE_NAME)? {
+                        match baseline::Baseline::parse(&bytes) {
+                            Ok(b) => baselines.push((root, b)),
+                            Err(e) => eprintln!("warning: {} in {base}: {e:#}; ignoring it", baseline::FILE_NAME),
+                        }
+                    }
+                }
+                (targets, vec![])
             } else {
-                let (found, skipped) = scanner::walk(&roots, &cfg.scan, &matcher);
-                (found, vec![], skipped)
+                let roots = resolve_roots(paths, &cfg)?;
+                if !no_baseline {
+                    baselines = worktree_baselines(&roots);
+                }
+                let (mut found, zips, skipped) = if cfg.scan.archives {
+                    scanner::walk_with_archives(&roots, &cfg.scan, &matcher)
+                } else {
+                    let (found, skipped) = scanner::walk(&roots, &cfg.scan, &matcher);
+                    (found, vec![], skipped)
+                };
+                found.extend(zips);
+                (found, skipped)
             };
-            found.extend(zips);
             let mut outcome = engine.process(found)?;
             outcome.skipped.extend(skipped);
+            if !baselines.is_empty() {
+                let rules = score::RuleSet::new(&cfg.scoring)?;
+                let accepted: usize = baselines
+                    .iter()
+                    .map(|(root, b)| b.apply(root, &mut outcome.reports, &rules, &cfg.policy.thresholds))
+                    .sum();
+                if accepted > 0 {
+                    eprintln!("note: {accepted} finding(s) accepted in {} left out", baseline::FILE_NAME);
+                }
+                outcome
+                    .reports
+                    .sort_by(|a, b| b.scores.final_score.cmp(&a.scores.final_score).then(a.path.cmp(&b.path)));
+            }
 
             for n in &outcome.notes {
                 eprintln!("note: {n}");
@@ -356,6 +561,42 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Explain { file, show_excerpts } => {
+            let p = absolute(&file);
+            if !p.is_file() {
+                bail!("{} is not a file", p.display());
+            }
+            let opts = RunOptions {
+                apply_actions: false,
+                skip_unchanged: false,
+            };
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?;
+            let outcome = engine.process(vec![p.clone()])?;
+            let Some(report) = outcome.reports.first() else {
+                let why = outcome.skipped.first().map(|s| s.reason.clone()).unwrap_or_default();
+                bail!("could not analyze {}: {why}", p.display());
+            };
+            let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
+            let nominal = |id: &str| an.nominal_weight(id);
+            let x = output::Explain {
+                nominal: &nominal,
+                combine: &cfg.scoring.combine,
+                thresholds: &cfg.policy.thresholds,
+                show_excerpts,
+            };
+            let mut so = std::io::stdout().lock();
+            output::render_explain(report, &x, &mut so)?;
+            Ok(0)
+        }
+        Cmd::Baseline { cmd } => {
+            let opts = RunOptions {
+                apply_actions: false,
+                skip_unchanged: false,
+            };
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?;
+            run_baseline(cmd, &engine, &matcher, &cfg)
+        }
+        Cmd::GitHook { cmd } => run_git_hook(cmd),
         Cmd::Watch {
             paths,
             min_severity,

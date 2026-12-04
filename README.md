@@ -52,6 +52,7 @@ doubleagent-gui E:\code                  # native desktop monitor with tray icon
 doubleagent tui                         # browse latest verdicts in the terminal
 doubleagent service files               # generate a per-user startup definition
 doubleagent report                       # latest stored verdicts, no rescan
+doubleagent explain .\AGENTS.md          # how one file's score was reached
 ```
 
 Example output:
@@ -68,6 +69,21 @@ Example output:
 ```
 
 Exit codes: `0` ok, `1` a file met `--fail-on`, `2` error.
+
+## CI, baselines and git hooks
+
+```powershell
+doubleagent scan --diff origin/main --fail-on high   # only what changed since the base
+doubleagent baseline create                         # accept the repo's current findings
+doubleagent baseline update                         # keep, add and drop entries after a rescan
+doubleagent git-hook install                        # post-checkout, post-merge, pre-commit
+doubleagent explain docs\AGENTS.md                  # findings, score arithmetic, advice
+```
+
+* `scan --diff <base>` lists changes with `git diff-tree <base> HEAD` (tree to tree, so no repository filter, textconv or external diff runs) and scans the instruction files that were added, modified or renamed, instruction files whose `@imports` or scripts point at a changed file, and instruction files at or below the folder of a deleted or renamed one.
+* `.doubleagent-baseline.json` sits at the repository root and lists accepted findings by repo-relative path, rule ID and a hash of the excerpt (trimmed, whitespace collapsed, lowercased), never by line number, so edits elsewhere don't un-accept a finding. Accepted findings are left out of the report and the file's content and final scores are worked out again from the rest before `--fail-on` is checked. With `--diff` the baseline is read from the base commit, so a change can't accept its own findings. Otherwise it is used only while it is committed and identical to `HEAD`; an edited or untracked baseline is ignored with a warning. `--no-baseline` skips it.
+* `git-hook install` writes the hooks into this clone's hooks folder (`git rev-parse --git-path hooks`, so worktrees work). It never overwrites a hook that isn't its own: it writes `<hook>.doubleagent` next to it and prints the line to add to the existing hook. If `core.hooksPath` is set (Husky and similar), it writes nothing and prints the lines to add there. `pre-commit` fails at high or above; the others only report. Hooks are not cloned, so the first `git clone` of a repository is not covered: use `doubleagent watch` or `doubleagent daemon` for that.
+* `explain` lists every finding with its weight (and whether it was halved in a documentation fence or a committed import), the content aggregate, the provenance and shadow rules that matched, the final combination and advice per category. Excerpts are left out unless you pass `--show-excerpts`: they are text from the file, which may be written to steer whoever reads it.
 
 ## What the static analyzer detects
 

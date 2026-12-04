@@ -55,7 +55,7 @@ pub struct Enricher<'a> {
     dir_listing: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
 }
 
-fn git_command() -> Command {
+pub(crate) fn git_command() -> Command {
     let mut c = Command::new("git");
     #[cfg(windows)]
     {
@@ -65,7 +65,7 @@ fn git_command() -> Command {
     c
 }
 
-fn git_cmd(dir: &Path) -> Command {
+pub(crate) fn git_cmd(dir: &Path) -> Command {
     let mut c = git_command();
     c.arg("-C")
         .arg(dir)
@@ -95,7 +95,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<(bool, String)> {
 }
 
 /// HEAD's blob ID for `rel`, if it is a regular file there.
-fn head_blob(root: &Path, rel: &str) -> Option<String> {
+pub(crate) fn head_blob(root: &Path, rel: &str) -> Option<String> {
     let (true, entry) = run_git(root, &["ls-tree", "HEAD", "--", rel])? else {
         return None;
     };
@@ -161,7 +161,7 @@ fn fetch_batch(root: &Path, rels: &[String]) -> BatchAnswers {
 }
 
 /// Git blob ID of `bytes`: SHA-1, or SHA-256 for repos that use that object format.
-fn blob_id(bytes: &[u8], sha256: bool) -> String {
+pub(crate) fn blob_id(bytes: &[u8], sha256: bool) -> String {
     let header = format!("blob {}\0", bytes.len());
     if sha256 {
         hex::encode(Sha256::new().chain_update(&header).chain_update(bytes).finalize())

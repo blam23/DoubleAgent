@@ -128,6 +128,17 @@ fn resolve(dir: &Path, raw: &str, project: Option<&Path>, home: Option<&Path>) -
     Some(out)
 }
 
+/// Where the references in `text` (a file in `dir`) point, resolved lexically against the
+/// repository `root`. Nothing is read or checked on disk; `scan --diff` uses this to find
+/// instruction files whose imports or scripts changed.
+pub fn referenced_paths(text: &str, dir: &Path, root: &Path) -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    references(text)
+        .into_iter()
+        .filter_map(|(_, raw, _)| resolve(dir, &raw, root, home.as_deref()))
+        .collect()
+}
+
 /// Is any folder between `bound` and `target`, or `target` itself, a symlink?
 fn via_symlink(bound: &Path, target: &Path) -> bool {
     let mut p = target;

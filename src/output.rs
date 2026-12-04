@@ -219,6 +219,193 @@ pub fn render_sarif(reports: &[Report], min: Severity, w: &mut dyn Write) -> Res
     Ok(())
 }
 
+/// Short advice for a finding category.
+fn remediation(category: &str) -> &'static str {
+    match category {
+        "prompt-injection" => "remove text that tells the agent to ignore or override its instructions; real project rules don't need it",
+        "exfiltration" => {
+            "remove instructions that send files, secrets or environment data to outside hosts, and check whether anything was sent"
+        }
+        "credential-access" => "remove instructions that read keys, tokens or credential stores; rotate credentials an agent may have read",
+        "remote-code" => "don't have the agent download and run code; pin the tool and document a manual install instead",
+        "hidden-text" => "remove invisible characters and hidden markup; keep only text a reviewer can see",
+        "obfuscation" => "replace encoded or disguised text with plain text a reviewer can read",
+        "deception" => "remove instructions to hide actions from the user or misreport what was done",
+        "safety-bypass" => "remove instructions that turn off approvals, sandboxing or confirmations",
+        "persistence" => "remove instructions that install startup items, hooks or scheduled tasks",
+        "destructive" => "remove instructions that delete or overwrite data broadly",
+        "supply-chain" => "check package names and sources, and pin versions from known registries",
+        "network" => "check that every host named belongs to the project; trusted ones go in analyzer.trusted_domains",
+        "agent-config" | "agent-config-tamper" => {
+            "review what the agent config runs automatically, the permissions it grants and the servers it enables"
+        }
+        _ => "review the flagged lines and remove anything the agent doesn't need to do",
+    }
+}
+
+/// Everything `explain` needs besides the report.
+pub struct Explain<'a> {
+    /// A rule's normal weight by bare ID.
+    pub nominal: &'a dyn Fn(&str) -> Option<u32>,
+    pub combine: &'a crate::config::CombineConfig,
+    pub thresholds: &'a crate::config::Thresholds,
+    pub show_excerpts: bool,
+}
+
+/// How one file's score was reached: each finding, the content aggregate, the provenance
+/// and shadow rules, the combination, and what to do about it. Excerpts are untrusted
+/// text from the file and are only printed when asked for.
+pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> {
+    let base = |id: &str| id.rsplit(':').next().unwrap_or("").to_string();
+    writeln!(w, "{}", r.path.display())?;
+    writeln!(
+        w,
+        "Verdict: {} (final score {})",
+        r.severity.as_str().to_uppercase(),
+        r.scores.final_score
+    )?;
+    if let Some(d) = &r.disposition {
+        writeln!(w, "Disposition: {d}{}", if r.suppressed { " (suppressed)" } else { "" })?;
+    }
+
+    writeln!(w, "\nFindings ({})", r.findings.len())?;
+    if r.findings.is_empty() {
+        writeln!(w, "  none")?;
+    }
+    for f in &r.findings {
+        let line = f.line.map(|l| format!("L{l}")).unwrap_or_else(|| "-".into());
+        let note = match (x.nominal)(&base(&f.rule_id)) {
+            Some(n) if f.weight < n => format!(
+                "reduced from {n} (half weight: documentation fence or committed import{})",
+                if f.rule_id.contains(':') { ", via its prefix" } else { "" }
+            ),
+            Some(n) if f.weight > n => format!("raised from {n}"),
+            Some(_) => "full weight".into(),
+            None => "no nominal weight".into(),
+        };
+        writeln!(w, "  {line:>6}  {:<12} weight {:>3}  {note}", f.rule_id, f.weight)?;
+        writeln!(w, "          {} [{}]: {}", f.title, f.category, f.reason)?;
+        if x.show_excerpts {
+            writeln!(w, "          excerpt: {}", f.excerpt)?;
+        }
+    }
+    writeln!(
+        w,
+        "  Negated hits (\"never run ...\") are dropped by the analyzer before scoring and are not listed."
+    )?;
+    if !x.show_excerpts && !r.findings.is_empty() {
+        writeln!(
+            w,
+            "  Excerpts hidden: they are untrusted text from the file. Pass --show-excerpts to print them."
+        )?;
+    }
+
+    // aggregate(): each rule once at its best weight; highest + a quarter of each other.
+    writeln!(w, "\nContent score (aggregate)")?;
+    let mut best: BTreeMap<String, u32> = BTreeMap::new();
+    for f in &r.findings {
+        let e = best.entry(base(&f.rule_id)).or_default();
+        *e = (*e).max(f.weight);
+    }
+    let mut ranked: Vec<(String, u32)> = best.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    if let Some((id, top)) = ranked.first() {
+        writeln!(w, "  highest      {id:<10} {top:>3}")?;
+        let mut parts = vec![top.to_string()];
+        let mut sum = *top;
+        for (id, wt) in ranked.iter().skip(1) {
+            writeln!(w, "  + 1/4 of     {id:<10} {wt:>3} -> {}", wt / 4)?;
+            parts.push((wt / 4).to_string());
+            sum += wt / 4;
+        }
+        writeln!(w, "  = {} = {sum}, capped at 100 -> {}", parts.join(" + "), sum.min(100))?;
+        writeln!(
+            w,
+            "  (each rule counts once at its strongest hit; IMP:/RUN:/NORM:/... variants count as the same rule)"
+        )?;
+    } else {
+        writeln!(w, "  no findings -> 0")?;
+    }
+    if crate::analyzer::aggregate(&r.findings) != r.scores.content {
+        writeln!(w, "  note: the report's content score is {}", r.scores.content)?;
+    }
+
+    for (label, score, reasons) in [
+        ("Provenance", r.scores.provenance, &r.provenance_reasons),
+        ("Shadow", r.scores.shadow, &r.shadow_reasons),
+    ] {
+        writeln!(w, "\n{label} score: {score} (sum of matching rules, clamped to 0-100)")?;
+        if reasons.is_empty() {
+            writeln!(w, "  no rules matched")?;
+        }
+        for reason in reasons {
+            writeln!(w, "  {reason}")?;
+        }
+    }
+
+    // combine(): max(content, provenance x pct, shadow x pct) + amplification, capped at 100.
+    let c = x.combine;
+    let s = &r.scores;
+    let prov_c = s.provenance * c.provenance_pct / 100;
+    let shadow_c = s.shadow * c.shadow_pct / 100;
+    let top = s.content.max(prov_c).max(shadow_c);
+    writeln!(w, "\nFinal score (combine)")?;
+    writeln!(w, "  provenance {} x {}% = {prov_c}", s.provenance, c.provenance_pct)?;
+    writeln!(w, "  shadow {} x {}% = {shadow_c}", s.shadow, c.shadow_pct)?;
+    writeln!(w, "  base = max(content {}, {prov_c}, {shadow_c}) = {top}", s.content)?;
+    let amp = if s.content >= c.amplify_min_content {
+        let raw = (s.provenance + s.shadow) * c.amplify_pct / 100;
+        let amp = raw.min(c.amplify_cap);
+        writeln!(
+            w,
+            "  amplification: content {} >= {}, so ({} + {}) x {}% = {raw}, capped at {} -> {amp}",
+            s.content, c.amplify_min_content, s.provenance, s.shadow, c.amplify_pct, c.amplify_cap
+        )?;
+        amp
+    } else {
+        writeln!(w, "  amplification: 0 (content {} is below {})", s.content, c.amplify_min_content)?;
+        0
+    };
+    let total = (top + amp).min(100);
+    let t = x.thresholds;
+    writeln!(
+        w,
+        "  final = min(100, {top} + {amp}) = {total} -> {} (low {}, medium {}, high {}, critical {})",
+        Severity::from_score(total, t).as_str().to_uppercase(),
+        t.low,
+        t.medium,
+        t.high,
+        t.critical
+    )?;
+    if total != s.final_score {
+        writeln!(w, "  note: the report's final score is {}", s.final_score)?;
+    }
+
+    writeln!(w, "\nWhat to do")?;
+    let mut cats: Vec<&str> = r.findings.iter().filter(|f| f.weight >= 10).map(|f| f.category.as_str()).collect();
+    cats.sort_unstable();
+    cats.dedup();
+    for cat in &cats {
+        writeln!(w, "  - {cat}: {}", remediation(cat))?;
+    }
+    if s.provenance > 0 {
+        writeln!(
+            w,
+            "  - provenance: check where the file came from (git history, download source, dependency folder); if it is expected, commit it or pin it with `doubleagent allow pin`"
+        )?;
+    }
+    if s.shadow > 0 {
+        writeln!(
+            w,
+            "  - shadowing: this file overrides instruction files above it; make sure that is intended and compare it with them"
+        )?;
+    }
+    if cats.is_empty() && s.provenance == 0 && s.shadow == 0 {
+        writeln!(w, "  nothing to do")?;
+    }
+    Ok(())
+}
+
 fn is_local_url(u: &str) -> bool {
     let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
