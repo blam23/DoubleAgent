@@ -366,7 +366,7 @@ mod tests {
     }
 
     fn setup() -> (tempfile::TempDir, Matcher, Batcher, Instant) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         (
             tmp,
             Matcher::new(&ScanConfig::default()).unwrap(),

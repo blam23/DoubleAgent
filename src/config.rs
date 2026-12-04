@@ -975,7 +975,7 @@ mod tests {
 
     #[test]
     fn legacy_default_lists_are_upgraded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let p = dir.path().join("config.toml");
         let old = |key: &str| LEGACY_DEFAULTS.iter().find(|(_, k, _)| *k == key).unwrap().2;
         let list = |v: &[&str]| v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ");
