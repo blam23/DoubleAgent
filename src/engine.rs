@@ -285,6 +285,7 @@ impl<'a> Engine<'a> {
         }
 
         // 1. Read, analyze and enrich in parallel.
+        enricher.prefetch(&todo);
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         let chunk = todo.len().div_ceil(workers).max(1);
         let mut analyzed: Vec<Analyzed> = Vec::new();
