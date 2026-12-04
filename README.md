@@ -29,6 +29,14 @@ The three combine into a final 0–100 score and a severity (info / low / medium
   <img src=".github/screens/quarantine.png" alt="Screenshot of Quarantine GUI">
 </p>
 
+## Download
+
+[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`) and Linux x64, macOS Apple Silicon and macOS Intel (`.tar.gz`). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app. A `config.example.toml`, the README and the changelog are included. The VS Code extension is released separately (`vscode-v*` releases and the Marketplace) and bundles its own language server.
+
+Check a download against `SHA256SUMS`, or confirm it was built by this repository's release workflow with `gh attestation verify <file> --repo blam23/DoubleAgent`.
+
+The binaries aren't code-signed. Windows SmartScreen may warn on first run ("More info" → "Run anyway"), and macOS blocks a downloaded binary until you clear its quarantine flag: `xattr -d com.apple.quarantine doubleagent doubleagent-lsp`. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later).
+
 ## Build
 
 ```powershell

@@ -53,7 +53,8 @@ Run all four before calling a change done. On Windows the build needs the MSVC t
 ## Releases
 
 - Release tags (`vscode-v*`) go only on commits that are already on `main`, and must match the version in `vscode-extension/package.json`. Merge first, then bump and tag on `main`. The `guard` job in `.github/workflows/vscode.yml` fails any other tag before it builds or publishes.
-- CLI release tags (`v*`) follow the same rule against the version in `Cargo.toml`; `.github/workflows/release.yml` checks it.
+- CLI release tags (`v1.2.3`) follow the same rule against the version in `Cargo.toml`. `.github/workflows/release.yml` checks it, builds the archives and publishes the GitHub Release.
+- Both workflows take the release notes from the `## vX.Y.Z` section of `CHANGELOG.md`. Add that section before tagging: the CLI release fails without it, and the extension release falls back to generated notes.
 
 ## Tests
 

@@ -1,10 +1,16 @@
-name: Release guard
+name: Release
 
-# Release tags (v*) go only on commits already on main, and must match the version in
-# Cargo.toml. This fails any other tag; release jobs added later should `needs: guard`.
+# CLI releases. A v1.2.3 tag must be on a commit already on main and match the version in
+# Cargo.toml (extension tags, vscode-v*, belong to vscode.yml). The release notes are the
+# version's section of CHANGELOG.md. A manual run builds and uploads the archives as
+# workflow artifacts without releasing anything.
 on:
+  workflow_dispatch:
   push:
-    tags: [ "v[0-9]*" ]   # not vscode-v* (vscode.yml)
+    tags: [ "v[0-9]*" ]
+
+env:
+  CARGO_TERM_COLOR: always
 
 permissions:
   contents: read
@@ -12,19 +18,139 @@ permissions:
 jobs:
   guard:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
+    - name: Read the version
+      id: version
+      run: echo "version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
     - name: Release tag must be on main and match Cargo.toml
+      if: startsWith(github.ref, 'refs/tags/')
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
       run: |
         git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
         if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
           echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main. Merge to main first, then tag a commit on main."
           exit 1
         fi
-        version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
-        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-          echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version."
+        if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+          echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION."
           exit 1
         fi
+    - name: CHANGELOG.md must have a section for this version
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        tr -d '\r' < CHANGELOG.md | awk -v h="## v$VERSION" '$0 == h { f = 1; next } /^## v/ { f = 0 } f' > release-notes.md
+        if ! grep -q '[^[:space:]]' release-notes.md; then
+          echo "::error::CHANGELOG.md has no '## v$VERSION' section. Add one before tagging."
+          exit 1
+        fi
+    - uses: actions/upload-artifact@v4
+      with:
+        name: release-notes
+        path: release-notes.md
+
+  package:
+    needs: guard
+    strategy:
+      matrix:
+        include:
+          # The desktop app ships on Windows only for now; the CLI and language server everywhere.
+          - { os: windows-latest, target: win32-x64, ext: .exe, gui: true }
+          # The oldest supported runner, so the binaries need the oldest glibc.
+          - { os: ubuntu-22.04, target: linux-x64, ext: "", gui: false }
+          - { os: macos-latest, target: darwin-arm64, ext: "", gui: false }
+          - { os: macos-15-intel, target: darwin-x64, ext: "", gui: false }
+    runs-on: ${{ matrix.os }}
+    env:
+      NAME: doubleagent-${{ needs.guard.outputs.version }}-${{ matrix.target }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+    - name: Install Linux system dependencies
+      # Every dependency is compiled for each binary, so the GUI's libraries are needed to build.
+      if: runner.os == 'Linux'
+      timeout-minutes: 10
+      run: |
+        apt_opts="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+        sudo apt-get $apt_opts update
+        sudo apt-get $apt_opts install -y --no-install-recommends \
+          libglib2.0-dev libwayland-dev wayland-protocols pkg-config build-essential libatk1.0-dev \
+          libpango1.0-dev libcairo2-dev libx11-dev libxrandr-dev libgdk-pixbuf-2.0-dev libgtk-3-dev \
+          libfontconfig1-dev libxdo-dev
+    - name: Build
+      shell: bash
+      run: |
+        bins="--bin doubleagent --bin doubleagent-lsp"
+        if [ "${{ matrix.gui }}" = "true" ]; then bins="$bins --bin doubleagent-gui"; fi
+        cargo build --release --locked $bins
+    - name: The CLI and language server must not need desktop libraries
+      if: runner.os == 'Linux'
+      run: |
+        for b in doubleagent doubleagent-lsp; do
+          if ldd "target/release/$b" | grep -E 'libgtk|libgdk|libxdo|libX11|libwayland'; then
+            echo "::error::$b links desktop libraries, so it won't start on a headless server."
+            exit 1
+          fi
+        done
+    - name: Smoke test
+      shell: bash
+      run: |
+        target/release/doubleagent${{ matrix.ext }} --version
+        target/release/doubleagent${{ matrix.ext }} scan . --config examples/config.toml --db "$RUNNER_TEMP/smoke.db" --min-severity critical > /dev/null
+    - name: Package
+      shell: bash
+      run: |
+        mkdir -p "dist/$NAME"
+        cp target/release/doubleagent${{ matrix.ext }} target/release/doubleagent-lsp${{ matrix.ext }} "dist/$NAME/"
+        if [ "${{ matrix.gui }}" = "true" ]; then cp target/release/doubleagent-gui.exe "dist/$NAME/"; fi
+        cp README.md CHANGELOG.md "dist/$NAME/"
+        cp examples/config.toml "dist/$NAME/config.example.toml"
+        cd dist
+        if [ "${{ runner.os }}" = "Windows" ]; then 7z a -bd "$NAME.zip" "$NAME" > /dev/null; else tar -czf "$NAME.tar.gz" "$NAME"; fi
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.NAME }}
+        path: dist/${{ env.NAME }}.*
+        if-no-files-found: error
+
+  release:
+    needs: [guard, package]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: artifacts
+    - name: Collect archives and checksums
+      run: |
+        mkdir release
+        mv artifacts/doubleagent-*/* release/
+        cd release
+        sha256sum doubleagent-* > SHA256SUMS
+        cat SHA256SUMS
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@v2
+      with:
+        subject-path: release/doubleagent-*
+    - name: Create the GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ github.ref_name }}
+        name: DoubleAgent ${{ github.ref_name }}
+        body_path: artifacts/release-notes/release-notes.md
+        make_latest: true
+        fail_on_unmatched_files: true
+        files: release/*
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
