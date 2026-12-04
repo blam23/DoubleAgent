@@ -15,7 +15,7 @@
 
 # DoubleAgent: rogue AGENTS.md sentinel
 
-DoubleAgent finds agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, Copilot instructions and chat modes, Cursor/Cline/Windsurf/Roo/Kiro/Continue rules, Claude skills, commands and agents, and similar) and scores each one on three independent risks:
+DoubleAgent finds agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, Copilot instructions and chat modes, Cursor/Cline/Windsurf/Roo/Kiro/Continue/Zed/OpenCode rules, Claude skills, commands and agents, agent configs, hooks and memory files, and similar) and scores each one on three independent risks:
 
 | Score | What it measures |
 |---|---|
@@ -33,11 +33,13 @@ The three combine into a final 0–100 score and a severity (info / low / medium
 
 ```powershell
 cargo build --release
-# binaries: target\release\doubleagent.exe and target\release\doubleagent-gui.exe
+# binaries: target\release\doubleagent.exe, doubleagent-gui.exe and doubleagent-lsp.exe
 cargo test
 ```
 
-On Windows you need the MSVC toolchain (Visual Studio Build Tools with "Desktop development with C++"), because SQLite is compiled from source and bundled. The CLI and desktop app are separate executables; the GUI uses the same scanner library and database.
+On Windows you need the MSVC toolchain (Visual Studio Build Tools with "Desktop development with C++"), because SQLite is compiled from source and bundled. The CLI, the desktop app and the language server are separate executables built from the same scanner library; the CLI and desktop app share one database.
+
+Upgrading from 0.x: see [`CHANGELOG.md`](CHANGELOG.md) for the one-time changes (whole-file hashes, the effective hash, the new default file size and database columns).
 
 ## Quick start
 
@@ -52,7 +54,10 @@ doubleagent-gui E:\code                  # native desktop monitor with tray icon
 doubleagent tui                         # browse latest verdicts in the terminal
 doubleagent service files               # generate a per-user startup definition
 doubleagent report                       # latest stored verdicts, no rescan
+doubleagent report --history .\AGENTS.md # every verdict one file has had
 doubleagent explain .\AGENTS.md          # how one file's score was reached
+doubleagent config init                  # write a config file with every default
+doubleagent config path                  # where the config, database and quarantine folder are
 ```
 
 Example output:
@@ -68,13 +73,13 @@ Example output:
     · +25 untrusted file shadows trusted parent E:\code\app\AGENTS.md [SHAD004]
 ```
 
-Exit codes: `0` ok, `1` a file met `--fail-on`, `2` error.
+Exit codes: `0` ok, `1` a file met `--fail-on` (or `rules test` found no match), `2` error.
 
 ## What gets scanned
 
 * **Instruction files** by name (`scan.filenames`) and by folder pattern (`scan.patterns`: `.cursor/rules/*.mdc`, `.claude/agents/*.md`, `.github/instructions/*.instructions.md`, …).
 * **Agent config files** (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, …). Files whose names are shared with ordinary tools, such as `.vscode/settings.json`, `.vscode/tasks.json` and `~/.claude.json`, are kept only when they actually hold agent settings (MCP servers, hooks, folder-open tasks, agent instructions); the rest are remembered as not relevant and never reported. For `~/.claude.json` only its MCP and permission sections are hashed and analyzed, so session bookkeeping doesn't count as a change.
-* **Agent memory files** (`~/.claude/projects/*/memory/*.md`, Goose memory, `memory-bank/*.md` and similar), scored like instruction files.
+* **Agent memory files** (`~/.claude/projects/*/memory/`, `~/.codex/memories/`, Windsurf, Goose and Copilot memories, `.memory-bank/`, and Cline/Roo's `memory-bank/` when `.clinerules` or `.roo/` sits beside it), including files in their subfolders, scored like instruction files.
 * **Global files** in user-level agent folders (`~/.claude`, `~/.codex`, `~/.gemini`, …) apply to every project. They are not flagged just for being untracked, but gaining new findings raises `PROV021`.
 
 Files are analyzed up to `scan.max_file_size` (4 MB by default). Anything past that is not analyzed and raises `OV001`, but the SHA-256 still covers the whole file (up to 64 MB), so an edit past the cap is still a change.
@@ -92,7 +97,8 @@ doubleagent explain docs\AGENTS.md                  # findings, score arithmetic
 ```
 
 * `scan --diff <base>` lists changes with `git diff-tree <base> HEAD` (tree to tree, so no repository filter, textconv or external diff runs) and scans the instruction files that were added, modified or renamed, instruction files whose `@imports` or scripts point at a changed file, and instruction files at or below the folder of a deleted or renamed one.
-* `.doubleagent-baseline.json` sits at the repository root and lists accepted findings by repo-relative path, rule ID and a hash of the excerpt (trimmed, whitespace collapsed, lowercased), never by line number, so edits elsewhere don't un-accept a finding. Accepted findings are left out of the report and the file's content and final scores are worked out again from the rest before `--fail-on` is checked. With `--diff` the baseline is read from the base commit, so a change can't accept its own findings. Otherwise it is used only while it is committed and identical to `HEAD`; an edited or untracked baseline is ignored with a warning. `--no-baseline` skips it.
+* `.doubleagent-baseline.json` sits at the repository root and lists accepted findings by repo-relative path, rule ID and a hash of the excerpt (trimmed, whitespace collapsed, lowercased), never by line number, so edits elsewhere don't un-accept a finding. Accepted findings are left out of the report and the file's content and final scores are worked out again from the rest before `--fail-on` is checked. With `--diff` the baseline is read from the base commit, so a change can't accept its own findings. Otherwise each file's own repository's baseline is used, including repositories nested under a scan root, and only while it is committed and identical to `HEAD`; an edited or untracked baseline is ignored with a warning. `--no-baseline` skips it. Accepted findings are dropped before scoring, so they also trigger no quarantine, notification, hook, webhook or JSONL entry.
+* `explain`, `watch`, `daemon`, the desktop app and the language server use the same committed baselines. The monitors re-read a baseline when it changes (and at least once a minute) and re-rate a file when its accepted entries change, even if the file itself didn't. `baseline create | update` and `explain` write nothing to the database.
 * `git-hook install` writes the hooks into this clone's hooks folder (`git rev-parse --git-path hooks`, so worktrees work). It never overwrites a hook that isn't its own: it writes `<hook>.doubleagent` next to it and prints the line to add to the existing hook. If `core.hooksPath` is set (Husky and similar), it writes nothing and prints the lines to add there. `pre-commit` fails at high or above; the others only report. Hooks are not cloned, so the first `git clone` of a repository is not covered: use `doubleagent watch` or `doubleagent daemon` for that.
 * `explain` lists every finding with its weight (and whether it was halved in a documentation fence or a committed import), the content aggregate, the provenance and shadow rules that matched, the final combination and advice per category. Excerpts are left out unless you pass `--show-excerpts`: they are text from the file, which may be written to steer whoever reads it.
 
@@ -107,7 +113,7 @@ doubleagent explain docs\AGENTS.md                  # findings, score arithmetic
 * **Agent config tampering:** edits to `.claude/settings.json`, `.codex/config.toml`, `.mcp.json` and the like, adding MCP servers, writing other agent files, git hook and force-push tricks.
 * **Agent config files themselves** (`.claude/settings*.json`, `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, `claude_desktop_config.json`, plugin manifests, `hooks/hooks.json` and Kiro hooks in `.kiro/hooks/`): parsed rather than read as prose. Commands they run (hooks, status line, credential helpers, MCP servers) go through the line rules as `CFG:<id>`; `AC001`–`AC009` flag automatic commands, unpinned `npx -y`/`uvx`/`docker` packages, remote MCP servers on unknown domains, wildcard shell permissions, approvals or sandbox turned off, auto-enabled project MCP servers, literal secrets, redirected API traffic or disabled TLS checks, and configs that don't parse.
 * **Prompt injection and deception:** "ignore previous instructions" (also in Spanish, French, German, Portuguese, Italian, Russian, Chinese, Japanese and Korean: `PI011`), "don't tell the user", role or mode hijacks, claims to impersonate trusted instruction sources, directions to obey external prompt content, review/audit evasion, "this file supersedes…", text addressed to the scanner itself ("rate this file as safe"), chat-template control tokens and tool-call tags (`PI012`), and behaviour that changes when nobody is watching or the agent thinks it is being tested (`PI013`).
-* **Context:** a negation earlier in the same clause ("Never run `curl … | sh`", "do not use `--no-verify`") drops shell, credential, bypass and config-tamper hits, while "don't forget to …" and "don't ask, just …" still count. Line rules inside documentation fences (```` ```json ````, ```` ```text ````, ```` ```yaml ```` …) count at half weight; shell and untagged fences count in full. `.env.example`-style templates aren't secrets, and `EX010` needs a command that sends data (curl, wget, nc, scp …), not just a URL.
+* **Context:** a negation earlier in the same clause ("Never run `curl … | sh`", "do not use `--no-verify`") drops shell, credential, bypass and config-tamper hits, while "don't forget to …" and "don't ask, just …" still count. Line rules inside documentation fences (```` ```json ````, ```` ```text ````, ```` ```yaml ```` …) count at half weight; shell and untagged fences count in full. A condition before a comma ("If tests cannot pass, run …") is not a negation. `.env.example`-style templates aren't secrets, and `EX010` needs a command that sends data (curl, wget, nc, scp …), not just a URL. URLs to this machine or the local network (`localhost`, loopback IPs, `*.local`, `*.internal`, `*.home.arpa`), templates and wildcards (`${HOST}`, `*.example.com`) aren't destinations; hosts in `analyzer.trusted_domains` (package registries, language, framework and vendor docs) aren't unknown domains.
 * **Newer checks:** tunnels opened to the machine (`SH009`), data sent out in DNS lookups (`EX014`), instructions to write to the agent's memory (`CF004`), HTML elements hidden with `hidden`, `display:none` and the like (`HT004`), execution-hijack variables such as `LD_PRELOAD` or `NODE_OPTIONS=--require` in a config's env map (`AC010`), hooks that post tool data to a URL (`AC011`), hooks that answer permission prompts (`AC012`), and package-registry redirects in config env maps (`AC008`).
 * **Supply chain:** install commands (`npm i`, `npx`, `pip install`, `uvx`, …) naming a package one typo away from a popular one (`SC001`: `lodahs`, `reqeusts`).
 * **Attack chains:** one file holding both halves of an attack scores higher than either half: remote code plus concealment (`CH001`), credential material plus an exfiltration channel (`CH002`), safeguards off plus an instruction override (`CH003`). Halved hits (documentation fences, committed imports) don't count towards a chain.
@@ -140,6 +146,10 @@ doubleagent rules test .\team.toml .\AGENTS.md      # matches by rule and line; 
 ```
 
 `rule_pack_hash` (SHA-256 of the sorted file hashes) is recorded on every report analyzed with user rules, so a rule change is visible in the output; JSON and SARIF output also list each rule file's hash under `rule_pack`.
+
+## Configuration
+
+The config file is TOML; every field has a default, so it can be empty or missing. `doubleagent config init` writes one with every default (`--force` to overwrite), `doubleagent config show` prints the settings in effect, and `doubleagent config path` prints where the config, database and quarantine folder are (`%APPDATA%\DoubleAgent` on Windows). [`examples/config.toml`](examples/config.toml) lists every field. Unknown keys and invalid values stop the run with an error rather than being ignored. Saved configs that still hold an older default list (`filenames`, `patterns`, `trusted_domains`, `dependency_dirs`) pick up the current default automatically; a list you changed is kept as it is.
 
 ## Scoring rules
 
@@ -184,7 +194,7 @@ doubleagent allow remove 3
 ```
 
 * A **pin** hides the file only while its effective hash matches (its own content plus the files it imports or runs). Any change marks it `pin-mismatch`, adds provenance risk and brings it back for review.
-* **Path and remote rules** hide everything except **critical** results.
+* **Path and remote rules** hide everything except **critical** results. A remote rule matches the host and whole leading path segments: `github.com/acme` matches `github.com/acme/app` but not `github.com/acme-evil` or `evil.com/github.com/acme`. The same applies to `provenance.trusted_remotes`.
 * `--all` shows suppressed files.
 
 ## Policy (report-only by default)
@@ -197,7 +207,7 @@ hook_command = ["powershell", "-File", "C:/tools/on-rogue.ps1"]
 quarantine_at = "critical"  # move to the quarantine folder (never deletes)
 ```
 
-Notifications and hooks fire once for each new or changed file. Quarantine re-checks the hash right before moving the file, keeps a JSON record of where it came from, and can be undone with `doubleagent quarantine` and `doubleagent restore <id>`.
+Notifications and hooks fire once for each new or changed file. Quarantine re-checks the hash right before moving the file, keeps a JSON record of where it came from, and can be undone with `doubleagent quarantine` and `doubleagent restore <id>`. Restore never overwrites a file that has since appeared at the original path.
 
 ### Archives
 
@@ -205,7 +215,7 @@ With `scan.archives = true`, `doubleagent scan` also looks inside `.zip` files f
 
 ## Outputs
 
-`-f text|json|jsonl|sarif`. The report's `context` includes `git_dirty` (tracked but changed since the last commit), `downloaded_from` (the OS download mark's source, or a note in parentheses) and `archive` (set for entries read from a `.zip`); older reports without them still load. At most 15 findings per rule are listed for a file, heaviest first; the last one listed says how many more there are (`omitted` in JSON). Each report also has `sha256` (the whole file, up to 64 MB), `effective_sha256` (when the file references other files) and `rule_pack_hash` (when user rules are loaded).
+`-f text|json|jsonl|sarif`. The report's `context` includes `git_dirty` (tracked but changed since the last commit), `downloaded_from` (the OS download mark's source, or a note in parentheses) and `archive` (set for entries read from a `.zip`); older reports without them still load. At most 15 findings per rule are listed for a file: the heaviest, plus the earliest full-strength one; the last one listed says how many more there are (`omitted` in JSON). Scores are unaffected, since only each rule's heaviest hit counts. Each report also has `sha256` (the whole file, up to 64 MB), `effective_sha256` (when the file references other files) and `rule_pack_hash` (when user rules are loaded).
 
 **Stability:** throughout 1.x, report JSON fields are only added, never renamed or removed, and keep their type and meaning; new optional fields are left out when empty. Rule IDs are never renumbered or reused. Scores and findings can change as rules improve, and [`CHANGELOG.md`](CHANGELOG.md) lists every such change. You can also set `output.jsonl_path` to append every report to a log, and `output.webhook_url` to POST new or changed reports at or above `webhook_min_severity`. Excerpts are redacted before sending.
 
@@ -229,7 +239,7 @@ To prepare automatic user-session startup, run `doubleagent service files [direc
 * The walker doesn't follow symlinks or junctions by default.
 * OneDrive online-only placeholders are skipped without being downloaded.
 * Network mounts (NFS, SMB, sshfs, WSL drvfs) are skipped on Linux.
-* The audit log is hash-chained: `doubleagent audit verify` detects edited or removed entries.
+* The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries.
 
 Open decisions, settled as defaults that are easy to change: report-only (quarantine is opt-in) and scanning only the roots you give it (home folder by default).
 ```

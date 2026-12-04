@@ -320,7 +320,7 @@ impl Default for AnalyzerConfig {
 pub struct ProvenanceConfig {
     /// Path components that mark a dependency / vendored tree.
     pub dependency_dirs: Vec<String>,
-    /// Git remotes you trust (substring match). Empty = don't score remotes.
+    /// Git remotes you trust, as `host[/path]` (whole path segments). Empty = don't score remotes.
     pub trusted_remotes: Vec<String>,
     /// A file modified within this many hours counts as "recently appeared".
     pub recent_hours: u64,

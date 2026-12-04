@@ -170,7 +170,7 @@ enum AllowCmd {
         #[arg(long)]
         note: Option<String>,
     },
-    /// Allow files in repos whose origin remote contains this text (critical still surfaces).
+    /// Allow files in repos whose remote is under `host[/path]`, e.g. github.com/acme (critical still surfaces).
     Remote {
         pattern: String,
         #[arg(long)]
