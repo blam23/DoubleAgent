@@ -108,6 +108,20 @@ Rules are cross-referenced to MITRE ATLAS v2026.09 where a direct technique mapp
 
 See the [ATLAS rule crosswalk](docs/atlas-mapping.md) for the mapped techniques and methodology.
 
+### Your own rules
+
+Add line rules of your own in `.toml` files, in the same `[[line_rules]]` format as `src/rules/analyzer.toml` (see [`examples/rules.d/team.toml`](examples/rules.d/team.toml)). They are read from `rules.d` next to the default config (`%APPDATA%\DoubleAgent\rules.d` on Windows) and from the folders in `analyzer.rule_dirs` (relative to the config file). With `--config`, only that file's `rule_dirs` are used. Rule files are never read from a scanned repository.
+
+User rules can only add: IDs must match `USR[A-Z0-9_-]+` (`USR001`), and a built-in rule can't be redefined, reweighted or switched off from a rule file. Patterns, IDs (no duplicates across files), file names (unique across folders), ATLAS technique IDs and field names are checked when the rules load. A bad file stops the CLI; the language server shows the error and runs with the built-in rules.
+
+```powershell
+doubleagent rules list                              # built-in and user rules, with where each comes from
+doubleagent rules validate .\team.toml              # check files (default: every file the config loads)
+doubleagent rules test .\team.toml .\AGENTS.md      # matches by rule and line; add --show-excerpts for the text
+```
+
+`rule_pack_hash` (SHA-256 of the sorted file hashes) is recorded on every report analyzed with user rules, so a rule change is visible in the output; JSON and SARIF output also list each rule file's hash under `rule_pack`.
+
 ## Scoring rules
 
 Provenance and shadow scores come from declarative rules. The built-ins live in [`src/rules/scoring.toml`](src/rules/scoring.toml) (compiled into the binary), and every reason in a report ends with the ID of the rule that added it. Change them from your config without rebuilding:

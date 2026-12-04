@@ -9,6 +9,8 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - `doubleagent baseline create | update` writes `.doubleagent-baseline.json` (accepted findings keyed by path, rule ID and excerpt hash). `scan` leaves accepted findings out (`--no-baseline` to keep them); outside `--diff` only a committed, unmodified baseline counts.
 - `doubleagent git-hook install` adds `post-checkout`, `post-merge` and `pre-commit` hooks without overwriting existing ones.
 - `doubleagent explain <file>` shows each finding's weight, the content, provenance, shadow and final score arithmetic, and remediation advice. Excerpts only with `--show-excerpts`.
+- User rules: `[[line_rules]]` in `.toml` files under `rules.d` next to the default config and in the new `analyzer.rule_dirs` setting. Add-only, with `USR…` IDs; checked on load. `doubleagent rules list | validate | test` lists, checks and tries them (`test` prints matched text only with `--show-excerpts`).
+- Report JSON: new optional `rule_pack_hash` on each report (present only when user rules are loaded). `scan -f json` adds a top-level `rule_pack` object (`hash`, `files`) and SARIF adds it under `tool.driver.properties`, both only with user rules.
 
 ## v0.4.1
 

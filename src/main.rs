@@ -133,6 +133,27 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AuditCmd,
     },
+    /// List, check and try analyzer rules, including your own (`rules.d`, `analyzer.rule_dirs`).
+    Rules {
+        #[command(subcommand)]
+        cmd: RulesCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RulesCmd {
+    /// List built-in and user rules with where each comes from, and the user rule file hashes.
+    List,
+    /// Check user rule files (default: every file the config loads).
+    Validate { files: Vec<PathBuf> },
+    /// Run one rule file's rules against a file and list the matches (exit code 1: no match).
+    Test {
+        rule_file: PathBuf,
+        target: PathBuf,
+        /// Also print the matched text. It comes from the target file and is untrusted.
+        #[arg(long)]
+        show_excerpts: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -261,7 +282,15 @@ fn writer(output: &Option<PathBuf>) -> Result<Box<dyn Write>> {
     })
 }
 
-fn render(fmt: Format, reports: &[model::Report], summary: &output::Summary, min: Severity, all: bool, w: &mut dyn Write) -> Result<()> {
+fn render(
+    fmt: Format,
+    reports: &[model::Report],
+    summary: &output::Summary,
+    min: Severity,
+    all: bool,
+    rule_pack: Option<&serde_json::Value>,
+    w: &mut dyn Write,
+) -> Result<()> {
     let visible: Vec<model::Report> = reports
         .iter()
         .filter(|r| (all || !r.suppressed) && r.severity >= min)
@@ -269,9 +298,9 @@ fn render(fmt: Format, reports: &[model::Report], summary: &output::Summary, min
         .collect();
     match fmt {
         Format::Text => output::render_text(reports, summary, min, all, w),
-        Format::Json => output::render_json(&visible, summary, w),
+        Format::Json => output::render_json(&visible, summary, rule_pack, w),
         Format::Jsonl => output::render_jsonl(&visible, w),
-        Format::Sarif => output::render_sarif(reports, min, w),
+        Format::Sarif => output::render_sarif(reports, min, rule_pack, w),
     }
 }
 
@@ -423,6 +452,120 @@ fn run_git_hook(cmd: GitHookCmd) -> Result<i32> {
     Ok(0)
 }
 
+fn run_rules(cmd: &RulesCmd, mut cfg: Config, cfg_path: &Path, default_config: bool) -> Result<i32> {
+    let dirs = cfg.rule_dirs(cfg_path, default_config);
+    let base_id = |f: &model::Finding| f.rule_id.rsplit(':').next().unwrap_or("").to_string();
+    match cmd {
+        RulesCmd::List => {
+            cfg.load_user_rules(cfg_path, default_config)?;
+            let user = &cfg.analyzer.user_rules;
+            println!("# Analyzer rules (ATLAS release {})", atlas::VERSION);
+            println!("{:<10} {:<9} {:>6}  {:<9} title", "id", "kind", "weight", "source");
+            for r in analyzer::catalog(user) {
+                let source = r.source.as_ref().map_or("built-in".to_string(), |p| p.display().to_string());
+                println!("{:<10} {:<9} {:>6}  {:<9} {}", r.id, r.kind, r.weight, source, r.title);
+            }
+            println!();
+            println!("# Provenance and shadow rules (`doubleagent config rules` prints them in full)");
+            for r in score::effective_rules(&cfg.scoring)? {
+                let source = if cfg.scoring.rules.iter().any(|c| c.id == r.id) {
+                    "config"
+                } else {
+                    "built-in"
+                };
+                let kind = format!("{:?}", r.score).to_lowercase();
+                println!("{:<10} {:<9} {:>6}  {source}", r.id, kind, r.points);
+            }
+            println!();
+            if user.is_empty() && dirs.is_empty() {
+                println!("# No user rule files: with --config, only that file's analyzer.rule_dirs are read, and it sets none.");
+            } else if user.is_empty() {
+                println!("# No user rule files. Folders searched:");
+                for d in &dirs {
+                    println!("#   {}{}", d.path.display(), if d.path.exists() { "" } else { " (not created)" });
+                }
+            } else {
+                println!("# User rule files");
+                for f in &user.files {
+                    println!(
+                        "{}  {}  ({})",
+                        f.sha256,
+                        f.path.display(),
+                        f.rule_ids().collect::<Vec<_>>().join(", ")
+                    );
+                }
+                println!("rule_pack_hash: {}", user.hash().unwrap_or_default());
+            }
+            Ok(0)
+        }
+        RulesCmd::Validate { files } => {
+            let pack = if files.is_empty() {
+                analyzer::UserRules::load(&dirs)?
+            } else {
+                analyzer::UserRules::load_files(files)?
+            };
+            for w in &pack.warnings {
+                eprintln!("warning: {w}");
+            }
+            if pack.is_empty() {
+                println!("No user rule files to check.");
+            }
+            for f in &pack.files {
+                let ids: Vec<&str> = f.rule_ids().collect();
+                println!("ok: {} ({} rule(s): {})", f.path.display(), ids.len(), ids.join(", "));
+            }
+            Ok(0)
+        }
+        RulesCmd::Test {
+            rule_file,
+            target,
+            show_excerpts,
+        } => {
+            let pack = analyzer::UserRules::load_files(std::slice::from_ref(rule_file))?;
+            for w in &pack.warnings {
+                eprintln!("warning: {w}");
+            }
+            let mut ids: Vec<String> = pack.files.iter().flat_map(|f| f.rule_ids().map(str::to_owned)).collect();
+            ids.sort();
+            // Only this file's rules besides the built-ins, so other user rules don't interfere.
+            cfg.analyzer.user_rules = pack;
+            let fd = match scanner::read_candidate(target, &cfg.scan)? {
+                scanner::ReadOutcome::Read(fd) => fd,
+                scanner::ReadOutcome::Skip(why) => bail!("could not read {}: {why}", target.display()),
+            };
+            let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
+            let result = an.analyze_path(target, &fd.text);
+            let hits: Vec<&model::Finding> = result.findings.iter().filter(|f| ids.contains(&base_id(f))).collect();
+            for f in &hits {
+                let at = match (f.line, f.column) {
+                    (Some(l), Some(c)) => format!("line {l}, column {c}"),
+                    (Some(l), None) => format!("line {l}"),
+                    _ => "whole file".into(),
+                };
+                println!("{}  {at}  weight {} ({})  {}", f.rule_id, f.weight, f.severity, f.title);
+                if *show_excerpts {
+                    println!("    matched (untrusted): {}", f.excerpt);
+                }
+            }
+            let missed: Vec<&str> = ids
+                .iter()
+                .filter(|id| !hits.iter().any(|f| base_id(f) == **id))
+                .map(String::as_str)
+                .collect();
+            println!(
+                "{} match(es) in {}{}",
+                hits.len(),
+                target.display(),
+                if fd.truncated { " (only the first part was analyzed)" } else { "" }
+            );
+            if !missed.is_empty() {
+                println!("No match: {}", missed.join(", "));
+            }
+            Ok(if hits.is_empty() { 1 } else { 0 })
+        }
+    }
+}
+
 fn run() -> Result<i32> {
     let cli = Cli::parse();
     // `config init` must work before the file exists (and even if an old one is broken).
@@ -434,10 +577,16 @@ fn run() -> Result<i32> {
     );
     let (cfg, cfg_path) = if is_init {
         (Config::default(), cli.config.clone().unwrap_or_else(config::default_config_path))
+    } else if matches!(&cli.cmd, Cmd::Rules { .. }) {
+        // `rules` loads user rules itself, so `rules validate` can report a broken file.
+        Config::load_settings(cli.config.as_deref())?
     } else {
         Config::load(cli.config.as_deref())?
     };
     let db_path = cli.db.clone().unwrap_or_else(config::default_db_path);
+    if let Cmd::Rules { cmd } = &cli.cmd {
+        return run_rules(cmd, cfg, &cfg_path, cli.config.is_none());
+    }
 
     if let Cmd::Config { cmd } = &cli.cmd {
         {
@@ -552,7 +701,8 @@ fn run() -> Result<i32> {
             }
             let summary = output::summarize(&outcome.reports, outcome.skipped.len());
             let mut w = writer(&output)?;
-            render(format, &outcome.reports, &summary, min_severity, all, &mut *w)?;
+            let pack = cfg.analyzer.user_rules.summary_json();
+            render(format, &outcome.reports, &summary, min_severity, all, pack.as_ref(), &mut *w)?;
             w.flush()?;
             if let Some(t) = fail_on {
                 if outcome.reports.iter().any(|r| !r.suppressed && r.severity >= t) {
@@ -686,7 +836,7 @@ fn run() -> Result<i32> {
             let reports = store.latest_reports(Severity::Info)?;
             let summary = output::summarize(&reports, 0);
             let mut w = writer(&output)?;
-            render(format, &reports, &summary, min_severity, all, &mut *w)?;
+            render(format, &reports, &summary, min_severity, all, None, &mut *w)?;
             w.flush()?;
             Ok(0)
         }
@@ -781,6 +931,6 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Config { .. } => unreachable!(),
+        Cmd::Config { .. } | Cmd::Rules { .. } => unreachable!(),
     }
 }

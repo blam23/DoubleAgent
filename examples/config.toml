@@ -98,6 +98,9 @@ trusted_domains = [
 ]
 base64_min_len = 120
 disabled_rules = []
+# Folders of user rule files (USR... IDs), relative to this file. The default config also
+# loads rules.d next to it. See examples/rules.d/team.toml.
+rule_dirs = []
 
 [provenance]
 dependency_dirs = [

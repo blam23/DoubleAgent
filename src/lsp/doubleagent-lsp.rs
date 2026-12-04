@@ -69,6 +69,8 @@ struct Server<'a> {
     next_poll: Instant,
     events: Sender<Event>,
     shutdown: bool,
+    /// Shown with `window/showMessage` once the client is initialized.
+    startup_error: Option<String>,
 }
 
 fn severity_code(severity: Severity) -> u8 {
@@ -231,7 +233,12 @@ impl<'a> Server<'a> {
                 self.roots = uri::roots(&params);
                 self.respond(&id.unwrap_or(Value::Null), initialize_result());
             }
-            "initialized" => self.scan_workspace(),
+            "initialized" => {
+                if let Some(text) = self.startup_error.take() {
+                    self.message(1, &text);
+                }
+                self.scan_workspace()
+            }
             "shutdown" => {
                 self.shutdown = true;
                 self.respond(&id.unwrap_or(Value::Null), Value::Null);
@@ -568,10 +575,18 @@ fn initialize_result() -> Value {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let (cfg, _) = Config::load(args.config.as_deref()).unwrap_or_else(|error| {
+    let (mut cfg, cfg_path) = Config::load_settings(args.config.as_deref()).unwrap_or_else(|error| {
         eprintln!("config not loaded, using defaults: {error:#}");
         (Config::default(), PathBuf::new())
     });
+    // A bad user rule file is shown to the user; the built-in rules still run.
+    let rules_error = if cfg_path.as_os_str().is_empty() {
+        None
+    } else {
+        cfg.load_user_rules(&cfg_path, args.config.is_none())
+            .err()
+            .map(|error| format!("DoubleAgent: user rules not loaded, using the built-in rules only: {error:#}"))
+    };
     let db_path = args.db.unwrap_or_else(|| {
         let shared = default_db_path();
         if shared.exists() {
@@ -616,6 +631,7 @@ fn main() -> Result<()> {
         next_poll: Instant::now(),
         events: tx,
         shutdown: false,
+        startup_error: rules_error,
     };
     server.run(rx);
     Ok(())

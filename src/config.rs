@@ -143,6 +143,13 @@ pub struct AnalyzerConfig {
     pub disabled_rules: Vec<String>,
     /// Rules switched off for some paths only (`[[analyzer.overrides]]`).
     pub overrides: Vec<RuleOverride>,
+    /// Folders of user rule files (`*.toml`, `USR…` IDs), loaded after the built-ins.
+    /// Relative paths are relative to this config file. The default config also loads
+    /// `rules.d` next to it.
+    pub rule_dirs: Vec<PathBuf>,
+    /// The user rules loaded from `rule_dirs` and `rules.d` (not a setting).
+    #[serde(skip)]
+    pub user_rules: crate::analyzer::UserRules,
 }
 
 /// Rule IDs to switch off under one path glob, until an optional date.
@@ -237,6 +244,8 @@ impl Default for AnalyzerConfig {
             base64_min_len: 120,
             disabled_rules: vec![],
             overrides: vec![],
+            rule_dirs: vec![],
+            user_rules: Default::default(),
         }
     }
 }
@@ -632,7 +641,43 @@ pub fn default_db_path() -> PathBuf {
 }
 
 impl Config {
+    /// The config file (`None`: the default one) and the user rules it brings in.
     pub fn load(path: Option<&Path>) -> Result<(Config, PathBuf)> {
+        let (mut cfg, p) = Self::load_settings(path)?;
+        cfg.load_user_rules(&p, path.is_none())?;
+        Ok((cfg, p))
+    }
+
+    /// Where user rules come from: `rules.d` beside the default config (only when that is
+    /// the config in use, so `--config` runs stay isolated), then `analyzer.rule_dirs`.
+    pub fn rule_dirs(&self, config_path: &Path, default_config: bool) -> Vec<crate::analyzer::RuleDir> {
+        let base = config_path.parent().unwrap_or(Path::new("."));
+        let mut out = Vec::new();
+        if default_config {
+            out.push(crate::analyzer::RuleDir {
+                path: base.join("rules.d"),
+                required: false,
+            });
+        }
+        out.extend(self.analyzer.rule_dirs.iter().map(|d| crate::analyzer::RuleDir {
+            path: base.join(d),
+            required: true,
+        }));
+        out
+    }
+
+    /// Load and check the user rules into `analyzer.user_rules`.
+    pub fn load_user_rules(&mut self, config_path: &Path, default_config: bool) -> Result<()> {
+        let rules = crate::analyzer::UserRules::load(&self.rule_dirs(config_path, default_config))?;
+        for w in &rules.warnings {
+            eprintln!("warning: {w}");
+        }
+        self.analyzer.user_rules = rules;
+        Ok(())
+    }
+
+    /// The config file alone, without user rules.
+    pub fn load_settings(path: Option<&Path>) -> Result<(Config, PathBuf)> {
         let p = path.map(Path::to_path_buf).unwrap_or_else(default_config_path);
         if !p.exists() {
             if path.is_some() {
@@ -723,6 +768,23 @@ mod tests {
         assert_eq!(back.policy.thresholds.critical, 70);
         assert_eq!(back.scan.roots, cfg.scan.roots);
         assert_eq!(back.scan.filenames, ScanConfig::default().filenames);
+    }
+
+    #[test]
+    fn rules_d_only_with_the_default_config() {
+        let mut cfg = Config::default();
+        cfg.analyzer.rule_dirs = vec![PathBuf::from("team-rules")];
+        let base = Path::new("cfgdir");
+        let explicit = cfg.rule_dirs(&base.join("ci.toml"), false);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].path, base.join("team-rules"));
+        assert!(explicit[0].required);
+        let default = cfg.rule_dirs(&base.join("config.toml"), true);
+        assert_eq!(default[0].path, base.join("rules.d"));
+        assert!(!default[0].required);
+        assert_eq!(default.len(), 2);
+        // Not written out as a setting.
+        assert!(!cfg.to_toml().unwrap().contains("user_rules"));
     }
 
     #[test]

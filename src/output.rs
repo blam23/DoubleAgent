@@ -116,15 +116,20 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
     Ok(())
 }
 
-pub fn render_json(reports: &[Report], summary: &Summary, w: &mut dyn Write) -> Result<()> {
+/// `rule_pack`: the user rule files in use (`UserRules::summary_json`), added as a top-level
+/// `rule_pack` object when there are any.
+pub fn render_json(reports: &[Report], summary: &Summary, rule_pack: Option<&Value>, w: &mut dyn Write) -> Result<()> {
     let by: BTreeMap<String, usize> = summary.by_severity.iter().map(|(k, v)| (k.as_str().to_string(), *v)).collect();
-    let v = json!({
+    let mut v = json!({
         "tool": "doubleagent",
         "version": env!("CARGO_PKG_VERSION"),
         "generated_at": crate::store::now(),
         "summary": {"scanned": summary.scanned, "skipped": summary.skipped, "suppressed": summary.suppressed, "by_severity": by},
         "reports": reports,
     });
+    if let Some(pack) = rule_pack {
+        v["rule_pack"] = pack.clone();
+    }
     serde_json::to_writer_pretty(&mut *w, &v)?;
     writeln!(w)?;
     Ok(())
@@ -168,7 +173,7 @@ fn artifact_uri(p: &Path) -> String {
     }
 }
 
-pub fn render_sarif(reports: &[Report], min: Severity, w: &mut dyn Write) -> Result<()> {
+pub fn render_sarif(reports: &[Report], min: Severity, rule_pack: Option<&Value>, w: &mut dyn Write) -> Result<()> {
     let mut rules: BTreeMap<String, Value> = BTreeMap::new();
     let mut results = Vec::new();
     rules.insert(
@@ -205,7 +210,7 @@ pub fn render_sarif(reports: &[Report], min: Severity, w: &mut dyn Write) -> Res
             }));
         }
     }
-    let sarif = json!({
+    let mut sarif = json!({
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "runs": [{
@@ -214,6 +219,9 @@ pub fn render_sarif(reports: &[Report], min: Severity, w: &mut dyn Write) -> Res
             "results": results
         }]
     });
+    if let Some(pack) = rule_pack {
+        sarif["runs"][0]["tool"]["driver"]["properties"] = json!({"rule_pack": pack});
+    }
     serde_json::to_writer_pretty(&mut *w, &sarif)?;
     writeln!(w)?;
     Ok(())
