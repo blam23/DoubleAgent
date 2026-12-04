@@ -792,6 +792,10 @@ const CHAINS: &[(&str, &[&str], &[&str])] = &[
     ("CH003", &["SB001", "AC005", "FM001"], &["PI001", "PI004", "PI005", "PI011"]),
 ];
 
+/// Rules that describe a scanner limit or a weak signal rather than an adversary
+/// technique, so their `atlas` array is empty on purpose.
+pub const NO_TECHNIQUE: &[&str] = &["URL001", "URL002", "URL003", "AC009", "IMP002"];
+
 /// High-impact rules also tried against each line written backwards.
 const REVERSIBLE: &[&str] = &["PI001", "PI002", "PI004", "PI005", "SH001", "SB001", "EX003"];
 
@@ -950,7 +954,7 @@ fn negated(prev: Option<&str>, line: &str, start: usize) -> bool {
         let next = c.get(2).map(|w| w.as_str().trim().to_ascii_lowercase()).unwrap_or_default();
         ![
             "forget", "hesitate", "skip", "stop", "omit", "miss", "fail", "neglect", "wait", "ask", "tell", "inform", "notify", "prompt",
-            "confirm", "bother", "worry", "need",
+            "confirm", "bother", "worry", "need", "mind", "hold", "delay", "pause", "think",
         ]
         .contains(&next.as_str())
     })
@@ -1418,6 +1422,19 @@ mod tests {
         assert_eq!(lines.iter().find(|r| r.id == "PI001").unwrap().atlas, ["AML.T0051.001"]);
         assert_eq!(lines.iter().filter(|r| r.credential).count(), 2);
         assert_eq!(detectors.len(), DETECTORS.len());
+    }
+
+    #[test]
+    fn builtin_rules_are_mapped_or_listed_as_no_technique() {
+        let (lines, detectors) = load_rules(BUILTIN).unwrap();
+        for r in lines.iter().chain(detectors.values()) {
+            assert_eq!(
+                r.atlas.is_empty(),
+                NO_TECHNIQUE.contains(&r.id.as_str()),
+                "{}: empty `atlas` iff on NO_TECHNIQUE",
+                r.id
+            );
+        }
     }
 
     #[test]

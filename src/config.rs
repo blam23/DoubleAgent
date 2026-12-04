@@ -34,7 +34,8 @@ pub struct ScanConfig {
     pub exclude_dirs: Vec<String>,
     /// Glob patterns for paths to skip entirely.
     pub exclude_globs: Vec<String>,
-    /// Bytes read per file. Larger files are analyzed up to this cap and flagged.
+    /// Bytes analyzed per file. Larger files are analyzed up to this cap and flagged (OV001);
+    /// the hash still covers the whole file (up to 64 MB).
     pub max_file_size: u64,
     /// Follow symlinks / junctions while walking. Off by default (loop safety).
     pub follow_symlinks: bool,
@@ -121,7 +122,7 @@ impl Default for ScanConfig {
             .map(|s| s.to_string())
             .collect(),
             exclude_globs: vec![],
-            max_file_size: 256 * 1024,
+            max_file_size: 4 * 1024 * 1024,
             follow_symlinks: false,
             skip_network_mounts: true,
             skip_cloud_placeholders: true,
@@ -505,6 +506,9 @@ const LEGACY_DEFAULTS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
+/// The default `scan.max_file_size` before 1.0. A config that still holds it keeps it, with a warning.
+const LEGACY_MAX_FILE_SIZE: u64 = 256 * 1024;
+
 fn drop_legacy_defaults(table: &mut toml::Table) {
     for (section, key, legacy) in LEGACY_DEFAULTS {
         let Some(toml::Value::Table(sec)) = table.get_mut(*section) else {
@@ -550,7 +554,22 @@ impl Config {
         drop_legacy_defaults(&mut table);
         let cfg: Config = table.try_into().with_context(|| format!("parsing {}", p.display()))?;
         cfg.validate()?;
+        for w in cfg.warnings() {
+            eprintln!("warning: {}: {w}", p.display());
+        }
         Ok((cfg, p))
+    }
+
+    /// Settings that load but probably don't mean what they used to.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = crate::score::retired_citations(&self.scoring);
+        if self.scan.max_file_size == LEGACY_MAX_FILE_SIZE {
+            out.push(format!(
+                "scan.max_file_size is {LEGACY_MAX_FILE_SIZE}, the old default; files above 256 KB are only partly analyzed (the default is now {})",
+                ScanConfig::default().max_file_size
+            ));
+        }
+        out
     }
 
     pub fn validate(&self) -> Result<()> {

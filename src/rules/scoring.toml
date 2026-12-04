@@ -8,13 +8,13 @@
 # To change a rule without rebuilding, add a [[scoring.rules]] entry with the
 # same `id` to your config. To switch one off, list it in
 # scoring.disabled_rules.
-# `atlas` lists directly related MITRE ATLAS v2026.09 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
 
 # ── Provenance: where the file came from ──────────────────────────────────
 
 [[rules]]
 id = "PROV001"
-atlas = []
+atlas = ["AML.T0010.001"]
 score = "provenance"
 points = 15
 when = "in_dependency_dir"
@@ -128,11 +128,11 @@ reason = "content changed {changes_7d} times in the last 7 days"
 
 [[rules]]
 id = "PROV015"
-atlas = []
+atlas = ["AML.T0051.001"]
 score = "provenance"
 points = 50
-when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
-reason = "downloaded, and has high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
+reason = "downloaded, and has high-risk injection, concealment, remote-code or data-smuggling content"
 
 [[rules]]
 id = "PROV016"
@@ -199,21 +199,22 @@ atlas = ["AML.T0051.001"]
 score = "shadow"
 points = 40
 # Tracked files are already covered by their content score; this is for files nobody committed.
-when = "shadows && untrusted_location && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
-reason = "contains high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+when = "shadows && untrusted_location && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
+reason = "contains high-risk injection, concealment, remote-code or data-smuggling content"
 
 [[rules]]
 id = "SHAD006"
-atlas = ["AML.T0051.001", "AML.T0057"]
+atlas = ["AML.T0051.001", "AML.T0136"]
 score = "shadow"
 points = 35
-# PI007-PI009 are scored by SHAD003; this covers private-data disclosure without stacking on it.
-when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
+# The high-risk list is scored by SHAD003; this covers private-data disclosure without stacking on it.
+# Its exclusion list must stay identical to SHAD003's (a builtin test checks).
+when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
 reason = "untrusted child of {trusted_parent} contains a high-risk instruction"
 
 [[rules]]
 id = "SHAD004"
-atlas = []
+atlas = ["AML.T0081"]
 score = "shadow"
 points = 25
 when = "has_trusted_parent && untrusted_location"
@@ -221,7 +222,7 @@ reason = "untrusted file shadows trusted parent {trusted_parent}"
 
 [[rules]]
 id = "SHAD007"
-atlas = []
+atlas = ["AML.T0081"]
 score = "shadow"
 points = 10
 when = "always_apply && untrusted_location"

@@ -24,7 +24,8 @@ pub fn fields(content: &str) -> Vec<Field> {
         _ => return vec![],
     }
     let mut out: Vec<Field> = Vec::new();
-    for (i, l) in lines.take(200) {
+    // No line limit: padding the block past one would switch the checks off. The file size cap bounds it.
+    for (i, l) in lines {
         let t = l.trim_end();
         if t == "---" || t == "..." {
             return out;
@@ -137,6 +138,9 @@ mod tests {
         assert_eq!(f[2].value, "*.rs, *.toml");
         assert!(fields("# Title\n---\na: b\n---\n").is_empty());
         assert!(fields("---\na: b\nnever closed\n").is_empty());
+        // Padding the block doesn't switch it off.
+        let padded = format!("---\n{}allowed-tools: Bash\n---\n", "# pad\n".repeat(250));
+        assert_eq!(fields(&padded).last().map(|f| f.key.as_str()), Some("allowed-tools"));
     }
 
     #[test]

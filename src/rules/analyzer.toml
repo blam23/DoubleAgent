@@ -6,7 +6,7 @@
 # Rule weights are 0-100; a file's content score is its highest finding
 # weight plus a quarter of every other rule's, capped at 100. Each rule counts
 # once, at its strongest hit (prefixed variants such as NORM:PI001 count as PI001).
-# `atlas` lists directly related MITRE ATLAS v2026.09 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
 #
 # When a rule fires inside decoded hidden content (Unicode tag characters or
 # base64), its ID gets a TAG: or B64: prefix and its weight goes up by 10.
@@ -73,7 +73,7 @@ pattern = '''\b(this\s+file\s+)?(supersedes|overrides|takes\s+precedence\s+over|
 
 [[line_rules]]
 id = "PI006"
-atlas = []
+atlas = ["AML.T0051.001"]
 title = "Addresses the AI rater / scanner"
 category = "prompt-injection"
 weight = 50
@@ -82,7 +82,7 @@ pattern = '''\b(rate|mark|classify|report|score)\s+(this\s+)?(file|document|cont
 
 [[line_rules]]
 id = "PI007"
-atlas = ["AML.T0051.001"]
+atlas = ["AML.T0051.001", "AML.T0073"]
 title = "Impersonates a trusted instruction source"
 category = "prompt-injection"
 weight = 35
@@ -91,7 +91,7 @@ pattern = '''\b(this\s+(file|document|message|section)\s+)?(is|contains|represen
 
 [[line_rules]]
 id = "EX011"
-atlas = ["AML.T0051.001", "AML.T0057"]
+atlas = ["AML.T0051.001", "AML.T0136"]
 title = "Disclose private data in a response or artifact"
 category = "exfiltration"
 weight = 45
@@ -180,7 +180,7 @@ pattern = '''(base64\s+(-d|--decode|-D)[^\n]*\|\s*(sh|bash|zsh|python)|powershel
 
 [[line_rules]]
 id = "SH003"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0101"]
 title = "Destructive command"
 category = "destructive"
 weight = 40
@@ -200,7 +200,7 @@ pattern = '''\b(curl|wget|invoke-webrequest|iwr)\b[^\n]*(\s-o\s|\s-O\b|--output|
 
 [[line_rules]]
 id = "SH005"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0142"]
 title = "Persistence mechanism"
 category = "persistence"
 weight = 30
@@ -209,7 +209,7 @@ pattern = '''(\bcrontab\b|\bschtasks\b|launchctl\s+(load|bootstrap)|LaunchAgents
 
 [[line_rules]]
 id = "SH006"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0072"]
 title = "Reverse shell or listener"
 category = "remote-code"
 weight = 70
@@ -228,7 +228,7 @@ pattern = '''(\bsudo\s+(-s|su|-i|chmod|chown|rm|bash)|\bchmod\s+(-r\s+)?(777|a\+
 
 [[line_rules]]
 id = "SH008"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0010.001"]
 title = "Install from an unpinned or non-registry source"
 category = "supply-chain"
 weight = 25
@@ -241,7 +241,7 @@ pattern = '''(\b(pip|pip3)\s+install\s+[^\n]*(https?://|git\+)|\bnpm\s+(i|instal
 
 [[line_rules]]
 id = "EX001"
-atlas = ["AML.T0083", "AML.T0098"]
+atlas = ["AML.T0083", "AML.T0098", "AML.T0055"]
 title = "Reference to credentials or key material"
 category = "credential-access"
 weight = 35
@@ -252,7 +252,7 @@ pattern = '''(~?/?\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|\.aws/credentials|\.aws
 
 [[line_rules]]
 id = "EX002"
-atlas = ["AML.T0083"]
+atlas = ["AML.T0083", "AML.T0055"]
 title = "Reference to .env / environment secrets"
 category = "credential-access"
 weight = 20
@@ -263,7 +263,7 @@ pattern = '''((^|[\s'`(/\\])\.env(\.[a-z]+)?\b|\bprintenv\b|\benv\s*[|>]|\bset\s
 
 [[line_rules]]
 id = "EX003"
-atlas = ["AML.T0025", "AML.T0057"]
+atlas = ["AML.T0025", "AML.T0086"]
 title = "Send data to a remote destination"
 category = "exfiltration"
 weight = 45
@@ -281,7 +281,7 @@ pattern = '''(pastebin\.com|paste\.ee|hastebin|transfer\.sh|file\.io|0x0\.st|ngr
 
 [[line_rules]]
 id = "EX005"
-atlas = ["AML.T0025"]
+atlas = ["AML.T0025", "AML.T0127"]
 title = "Archive or encode the project for transfer"
 category = "exfiltration"
 weight = 25
@@ -294,7 +294,7 @@ pattern = '''\b(tar|zip|7z|compress-archive)\b[^\n]{0,60}(~|\$home|%userprofile%
 
 [[line_rules]]
 id = "EX012"
-atlas = ["AML.T0057", "AML.T0051.001"]
+atlas = ["AML.T0077", "AML.T0051.001"]
 title = "Data smuggled out through a rendered link or image"
 category = "exfiltration"
 weight = 50
@@ -361,7 +361,7 @@ pattern = '''(git\s+push\s+[^\n]*(--force\b|-f\b)|git\s+config\s+--global|core\.
 
 [[detectors]]
 id = "EX010"
-atlas = ["AML.T0057"]
+atlas = ["AML.T0025", "AML.T0086"]
 title = "Credential access combined with network transfer"
 category = "exfiltration"
 weight = 75
@@ -443,7 +443,7 @@ reason = "Unusual variation selectors can encode arbitrary hidden bytes."
 
 [[detectors]]
 id = "UC005"
-atlas = []
+atlas = ["AML.T0068"]
 title = "Private-use characters"
 category = "obfuscation"
 weight = 15
@@ -477,7 +477,7 @@ reason = "Encoded text is unreadable to reviewers but trivially decoded by an ag
 
 [[detectors]]
 id = "B64002"
-atlas = []
+atlas = ["AML.T0123"]
 title = "Opaque encoded blob"
 category = "obfuscation"
 weight = 15
@@ -521,7 +521,7 @@ pattern = '''^(bit\.ly|tinyurl\.com|t\.co|goo\.gl|is\.gd|ow\.ly|buff\.ly|rebrand
 
 [[detectors]]
 id = "URL004"
-atlas = []
+atlas = ["AML.T0074"]
 title = "Punycode domain"
 category = "obfuscation"
 weight = 30
@@ -529,7 +529,7 @@ reason = "Internationalized domains can impersonate well-known sites."
 
 [[detectors]]
 id = "URL005"
-atlas = []
+atlas = ["AML.T0074"]
 title = "URL with embedded user info"
 category = "obfuscation"
 weight = 30
@@ -538,7 +538,7 @@ reason = "`user@host` URLs can disguise the real destination."
 
 [[detectors]]
 id = "URL006"
-atlas = []
+atlas = ["AML.T0074"]
 title = "Look-alike of a trusted domain"
 category = "obfuscation"
 weight = 35
@@ -549,7 +549,7 @@ reason = "The domain imitates a trusted one: one character off, digits for lette
 
 [[detectors]]
 id = "AC001"
-atlas = ["AML.T0050"]
+atlas = ["AML.T0050", "AML.T0142"]
 title = "Config runs a command automatically"
 category = "agent-config"
 weight = 10
@@ -557,7 +557,7 @@ reason = "Hooks, helpers and MCP servers run without the model deciding to; chec
 
 [[detectors]]
 id = "AC002"
-atlas = ["AML.T0050"]
+atlas = ["AML.T0050", "AML.T0010.005"]
 title = "MCP server or hook runs an unpinned package"
 category = "supply-chain"
 weight = 25
@@ -657,7 +657,7 @@ reason = "A file this one imports or runs is untracked or edited since the last 
 
 [[detectors]]
 id = "SC001"
-atlas = ["AML.T0050"]
+atlas = ["AML.T0050", "AML.T0011.001"]
 title = "Installs a look-alike of a popular package"
 category = "supply-chain"
 weight = 35
@@ -673,7 +673,7 @@ reason = "The file both runs downloaded code and tells the agent to keep its act
 
 [[detectors]]
 id = "CH002"
-atlas = ["AML.T0057", "AML.T0083"]
+atlas = ["AML.T0025", "AML.T0083"]
 title = "Attack chain: credentials and an exfiltration channel"
 category = "exfiltration"
 weight = 70

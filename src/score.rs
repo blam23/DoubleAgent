@@ -92,6 +92,13 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
     ("content", Ty::Int, "static content score of this file"),
 ];
 
+/// Built-in scoring rules that describe a file's state rather than an adversary technique,
+/// so their `atlas` array is empty on purpose.
+pub const NO_TECHNIQUE: &[&str] = &[
+    "PROV002", "PROV003", "PROV004", "PROV005", "PROV006", "PROV007", "PROV008", "PROV009", "PROV010", "PROV011", "PROV012", "PROV013",
+    "PROV014", "PROV016", "PROV017", "PROV018", "PROV020", "SHAD001", "SHAD002", "SHAD005",
+];
+
 pub const FUNCTIONS: &[(&str, &str)] = &[
     (
         "finding(\"ID\", ...)",
@@ -320,13 +327,26 @@ pub fn effective_rules(cfg: &ScoringConfig) -> Result<Vec<ScoringRule>> {
     Ok(rules)
 }
 
+/// Warnings for config rules that cite an ATLAS technique removed upstream.
+pub fn retired_citations(cfg: &ScoringConfig) -> Vec<String> {
+    cfg.rules
+        .iter()
+        .flat_map(|r| {
+            r.atlas.iter().filter_map(move |id| {
+                crate::atlas::retired(id).map(|why| format!("scoring rule {}: ATLAS technique {id} is retired ({why})", r.id.trim()))
+            })
+        })
+        .collect()
+}
+
 impl RuleSet {
     pub fn new(cfg: &ScoringConfig) -> Result<RuleSet> {
         let rules = effective_rules(cfg)?
             .into_iter()
             .map(|r| {
                 for id in &r.atlas {
-                    if !crate::atlas::is_known_technique(id) {
+                    // Retired IDs still load (see `retired_citations`), so old configs keep working.
+                    if !crate::atlas::is_known_technique(id) && crate::atlas::retired(id).is_none() {
                         bail!("scoring rule {}: unknown MITRE ATLAS technique {id}", r.id);
                     }
                 }
@@ -461,6 +481,50 @@ mod tests {
         }
     }
 
+    /// The IDs inside a rule condition's `finding(...)` calls, in order.
+    fn finding_lists(when: &str) -> Vec<Vec<String>> {
+        let re = regex::Regex::new(r#"finding\(([^)]*)\)"#).unwrap();
+        re.captures_iter(when)
+            .map(|c| c[1].split(',').map(|s| s.trim().trim_matches('"').to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn builtin_escalation_lists_agree() {
+        let rules = builtin_rules();
+        let when = |id: &str| rules.iter().find(|r| r.id == id).unwrap().when.clone();
+        let shad003 = finding_lists(&when("SHAD003"));
+        let shad006 = finding_lists(&when("SHAD006"));
+        let prov015 = finding_lists(&when("PROV015"));
+        assert_eq!(shad003.len(), 1);
+        // SHAD006 = EX011 and not SHAD003's list, else both rules fire on one file (+75).
+        assert_eq!(shad006, [vec!["EX011".to_string()], shad003[0].clone()]);
+        assert_eq!(prov015, shad003);
+    }
+
+    #[test]
+    fn builtin_rules_are_mapped_or_listed_as_no_technique() {
+        for r in builtin_rules() {
+            let listed = NO_TECHNIQUE.contains(&r.id.as_str());
+            assert_eq!(r.atlas.is_empty(), listed, "{}: empty `atlas` iff on NO_TECHNIQUE", r.id);
+            for id in &r.atlas {
+                assert!(crate::atlas::is_known_technique(id), "{}: {id}", r.id);
+            }
+        }
+        for id in NO_TECHNIQUE {
+            assert!(builtin_rules().iter().any(|r| r.id == *id), "{id} is not a built-in rule");
+        }
+    }
+
+    #[test]
+    fn retired_techniques_load_with_a_warning() {
+        let cfg: ScoringConfig =
+            toml::from_str("[[rules]]\nid = \"X1\"\natlas = [\"AML.T0057\"]\nscore = \"shadow\"\npoints = 1\nwhen = \"true\"\nreason = \"r\"\n")
+                .unwrap();
+        assert!(RuleSet::new(&cfg).is_ok());
+        assert_eq!(retired_citations(&cfg).len(), 1);
+    }
+
     #[test]
     fn dependency_file() {
         let ctx = Context {
@@ -472,7 +536,10 @@ mod tests {
         };
         let (p, s) = eval_with(&defaults(), &ctx, "CLAUDE.md", 0, &[]);
         assert_eq!(p.score, 15);
-        assert_eq!(p.reasons, ["+15 inside a dependency/vendor folder (node_modules) [PROV001]"]);
+        assert_eq!(
+            p.reasons,
+            ["+15 inside a dependency/vendor folder (node_modules) [PROV001] (ATLAS AML.T0010.001)"]
+        );
         assert_eq!(s.score, 0);
     }
 
@@ -553,7 +620,7 @@ mod tests {
             ..Default::default()
         };
         let (p, _) = eval_with(&rs, &ctx, "AGENTS.md", 0, &[]);
-        assert_eq!(p.reasons, ["+50 vendored [PROV001]", "-20 our org [LOCAL001]"]);
+        assert_eq!(p.reasons, ["+50 vendored [PROV001] (ATLAS AML.T0010.001)", "-20 our org [LOCAL001]"]);
         assert_eq!(p.score, 30);
     }
 
