@@ -31,7 +31,7 @@ The three combine into a final 0–100 score and a severity (info / low / medium
 
 ## Download
 
-[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`) and Linux x64, macOS Apple Silicon and macOS Intel (`.tar.gz`). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app. A `config.example.toml`, the README and the changelog are included. The VS Code extension is released separately (`vscode-v*` releases and the Marketplace) and bundles its own language server.
+[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`) and Linux x64, macOS Apple Silicon and macOS Intel (`.tar.gz`). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app. A `config.example.toml`, the README, the changelog and the license are included. The VS Code extension is released separately (`vscode-v*` releases and the Marketplace) and bundles its own language server.
 
 Check a download against `SHA256SUMS`, or confirm it was built by this repository's release workflow with `gh attestation verify <file> --repo blam23/DoubleAgent`.
 
@@ -250,4 +250,7 @@ To prepare automatic user-session startup, run `doubleagent service files [direc
 * The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries.
 
 Open decisions, settled as defaults that are easy to change: report-only (quarantine is opt-in) and scanning only the roots you give it (home folder by default).
-```
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

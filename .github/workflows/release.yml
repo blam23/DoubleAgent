@@ -110,7 +110,7 @@ jobs:
         mkdir -p "dist/$NAME"
         cp target/release/doubleagent${{ matrix.ext }} target/release/doubleagent-lsp${{ matrix.ext }} "dist/$NAME/"
         if [ "${{ matrix.gui }}" = "true" ]; then cp target/release/doubleagent-gui.exe "dist/$NAME/"; fi
-        cp README.md CHANGELOG.md "dist/$NAME/"
+        cp README.md CHANGELOG.md LICENSE "dist/$NAME/"
         cp examples/config.toml "dist/$NAME/config.example.toml"
         cd dist
         if [ "${{ runner.os }}" = "Windows" ]; then 7z a -bd "$NAME.zip" "$NAME" > /dev/null; else tar -czf "$NAME.tar.gz" "$NAME"; fi
