@@ -79,7 +79,7 @@ jobs:
       run: |
         npm ci
         node scripts/bundle-server.mjs ../target/release/${{ matrix.exe }} ${{ matrix.target }}
-        npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders --allow-missing-repository --skip-license
+        npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders --allow-missing-repository
     - uses: actions/upload-artifact@v4
       with:
         name: doubleagent-vsix-${{ matrix.target }}
@@ -128,6 +128,28 @@ jobs:
     permissions:
       contents: write
     steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Release notes from CHANGELOG.md
+      # The section for the extension's version; GitHub's generated notes when there is none.
+      id: notes
+      run: |
+        version=$(node -p "require('./vscode-extension/package.json').version")
+        prev=$(git tag --list 'vscode-v*' --sort=-v:refname | grep -vx "$GITHUB_REF_NAME" | head -n 1 | sed 's/^vscode-v//')
+        tr -d '\r' < CHANGELOG.md | awk -v h="## v$version" '$0 == h { f = 1; next } /^## v/ { f = 0 } f' > section.md
+        if grep -q '[^[:space:]]' section.md; then
+          {
+            echo "## DoubleAgent for VSCode"
+            echo
+            if [ -n "$prev" ]; then echo "Changes since $prev."; fi
+            cat section.md
+          } > release-notes.md
+          echo "found=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::CHANGELOG.md has no '## v$version' section; using generated release notes."
+          echo "found=false" >> "$GITHUB_OUTPUT"
+        fi
     - name: Download platform VSIX packages
       uses: actions/download-artifact@v4
       with:
@@ -139,7 +161,10 @@ jobs:
       with:
         tag_name: ${{ github.ref_name }}
         name: DoubleAgent VS Code ${{ github.ref_name }}
-        generate_release_notes: true
+        body_path: ${{ steps.notes.outputs.found == 'true' && 'release-notes.md' || '' }}
+        generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
+        # The CLI release (release.yml) is the one downloads point at.
+        make_latest: false
         fail_on_unmatched_files: true
         files: release-assets/**/*.vsix
       env:

@@ -29,6 +29,14 @@ The three combine into a final 0–100 score and a severity (info / low / medium
   <img src=".github/screens/quarantine.png" alt="Screenshot of Quarantine GUI">
 </p>
 
+## Download
+
+[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`) and Linux x64, macOS Apple Silicon and macOS Intel (`.tar.gz`). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app (experimental, Windows-only for now). A `config.example.toml`, the README, the changelog and the license are included. The VS Code extension is released separately (`vscode-v*` releases and the Marketplace) and bundles its own language server.
+
+Check a download against `SHA256SUMS`, or confirm it was built by this repository's release workflow with `gh attestation verify <file> --repo blam23/DoubleAgent`.
+
+The binaries aren't code-signed. Windows SmartScreen may warn on first run ("More info" → "Run anyway"), and macOS blocks a downloaded binary until you clear its quarantine flag: `xattr -d com.apple.quarantine doubleagent doubleagent-lsp`. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later).
+
 ## Build
 
 ```powershell
@@ -50,7 +58,7 @@ doubleagent scan . -f json -o report.json
 doubleagent scan . -f sarif -o da.sarif --fail-on high   # CI: exit code 1 at high or above
 doubleagent watch E:\code                # live monitor with periodic reconcile
 doubleagent daemon E:\code               # watcher plus local JSON IPC
-doubleagent-gui E:\code                  # native desktop monitor with tray icon
+doubleagent-gui E:\code                  # desktop monitor with tray icon (experimental, Windows only)
 doubleagent tui                         # browse latest verdicts in the terminal
 doubleagent service files               # generate a per-user startup definition
 doubleagent report                       # latest stored verdicts, no rescan
@@ -221,6 +229,8 @@ With `scan.archives = true`, `doubleagent scan` also looks inside `.zip` files f
 
 ## Desktop app, daemon and service startup
 
+The desktop app is **experimental and Windows-only** for now: it builds on Linux and macOS but hasn't been tested there, so release archives for those platforms don't include it. `daemon` and `watch` work everywhere.
+
 The `doubleagent-gui` executable is a separate native desktop app built with eframe/egui. It reads the shared scanner library and database, shows verdict details and findings, supports on-demand scans and pause/resume, and stays in the system tray when its window is closed. The tray icon is the app icon with a status dot: green while monitoring, yellow after an alert notification you haven't seen yet, red when paused or stopped. Left-click the tray icon (or right-click → Show UI) to open the window; hovering does nothing. The **Options** tab edits and saves the config file (restarting the monitor), and can import, export or reset it. It also holds two GUI settings under `[gui]`: `run_on_startup` (default `true`; on Windows a `DoubleAgent.url` shortcut in the Startup folder) and `show_ui_on_startup` (default `true`; off = start in the tray). Release builds keep the startup shortcut in line with the setting on every launch. It uses the same configured roots as the CLI, or the home folder when no roots are configured. Pass `--config`, `--db` or scan paths to override defaults.
 
 ### VS Code extension
@@ -242,4 +252,7 @@ To prepare automatic user-session startup, run `doubleagent service files [direc
 * The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries.
 
 Open decisions, settled as defaults that are easy to change: report-only (quarantine is opt-in) and scanning only the roots you give it (home folder by default).
-```
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
