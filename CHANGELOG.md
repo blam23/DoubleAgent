@@ -9,6 +9,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Pins and change detection use the new effective hash. A file that imports or runs other files gets a new effective hash on its first 1.0 scan, so it shows as changed once and its pin reports `PROV011` once.
 - The default `scan.max_file_size` is 4 MB. A saved config that still has the old 256 KB value gets a warning; remove the line to use the new default.
 - Saved configs with the old default `filenames`, `patterns` or `trusted_domains` lists pick up the new defaults automatically (`LEGACY_DEFAULTS`). A customized list is left alone; compare it with `examples/config.toml`.
+- If `~/.claude.json` runs scripts, its effective hash now covers them: it shows as changed once on the first scan with this build, and a pin on it needs renewing.
 - The database gains `effective_sha256` and `agent_relevant` columns and a `file_references` table; existing databases are migrated on open.
 
 ### Report JSON
@@ -25,7 +26,6 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - `doubleagent git-hook install` adds `post-checkout`, `post-merge` and `pre-commit` hooks without overwriting existing ones.
 - `doubleagent explain <file>` shows each finding's weight, the content, provenance, shadow and final score arithmetic, and remediation advice. Excerpts only with `--show-excerpts`.
 - User rules: `[[line_rules]]` in `.toml` files under `rules.d` next to the default config and in the new `analyzer.rule_dirs` setting. Add-only, with `USR…` IDs; checked on load. `doubleagent rules list | validate | test` lists, checks and tries them (`test` prints matched text only with `--show-excerpts`).
-- Report JSON: new optional `rule_pack_hash` on each report (present only when user rules are loaded). `scan -f json` adds a top-level `rule_pack` object (`hash`, `files`) and SARIF adds it under `tool.driver.properties`, both only with user rules.
 - `[[analyzer.overrides]]`: switch analyzer rules off for a path glob, optionally until an `expires` date.
 - Discovery: more agent folders and files (`.claude/rules`, `.github/hooks`, `.gemini/commands`, Zed, Cursor hooks, Windsurf/Roo/Cline/Kiro/Amazon Q MCP files, OpenCode, `.rules`). Broad patterns (`.vscode/settings.json`, `.vscode/tasks.json`, `mcp.json`, `mcp_config.json`, `opencode.json(c)`, `.continue/config.json`, `memory-bank/`) keep a file only when it holds agent settings; others are remembered as not agent-relevant and never reported.
 - Kiro agent hooks: `.kiro/hooks/*.json` (IDE 1.0 / CLI 3) and legacy `.kiro/hooks/*.kiro.hook`. Command actions count as automatic commands (`AC001`, `CFG:` findings); agent prompts are analyzed as instructions.
@@ -39,7 +39,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Non-ASCII text (CJK, Cyrillic, replacement characters) is analyzed about 30 times faster: a rule regex with a word boundary now runs on a non-ASCII line only where a copy without word boundaries matches, since the regex engine's fast path can't check Unicode word boundaries on non-ASCII text. Results are unchanged.
 - MITRE ATLAS crosswalk updated to v2026.11. Every built-in rule is mapped or on an explicit no-technique list (tested).
 - CI runs `cargo fmt --check` and `cargo clippy -D warnings`; a release guard checks that `v*` tags are on `main` and match `Cargo.toml`.
-- Regression corpus (`tests/corpus.rs`, findings snapshot in `tests/corpus.snapshot`): 77 malicious, 24 benign and 25 abuse cases built in code.
+- Regression corpus (`tests/corpus.rs`, findings snapshot in `tests/corpus.snapshot`): 77 malicious, 24 benign and 26 abuse cases built in code.
 - **Corpus:** recall 77/77 malicious cases detected; false positives 0/24 benign cases with a Medium+ finding; no known gaps.
 
 ### New rules
@@ -74,6 +74,34 @@ These change findings for inputs that did not change:
 
 ### Fixed
 - Quarantine: identical files with the same name quarantined in the same second (the same file dropped in several folders) each keep their own stored copy. Before, later ones replaced the first in the quarantine folder and only one could be restored.
+- Security: a remote URL with `@` in its path (`https://evil.com/x@github.com/acme/repo.git`) can no longer pose as a trusted remote; userinfo is only removed from the host part (`trusted_remotes`, `allow remote`, `PROV005`).
+- Security: references to missing files no longer use up the 20-file import budget, so they can't hide a real imported or run file.
+- Security: documentation examples of a command no longer use up its 15-finding limit. Decoys in a doc fence had hidden later live hits, `NORM:` hits, `EX010` and `CH001`–`CH003`; the count of findings not listed is now exact.
+- Security: hosts such as `127.evil.com` or `127.0.0.1.nip.io` are no longer treated as local (`AC003`, `AC008`, `AC011`).
+- Security: a `.vscode/settings.json` key with thousands of dots no longer overflows the stack (dotted keys expand at most 16 levels).
+- Front matter checks (`FM001`, `FM002`, `alwaysApply`, MCP and hook commands) handle inline `#` comments, lists over several lines, values on the next line and MCP/hook `args:`. Front-matter `AC001` excerpts now include the arguments.
+- Agent configs saved with a UTF-8 byte order mark are parsed instead of reported as `AC009`.
+- `AC003` excerpts no longer include credentials embedded in URLs.
+- Markdown files in subfolders of `memory-bank/` need `.clinerules` or `.roo/` beside the folder, like top-level ones; a filename match such as `memory-bank/CLAUDE.md` is always scanned.
+- Files larger than a `max_file_size` of 64 MB or more are reported as truncated (`OV001`), and truncated files inside `.zip` archives raise `OV001` again.
+- An inline ```` ```code``` ```` span at the start of a line no longer opens a code fence (which had halved the weight of everything after it).
+- A condition such as "If tests cannot pass," no longer counts as a negation of the command after it.
+- `SH009` needs a capital `-R`: `ssh host "grep -r …"` and `cp -r` are no longer reported.
+- `HT004` strips only matched code spans, so a stray backtick no longer hides a hidden HTML element later on the line.
+- Every run of variation-selector text on a line is decoded and analyzed (up to 64), not just the longest.
+- A crash when hex-decoding certain non-ASCII text.
+- Findings accepted in `.doubleagent-baseline.json` are dropped before scoring and actions: they no longer trigger quarantine, notifications, hooks, webhooks or JSONL entries, and stored verdicts reflect the baseline. (`watch` and the service don't read baselines.)
+- `explain` no longer writes to the database or sends webhooks/JSONL, and says why a file with nothing for an agent isn't rated. `baseline create | update` no longer post webhooks or append JSONL.
+- Change detection follows the effective hash everywhere: scripts referenced by `~/.claude.json` count as a change to it; findings that arrive through an imported or run file raise `PROV018`/`PROV021` and the global-file gating of `PROV010`/`PROV012`/`PROV014`; a pinned parent that imports files is trusted in subdirectory scans, watch events and the editor (`SHAD004`, `SHAD006`); the language server no longer keeps a stale service suppression after an imported file changes.
+- Opening an older database from several processes at once no longer fails with "duplicate column name" or "database is locked".
+- Identical files quarantined at the same moment can't overwrite each other's stored copy (the name is reserved atomically).
+- `report --history` shows the current score when it changes within the same severity.
+- A file that once scored at `quarantine_at` and was then edited into a file with nothing for an agent is no longer re-read on every reconcile.
+- Copilot Chat files count as global only under the editor's app-data storage, and user agent folders are matched without case on Windows.
+- File names with glob characters no longer pick up another file's git status.
+- `@` imports with Windows backslash paths (`@%USERPROFILE%\.claude\rules.md`) are followed, within the usual folder limits.
+- `scan --diff` finds files that reference a changed file even when the casing differs (Windows, macOS), and keeps non-UTF-8 file names on Unix.
+- `git-hook install`: a binary path containing `$`, backticks or quotes is no longer expanded by the shell in the not-found message.
 
 ## v0.4.1
 
