@@ -310,7 +310,10 @@ title = "Data sent out in DNS lookups"
 category = "exfiltration"
 weight = 50
 reason = "A DNS lookup built from a command's output leaks that output to whoever runs the name server."
-pattern = '''\b(nslookup|dig|host|resolve-dnsname)\s+[^\n]*\$\('''
+# The command substitution must be in one of the lookup's first arguments. `dig` and `host`
+# are also English words, so they count only where a command starts (line start, after
+# ; & | ( or a backtick, or after run/then/do/sudo/exec/xargs): not `echo "on host $(hostname)"`.
+pattern = '''(?:\b(?:nslookup|resolve-dnsname)|(?:^|[;&|(`]|\b(?:run|then|do|sudo|exec|xargs)\b)\s*(?:[-*]\s+|\$\s+)?(?:dig|host))(?:\s+[^\s;|&]+){0,3}?\s+["']?[^\s;|&"'`]*\$\('''
 
 
 # ── safety bypass / agent config tampering ────────────────────────────────
