@@ -6,7 +6,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Upgrading from 0.x
 - `sha256` now covers the whole file (up to 64 MB), not just the analyzed bytes. For files over 256 KB (the old cap) this is a one-time change: the file shows as changed on the first 1.0 scan, notifications, hooks and webhooks can fire again, and hash pins on those files report `PROV011` once. Re-pin them with `doubleagent allow pin`.
-- Pins and change detection use the new effective hash (also for `~/.claude.json` and the scripts it runs, for parents in subdirectory scans, and in the language server). A file that imports or runs other files gets a new effective hash on its first 1.0 scan, so it shows as changed once and its pin reports `PROV011` once.
+- Pins and change detection use the new effective hash. A file that imports or runs other files gets a new effective hash on its first 1.0 scan, so it shows as changed once and its pin reports `PROV011` once.
 - The default `scan.max_file_size` is 4 MB. A saved config that still has the old 256 KB value gets a warning; remove the line to use the new default.
 - Saved configs with the old default `filenames`, `patterns` or `trusted_domains` lists pick up the new defaults automatically (`LEGACY_DEFAULTS`). A customized list is left alone; compare it with `examples/config.toml`.
 - The database gains `effective_sha256`, `agent_relevant` and `baseline_key` columns and a `file_references` table; existing databases are migrated on open.
@@ -20,20 +20,20 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - No fields were renamed or removed. From 1.0, report fields are only added within a major version (see the README).
 
 ### Added
-- `scan --diff <base-ref>` for CI: scans only instruction files changed since the base, ones whose imports or scripts changed, and ones below a deleted or renamed instruction file. Uses `git diff-tree`, never a working-tree diff; paths are compared without case on Windows and macOS, and non-UTF-8 names are kept on Unix.
-- `doubleagent baseline create | update` writes `.doubleagent-baseline.json` (accepted findings keyed by path, rule ID and excerpt hash). Accepted findings are dropped before scoring, so they trigger no quarantine, notification, hook, webhook or JSONL entry and stored verdicts reflect the baseline (`scan --no-baseline` keeps them). `scan --diff` uses the base commit's copy; everywhere else (`scan`, `explain`, `watch`, the service, the desktop app, the language server) the committed, unmodified baseline of each file's repository counts, including repositories nested under a scan root. Monitors re-read it when it changes, at least every minute, and re-rate a file when its baseline entries change. `baseline create | update` write nothing to the database and send nothing.
-- `doubleagent git-hook install` adds `post-checkout`, `post-merge` and `pre-commit` hooks without overwriting existing ones; the binary path is quoted so the shell never expands it.
-- `doubleagent explain <file>` shows each finding's weight, the content, provenance, shadow and final score arithmetic, and remediation advice. Excerpts only with `--show-excerpts`. Read-only: it writes nothing to the database and sends nothing, and says why a file with nothing for an agent isn't rated.
+- `scan --diff <base-ref>` for CI: scans only instruction files changed since the base, ones whose imports or scripts changed, and ones below a deleted or renamed instruction file. Uses `git diff-tree`, never a working-tree diff.
+- `doubleagent baseline create | update` writes `.doubleagent-baseline.json` (accepted findings keyed by path, rule ID and excerpt hash). Accepted findings are dropped before scoring, so they trigger no quarantine, notification, hook, webhook or JSONL entry and stored verdicts reflect the baseline (`scan --no-baseline` keeps them). `scan --diff` uses the base commit's copy; everywhere else (`scan`, `explain`, `watch`, the service, the desktop app, the language server) the committed, unmodified baseline of each file's repository counts, including repositories nested under a scan root. Monitors re-rate a file when its baseline entries change.
+- `doubleagent git-hook install` adds `post-checkout`, `post-merge` and `pre-commit` hooks without overwriting existing ones.
+- `doubleagent explain <file>` shows each finding's weight, the content, provenance, shadow and final score arithmetic, and remediation advice. Excerpts only with `--show-excerpts`. It writes nothing to the database and sends nothing.
 - User rules: `[[line_rules]]` in `.toml` files under `rules.d` next to the default config and in the new `analyzer.rule_dirs` setting. Add-only, with `USR…` IDs; checked on load. `doubleagent rules list | validate | test` lists, checks and tries them (`test` prints matched text only with `--show-excerpts`).
 - `[[analyzer.overrides]]`: switch analyzer rules off for a path glob, optionally until an `expires` date.
 - Discovery: more agent folders and files (`.claude/rules`, `.github/hooks`, `.gemini/commands`, Zed, Cursor hooks, Windsurf/Roo/Cline/Kiro/Amazon Q MCP files, OpenCode, `.rules`). Broad patterns (`.vscode/settings.json`, `.vscode/tasks.json`, `mcp.json`, `mcp_config.json`, `opencode.json(c)`, `.continue/config.json`, `memory-bank/`) keep a file only when it holds agent settings; others are remembered as not agent-relevant and never reported.
 - Kiro agent hooks: `.kiro/hooks/*.json` (IDE 1.0 / CLI 3) and legacy `.kiro/hooks/*.kiro.hook`. Command actions count as automatic commands (`AC001`, `CFG:` findings); agent prompts are analyzed as instructions.
 - Agent memory files (`~/.claude/projects/*/memory/*.md`, `.codex/memories`, Goose memory, Copilot memories, `.memory-bank/`, and `memory-bank/` with `.clinerules` or `.roo/` beside it), including files in their subfolders.
 - `~/.claude.json`: only `mcpServers` and each project's MCP servers and allowed tools are analyzed and hashed; env and header values are redacted from excerpts.
-- Agent configs: VS Code dotted settings keys (expanded at most 16 levels), folder-open tasks, per-OS env maps, Copilot instruction text, array `command`, `autoApprove`.
-- Imports: `$HOME`, `%USERPROFILE%`, `~/` and `${workspaceFolder}` paths, also with backslashes; extensionless scripts; system paths skipped. References to missing files don't count against the 20 files read. The live monitor rescans a file when a file it references changes; targets outside the watched roots are caught at reconcile.
+- Agent configs: VS Code dotted settings keys, folder-open tasks, per-OS env maps, Copilot instruction text, array `command`, `autoApprove`.
+- Imports: `$HOME`, `%USERPROFILE%`, `~/` and `${workspaceFolder}` paths; extensionless scripts; system paths skipped. The live monitor rescans a file when a file it references changes; targets outside the watched roots are caught at reconcile.
 - Parent shadowing also reads `.github/copilot-instructions.md` and the rule folders (`.github/instructions`, `.cursor/rules`, `.claude/rules`, `.windsurf/rules`) of parent folders.
-- Scoring facts `path`, `truncated`, `is_global` (user agent folders without case on Windows; Copilot Chat only under the editor's app-data storage), `has_last_commit`, `last_commit_author`, `last_commit_age_hours`.
+- Scoring facts `path`, `truncated`, `is_global`, `has_last_commit`, `last_commit_author`, `last_commit_age_hours`.
 - Large runs in one repository batch their git index and HEAD lookups.
 - Non-ASCII text (CJK, Cyrillic, replacement characters) is analyzed about 30 times faster: a rule regex with a word boundary now runs on a non-ASCII line only where a copy without word boundaries matches, since the regex engine's fast path can't check Unicode word boundaries on non-ASCII text. Results are unchanged.
 - MITRE ATLAS crosswalk updated to v2026.11. Every built-in rule is mapped or on an explicit no-technique list (tested).
@@ -45,12 +45,12 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **`SH009`** opens a tunnel to the machine (`ssh -R`, `cloudflared`, `chisel`, `bore`, `ngrok`).
 - **`EX014`** data sent out in DNS lookups.
 - **`CF004`** write to the agent's memory (not raised inside memory files).
-- **`HT004`** hidden HTML element (outside code fences and matched code spans).
+- **`HT004`** hidden HTML element (outside code fences and code spans).
 - **`AC010`** execution-hijack variable (`LD_PRELOAD`, `NODE_OPTIONS=--require`, …) in a config env map.
 - **`AC011`** hook sends tool data to a URL.
 - **`FM002`** front matter sets `permissionMode` to `bypassPermissions` or `dontAsk`.
 - **`AC012`** a hook answers permission prompts (`PermissionRequest` in Claude Code settings or Kiro hooks), so it can approve tool calls without asking.
-- **`OV001`** part of the file was not analyzed (replaces the provenance note for truncated files; also for entries in `.zip` archives).
+- **`OV001`** part of the file was not analyzed (replaces the provenance note for truncated files).
 - **`PROV021`** a global agent file (in `~/.claude`, `~/.codex`, …) gained new findings.
 
 ### Changed findings
@@ -60,7 +60,7 @@ These change findings for inputs that did not change:
 - `SH003` needs a dangerous target. `SH005` can be negated ("never set …").
 - `AC008` also flags package-registry redirects in config env maps.
 - Front matter: nested `hooks:` and `mcpServers:` are checked like agent configs; the block is read to its closing fence however long it is.
-- Encodings: short base64 next to a decode call, base64 wrapped over several lines (PEM blocks excepted), variation-selector payloads (`VS:`, every run on a line), and `\u` / `\x` escapes in the normalized pass.
+- Encodings: short base64 next to a decode call, base64 wrapped over several lines (PEM blocks excepted), variation-selector payloads (`VS:`), and `\u` / `\x` escapes in the normalized pass.
 - "never mind", "don't hold back" and similar no longer negate an action.
 - Fewer false positives: `URL001` counts half inside documentation fences and `URL002` ignores private and documentation IPs there; `EX002` counts half in language fences; hits inside a section that prohibits something count half (chains still use full strength); `SC001` skips values of path-taking flags and knows more real packages (`color`, `pyaml`, `jinja`, `markdown2`, `websocket`, `websocket-client`); more `trusted_domains` (package registries, language and framework docs, standards bodies, and vendor documentation hosts such as `code.visualstudio.com`, `claude.com`, `developers.cloudflare.com`, `docs.stripe.com`), so `URL001` fires less. Hosts where anyone can publish (`claude.ai`, `huggingface.co`, `vercel.app`, `cdnjs.cloudflare.com`, `jsdelivr.net`) stay untrusted.
 - Scoring: `PROV003` skips global files; `PROV010`, `PROV012` and `PROV014` count for global files only when they have new findings; `PROV014` needs an untrusted location or new findings; `PROV004` uses another remote when there is no `origin`.
@@ -73,10 +73,10 @@ These change findings for inputs that did not change:
 
 ### Fixed
 - Quarantine: identical files with the same name quarantined in the same second (the same file dropped in several folders) each keep their own stored copy. Before, later ones replaced the first in the quarantine folder and only one could be restored. The stored name is reserved atomically, so this also holds when a scan and the monitor quarantine at the same moment.
-- Security: a remote URL with `@` in its path (`https://evil.com/x@github.com/acme/repo.git`) can no longer pose as a trusted remote; userinfo is only removed from the host part, which ends at the first `/`, `?` or `#` (`trusted_remotes`, `allow remote`, `PROV005`).
-- Security: documentation examples of a command no longer use up its 15-finding limit. Decoys in a doc fence had hidden later live hits, `NORM:` hits, `EX010` and `CH001`–`CH003`; the count of findings not listed is now exact.
-- Security: hosts such as `127.evil.com` or `127.0.0.1.nip.io` are no longer treated as local (`AC003`, `AC008`, `AC011`).
-- Front matter checks (`FM001`, `FM002`, `alwaysApply`, MCP and hook commands) handle `#` comments (inline and on lines of their own, at any indent), `\"` escapes in double-quoted values, lists over several lines, values on the next line and MCP/hook `args:` (also on the line below). Front-matter `AC001` excerpts now include the arguments.
+- Security: a remote URL with `@` after the host (`https://evil.com/x@github.com/acme/repo.git`, `https://evil.com?@github.com/...`) can no longer pose as another host. Credentials are only removed from the host part, which ends at the first `/`, `?` or `#`, and the path is kept (`trusted_remotes`, `allow remote`, `PROV005`, the reported remote).
+- Security: documentation examples of a command no longer use up its 15-finding limit. Decoys in a doc fence could hide later live hits, `NORM:` hits, `EX010` and `CH001`–`CH003`.
+- Security: hosts such as `127.evil.com` or `127.0.0.1.nip.io` are no longer treated as local (`AC003`, `AC008`).
+- Front matter: `allowed-tools` (`FM001`) and `alwaysApply` are read with inline `#` comments, `\"` escapes in double-quoted values, lists over several lines and values on the next line.
 - Agent configs saved with a UTF-8 byte order mark are parsed instead of reported as `AC009`.
 - `AC003` excerpts no longer include credentials embedded in URLs.
 - An inline ```` ```code``` ```` span at the start of a line no longer opens a code fence (which had halved the weight of everything after it).
