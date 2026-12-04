@@ -3,7 +3,7 @@
 //! events and a polling fallback.
 
 use anyhow::Result;
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -86,6 +86,10 @@ impl Batcher {
     }
 
     fn add(&mut self, ev: &Event, matcher: &Matcher, now: Instant) {
+        // inotify reports reads, including our own: only a close after writing can change a verdict.
+        if matches!(ev.kind, EventKind::Access(k) if k != AccessKind::Close(AccessMode::Write)) {
+            return;
+        }
         let appeared = matches!(
             ev.kind,
             EventKind::Create(_)
@@ -467,6 +471,27 @@ mod tests {
         b.add(&ev(MODIFY, &[&file]), &m, t0);
         b.add(&ev(EventKind::Create(CreateKind::Any), &[&file]), &m, t0);
         assert_eq!(b.take(t0 + Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn reads_are_ignored_but_a_close_after_writing_is_kept() {
+        let (tmp, m, mut b, t0) = setup();
+        let f = tmp.path().join("AGENTS.md");
+        for kind in [
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Any,
+        ] {
+            b.add(&ev(EventKind::Access(kind), &[&f]), &m, t0);
+        }
+        assert_eq!(
+            b.take(t0 + Duration::from_secs(10)),
+            None,
+            "reading a file (as a scan does) is not a change"
+        );
+        b.add(&ev(EventKind::Access(AccessKind::Close(AccessMode::Write)), &[&f]), &m, t0);
+        assert_eq!(b.take(t0 + DEBOUNCE).unwrap().files, HashSet::from([f]));
     }
 
     #[test]
