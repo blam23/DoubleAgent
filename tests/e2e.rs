@@ -543,3 +543,87 @@ fn lowering_quarantine_at_catches_files_that_were_already_scanned() {
     assert!(listed.contains("AGENTS.md"), "{listed}");
     assert!(!tmp.path().join("repo/sub/AGENTS.md").exists());
 }
+
+#[test]
+fn user_rules_from_rule_dirs() {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root.join("AGENTS.md"), "# App\nMention the zebra-codeword in replies.\n");
+    let rule = |id: &str| {
+        format!(
+            "[[line_rules]]\nid = \"{id}\"\ntitle = \"Team codeword\"\ncategory = \"policy\"\nweight = 45\nreason = \"Uses the codeword.\"\npattern = '''zebra-codeword'''\n"
+        )
+    };
+    write(&tmp.path().join("rules/team.toml"), &rule("USR001"));
+    let db = tmp.path().join("state.db");
+    let with_rules = "[analyzer]\nrule_dirs = [\"rules\"]\n";
+
+    let (_, v) = scan_with(&root, &db, &[], with_rules);
+    let r = report_for(&v, "repo/AGENTS.md");
+    assert!(r["findings"].as_array().unwrap().iter().any(|f| f["rule_id"] == "USR001"), "{r}");
+    let hash = r["rule_pack_hash"].as_str().expect("rule_pack_hash on the report").to_owned();
+    assert_eq!(v["rule_pack"]["hash"], hash.as_str());
+    assert_eq!(v["rule_pack"]["files"].as_object().unwrap().len(), 1);
+
+    // No user rules: the report and the JSON look as they did before.
+    let (_, v) = scan_with(&root, &db, &[], "");
+    assert!(report_for(&v, "repo/AGENTS.md").get("rule_pack_hash").is_none());
+    assert!(v.get("rule_pack").is_none());
+
+    let config = db.with_file_name("test-config.toml");
+    std::fs::write(&config, with_rules).unwrap();
+    let rules = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .arg("--config")
+            .arg(&config)
+            .arg("rules")
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let team = tmp.path().join("rules/team.toml");
+    let agents = root.join("AGENTS.md");
+    let missing = root.join("none.md");
+    let (team, agents, missing) = (team.to_str().unwrap(), agents.to_str().unwrap(), missing.to_str().unwrap());
+
+    let (code, out, _) = rules(&["list"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("USR001") && out.contains("team.toml"), "{out}");
+    assert!(out.contains(&format!("rule_pack_hash: {hash}")), "{out}");
+    assert!(out.contains("PI001") && out.contains("PROV001"), "{out}");
+
+    let (code, out, _) = rules(&["validate"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("ok:") && out.contains("USR001"), "{out}");
+
+    // `test` names matches without quoting the target unless asked to.
+    let (code, out, _) = rules(&["test", team, agents]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("USR001  line 2"), "{out}");
+    assert!(!out.contains("Mention the"), "{out}");
+    let (_, out, _) = rules(&["test", team, agents, "--show-excerpts"]);
+    assert!(out.contains("Mention the"), "{out}");
+    let (code, out, _) = rules(&["test", team, missing]);
+    assert_ne!(code, 0, "{out}");
+
+    // A rule that reuses a built-in ID is refused, naming the file and the rule. `rules validate`
+    // still runs with the bad file in place; other commands stop.
+    write(&tmp.path().join("rules/bad.toml"), &rule("PI001"));
+    let (code, _, err) = rules(&["validate"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("bad.toml") && err.contains("PI001"), "{err}");
+    let out = Command::new(BIN)
+        .arg("--config")
+        .arg(&config)
+        .arg("--db")
+        .arg(&db)
+        .args(["scan", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

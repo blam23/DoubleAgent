@@ -150,6 +150,10 @@ pub struct Report {
     pub suppressed: bool,
     pub changed_since_last_scan: bool,
     pub actions: Vec<String>,
+    /// SHA-256 identifying the user rule files (`rules.d`, `analyzer.rule_dirs`) the file was
+    /// analyzed with. Absent when no user rules were loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_pack_hash: Option<String>,
 }
 
 impl Report {

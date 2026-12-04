@@ -304,6 +304,7 @@ impl<'a> Engine<'a> {
             suppressed: pinned_ok || (allowed && severity < Severity::Critical),
             changed_since_last_scan: changed,
             actions: vec![],
+            rule_pack_hash: self.analyzer.rule_pack_hash().map(str::to_owned),
         }))
     }
 
@@ -541,6 +542,7 @@ impl<'a> Engine<'a> {
                 suppressed,
                 changed_since_last_scan: p.changed,
                 actions: vec![],
+                rule_pack_hash: self.analyzer.rule_pack_hash().map(str::to_owned),
             };
             if self.opts.apply_actions {
                 // Notifications and hooks fire once per new/changed content; quarantine applies whenever due.

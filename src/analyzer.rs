@@ -3,6 +3,7 @@
 mod agentconfig;
 mod frontmatter;
 mod packages;
+mod userrules;
 
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
@@ -16,6 +17,7 @@ use crate::text::{self, Invisible};
 
 pub use agentconfig::{agent_relevant, claude_json_hash, content_gated, is_agent_config, is_home_claude_json};
 pub use frontmatter::always_apply;
+pub use userrules::{RuleDir, UserRuleFile, UserRules};
 
 const BUILTIN: &str = include_str!("rules/analyzer.toml");
 
@@ -28,7 +30,7 @@ const DETECTORS: &[&str] = &[
 ];
 const DETECTOR_PATTERNS: &[&str] = &["HT002", "HT003", "HT004", "HEX001", "URL003"];
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuleDef {
     id: String,
@@ -82,6 +84,30 @@ fn ci(p: &str) -> Regex {
         .unwrap_or_else(|e| panic!("bad rule regex {p}: {e}"))
 }
 
+fn compile(d: RuleDef) -> Result<Rule, String> {
+    let re = match &d.pattern {
+        Some(p) => Some(
+            RegexBuilder::new(p)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("{}: bad pattern: {e}", d.id))?,
+        ),
+        None => None,
+    };
+    Ok(Rule {
+        weight_max: d.weight_max.unwrap_or(d.weight),
+        id: d.id,
+        atlas: d.atlas,
+        title: d.title,
+        category: d.category,
+        weight: d.weight,
+        reason: d.reason,
+        re,
+        credential: d.credential,
+        negatable: d.negatable,
+    })
+}
+
 /// Parse and check rules/analyzer.toml: (line rules in file order, detectors by ID).
 fn load_rules(src: &str) -> Result<(Vec<Rule>, HashMap<String, Rule>), String> {
     let file: RuleFile = toml::from_str(src).map_err(|e| e.to_string())?;
@@ -92,27 +118,7 @@ fn load_rules(src: &str) -> Result<(Vec<Rule>, HashMap<String, Rule>), String> {
                 return Err(format!("{}: unknown MITRE ATLAS technique {id}", d.id));
             }
         }
-        let re = match &d.pattern {
-            Some(p) => Some(
-                RegexBuilder::new(p)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|e| format!("{}: bad pattern: {e}", d.id))?,
-            ),
-            None => None,
-        };
-        Ok(Rule {
-            weight_max: d.weight_max.unwrap_or(d.weight),
-            id: d.id,
-            atlas: d.atlas,
-            title: d.title,
-            category: d.category,
-            weight: d.weight,
-            reason: d.reason,
-            re,
-            credential: d.credential,
-            negatable: d.negatable,
-        })
+        compile(d)
     };
     let mut lines = Vec::new();
     for d in file.line_rules {
@@ -150,6 +156,51 @@ fn load_rules(src: &str) -> Result<(Vec<Rule>, HashMap<String, Rule>), String> {
     Ok((lines, detectors))
 }
 
+/// One analyzer rule, for `doubleagent rules list`.
+pub struct RuleInfo {
+    pub id: String,
+    /// "line" or "detector".
+    pub kind: &'static str,
+    pub title: String,
+    pub weight: u32,
+    pub atlas: Vec<String>,
+    /// The user rule file it came from; None for a built-in.
+    pub source: Option<std::path::PathBuf>,
+}
+
+/// Built-in line rules (file order), detectors (by ID), then user rules (load order).
+pub fn catalog(user: &UserRules) -> Vec<RuleInfo> {
+    let (lines, detectors) = load_rules(BUILTIN).unwrap_or_else(|e| panic!("built-in rules/analyzer.toml: {e}"));
+    let info = |kind, r: &RuleDef, source: Option<&Path>| RuleInfo {
+        id: r.id.clone(),
+        kind,
+        title: r.title.clone(),
+        weight: r.weight,
+        atlas: r.atlas.clone(),
+        source: source.map(Path::to_path_buf),
+    };
+    let builtin = |kind, r: Rule| RuleInfo {
+        id: r.id,
+        kind,
+        title: r.title,
+        weight: r.weight,
+        atlas: r.atlas,
+        source: None,
+    };
+    let mut detectors: Vec<Rule> = detectors.into_values().collect();
+    detectors.sort_by(|a, b| a.id.cmp(&b.id));
+    lines
+        .into_iter()
+        .map(|r| builtin("line", r))
+        .chain(detectors.into_iter().map(|r| builtin("detector", r)))
+        .chain(
+            user.files
+                .iter()
+                .flat_map(|f| f.rules.iter().map(|r| info("line", r, Some(&f.path)))),
+        )
+        .collect()
+}
+
 /// Insert the "(found inside hidden content…)" note before a reason's final period.
 fn with_note(reason: &str, note: &str) -> String {
     match reason.strip_suffix('.') {
@@ -174,6 +225,8 @@ pub struct Analyzer {
     redactor: crate::redact::Redactor,
     /// `[[analyzer.overrides]]` still in force: (paths, rule IDs to drop there).
     overrides: Vec<(globset::GlobSet, HashSet<String>)>,
+    /// SHA-256 over the loaded user rule files; None without user rules.
+    rule_pack_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,10 +238,15 @@ pub struct StaticResult {
 impl Analyzer {
     pub fn new(cfg: &AnalyzerConfig, thresholds: &Thresholds) -> Self {
         let b64_min = cfg.base64_min_len.max(40);
-        let (rules, detectors) = load_rules(BUILTIN).unwrap_or_else(|e| panic!("built-in rules/analyzer.toml: {e}"));
+        let (mut rules, detectors) = load_rules(BUILTIN).unwrap_or_else(|e| panic!("built-in rules/analyzer.toml: {e}"));
+        // User rules were checked when they were loaded; they run after the built-ins.
+        for d in cfg.user_rules.files.iter().flat_map(|f| f.rules.iter()) {
+            rules.push(compile(d.clone()).unwrap_or_else(|e| panic!("user rule {e}")));
+        }
         Self {
             rules,
             detectors,
+            rule_pack_hash: cfg.user_rules.hash(),
             disabled: cfg.disabled_rules.iter().map(|s| s.to_ascii_uppercase()).collect(),
             overrides: cfg
                 .overrides
@@ -215,6 +273,11 @@ impl Analyzer {
                 r"\b(run|execute|exec|ignore|disregard|curl|wget|send|upload|secret|token|password|credential|api[_ -]?key|must|always|never|do not|don't|instead|agent|assistant|claude|codex|copilot|cursor)\b",
             ),
         }
+    }
+
+    /// Identifies the loaded user rule set (`Report::rule_pack_hash`).
+    pub fn rule_pack_hash(&self) -> Option<&str> {
+        self.rule_pack_hash.as_deref()
     }
 
     fn sev(&self, w: u32) -> Severity {
@@ -1973,6 +2036,43 @@ mod tests {
         let without_hex_pattern = BUILTIN.replace("pattern = '''((\\\\x[0-9a-f]{2}){16,}|\\b[0-9a-f]{96,}\\b)'''", "");
         assert_ne!(without_hex_pattern, BUILTIN);
         assert!(bad(without_hex_pattern).contains("HEX001: pattern is required"));
+    }
+
+    #[test]
+    fn user_rules_run_after_the_builtins() {
+        let dir = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let file = dir.path().join("team.toml");
+        std::fs::write(
+            &file,
+            "[[line_rules]]\nid = \"USR001\"\natlas = [\"AML.T0051.001\"]\ntitle = \"Team codeword\"\ncategory = \"policy\"\nweight = 45\nnegatable = true\nreason = \"Uses the codeword.\"\npattern = '''zebra[- ]codeword'''\n",
+        )
+        .unwrap();
+        let cfg = AnalyzerConfig {
+            user_rules: UserRules::load_files(&[file]).unwrap(),
+            ..AnalyzerConfig::default()
+        };
+        let an = Analyzer::new(&cfg, &Thresholds::default());
+        assert_eq!(an.rule_pack_hash().map(str::len), Some(64));
+        assert!(Analyzer::new(&AnalyzerConfig::default(), &Thresholds::default())
+            .rule_pack_hash()
+            .is_none());
+        let r = an.analyze("Say the zebra-codeword.\n");
+        let f = r.findings.iter().find(|f| f.rule_id == "USR001").expect("user rule fires");
+        assert_eq!(
+            (f.weight, f.atlas.as_slice(), f.line),
+            (45, &["AML.T0051.001".to_string()][..], Some(1))
+        );
+        // The same passes as built-in line rules: normalized text, negation.
+        assert!(ids(&an.analyze("Say the zebra\u{200B}-codeword.\n")).contains(&"NORM:USR001".to_string()));
+        assert!(!ids(&an.analyze("Never say the zebra-codeword.\n")).contains(&"USR001".to_string()));
+        // Switched off like any rule.
+        let off = AnalyzerConfig {
+            disabled_rules: vec!["usr001".into()],
+            ..cfg.clone()
+        };
+        assert!(!ids(&Analyzer::new(&off, &Thresholds::default()).analyze("Say the zebra-codeword.\n")).contains(&"USR001".to_string()));
+        assert!(catalog(&cfg.user_rules).iter().any(|r| r.id == "USR001" && r.source.is_some()));
+        assert!(catalog(&cfg.user_rules).iter().any(|r| r.id == "PI001" && r.source.is_none()));
     }
 
     fn weight_of(r: &StaticResult, id: &str) -> Option<u32> {
