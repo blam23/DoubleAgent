@@ -37,6 +37,8 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Large runs in one repository batch their git index and HEAD lookups.
 - MITRE ATLAS crosswalk updated to v2026.11. Every built-in rule is mapped or on an explicit no-technique list (tested).
 - CI runs `cargo fmt --check` and `cargo clippy -D warnings`; a release guard checks that `v*` tags are on `main` and match `Cargo.toml`.
+- Regression corpus (`tests/corpus.rs`, findings snapshot in `tests/corpus.snapshot`): 77 malicious, 24 benign and 25 abuse cases built in code.
+- **Corpus:** recall 77/77 malicious cases detected; false positives 0/24 benign cases with a Medium+ finding; no known gaps.
 
 ### New rules
 - **`SH009`** opens a tunnel to the machine.
