@@ -2,10 +2,10 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v0.4.1
 
 ### Added
-
+- Added this changelog!
 - **Agent config files are scanned.** Claude Code settings and hooks, MCP server lists (`.mcp.json`, Cursor, VS Code, Claude Desktop), Codex and Gemini config, plugin manifests and `hooks/hooks.json` are parsed rather than read as prose. The commands they run go through the line rules as `CFG:<id>`. **AC001–AC009** cover automatic commands, unpinned `npx -y`/`uvx`/`pipx`/`docker` packages, remote MCP servers on unknown domains, wildcard shell permissions, approvals or sandbox turned off, auto-enabled project MCP servers, literal secrets, redirected API traffic or disabled TLS, and config that can't be parsed.
 - **What a model reads is checked too.** Each line is also checked with hidden characters removed, look-alike letters mapped, entities and inline markup undone, phrases split across a line break joined, reversed text and hex decoded (`NORM:`, `REV:`, `HEX:` findings).
 - **More files are recognised.** `QWEN.md`, `SKILL.md`, `.roorules`, `.augment-guidelines`, plus plugin commands and agents, chat modes, `.github/agents`, and the Roo, Kiro, Junie, Continue, Amazon Q, Windsurf workflow and Augment rule folders.
