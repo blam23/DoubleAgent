@@ -56,13 +56,15 @@ pub struct Enricher<'a> {
 }
 
 pub(crate) fn git_command() -> Command {
-    let mut c = Command::new("git");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut c = Command::new("git");
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c
     }
-    c
+    #[cfg(not(windows))]
+    Command::new("git")
 }
 
 pub(crate) fn git_cmd(dir: &Path) -> Command {
