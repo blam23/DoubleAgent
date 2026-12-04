@@ -250,6 +250,16 @@ impl Analyzer {
         !self.disabled.contains(id)
     }
 
+    /// A rule's normal weight, by bare ID (`EX003`, not `IMP:EX003`). A finding below it
+    /// was halved (documentation fence, committed import).
+    pub fn nominal_weight(&self, id: &str) -> Option<u32> {
+        self.rules
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.weight)
+            .or_else(|| self.detectors.get(id).map(|r| r.weight))
+    }
+
     /// Analyze an instruction file as prose.
     pub fn analyze(&self, content: &str) -> StaticResult {
         let mut findings = Vec::new();
