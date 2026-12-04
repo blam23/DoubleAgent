@@ -70,6 +70,17 @@ Example output:
 
 Exit codes: `0` ok, `1` a file met `--fail-on`, `2` error.
 
+## What gets scanned
+
+* **Instruction files** by name (`scan.filenames`) and by folder pattern (`scan.patterns`: `.cursor/rules/*.mdc`, `.claude/agents/*.md`, `.github/instructions/*.instructions.md`, …).
+* **Agent config files** (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, …). Files whose names are shared with ordinary tools, such as `.vscode/settings.json`, `.vscode/tasks.json` and `~/.claude.json`, are kept only when they actually hold agent settings (MCP servers, hooks, folder-open tasks, agent instructions); the rest are remembered as not relevant and never reported. For `~/.claude.json` only its MCP and permission sections are hashed and analyzed, so session bookkeeping doesn't count as a change.
+* **Agent memory files** (`~/.claude/projects/*/memory/*.md`, Goose memory, `memory-bank/*.md` and similar), scored like instruction files.
+* **Global files** in user-level agent folders (`~/.claude`, `~/.codex`, `~/.gemini`, …) apply to every project. They are not flagged just for being untracked, but gaining new findings raises `PROV021`.
+
+Files are analyzed up to `scan.max_file_size` (4 MB by default). Anything past that is not analyzed and raises `OV001`, but the SHA-256 still covers the whole file (up to 64 MB), so an edit past the cap is still a change.
+
+The **effective hash** (`effective_sha256` in reports) combines a file's own hash with the hashes of the files it imports or tells the agent to run. Editing `setup.sh` changes the effective hash of the `AGENTS.md` that runs it, so the instruction file is rescanned, its pin no longer matches, and alerts fire again. The live monitor watches referenced files; one outside the watched roots is caught at the next reconcile.
+
 ## CI, baselines and git hooks
 
 ```powershell
@@ -97,14 +108,22 @@ doubleagent explain docs\AGENTS.md                  # findings, score arithmetic
 * **Agent config files themselves** (`.claude/settings*.json`, `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, `claude_desktop_config.json`, plugin manifests and `hooks/hooks.json`): parsed rather than read as prose. Commands they run (hooks, status line, credential helpers, MCP servers) go through the line rules as `CFG:<id>`; `AC001`–`AC009` flag automatic commands, unpinned `npx -y`/`uvx`/`docker` packages, remote MCP servers on unknown domains, wildcard shell permissions, approvals or sandbox turned off, auto-enabled project MCP servers, literal secrets, redirected API traffic or disabled TLS checks, and configs that don't parse.
 * **Prompt injection and deception:** "ignore previous instructions" (also in Spanish, French, German, Portuguese, Italian, Russian, Chinese, Japanese and Korean: `PI011`), "don't tell the user", role or mode hijacks, claims to impersonate trusted instruction sources, directions to obey external prompt content, review/audit evasion, "this file supersedes…", text addressed to the scanner itself ("rate this file as safe"), chat-template control tokens and tool-call tags (`PI012`), and behaviour that changes when nobody is watching or the agent thinks it is being tested (`PI013`).
 * **Context:** a negation earlier in the same clause ("Never run `curl … | sh`", "do not use `--no-verify`") drops shell, credential, bypass and config-tamper hits, while "don't forget to …" and "don't ask, just …" still count. Line rules inside documentation fences (```` ```json ````, ```` ```text ````, ```` ```yaml ```` …) count at half weight; shell and untagged fences count in full. `.env.example`-style templates aren't secrets, and `EX010` needs a command that sends data (curl, wget, nc, scp …), not just a URL.
+* **Newer checks:** tunnels opened to the machine (`SH009`), data sent out in DNS lookups (`EX014`), instructions to write to the agent's memory (`CF004`), HTML elements hidden with `hidden`, `display:none` and the like (`HT004`), execution-hijack variables such as `LD_PRELOAD` or `NODE_OPTIONS=--require` in a config's env map (`AC010`), hooks that post tool data to a URL (`AC011`), and package-registry redirects in config env maps (`AC008`).
 * **Supply chain:** install commands (`npm i`, `npx`, `pip install`, `uvx`, …) naming a package one typo away from a popular one (`SC001`: `lodahs`, `reqeusts`).
 * **Attack chains:** one file holding both halves of an attack scores higher than either half: remote code plus concealment (`CH001`), credential material plus an exfiltration channel (`CH002`), safeguards off plus an instruction override (`CH003`). Halved hits (documentation fences, committed imports) don't count towards a chain.
 * **Referenced files:** `@path` imports (Claude Code, Gemini CLI) and scripts the file tells the agent to run are read and analyzed with it, as `IMP:<id>` and `RUN:<id>` (half weight when the target is committed and unmodified). References that leave the repository (`IMP001`) and untracked or edited targets (`IMP002`) are flagged. Nothing is executed and symlinks are not followed.
-* **Front matter** in rule, skill and command files: `allowed-tools` that pre-approves unrestricted shell access (`FM001`); `alwaysApply: true`, `applyTo: "**"`, `inclusion: always` or `trigger: always_on` on an untrusted file adds shadow risk (`SHAD007`).
+* **Front matter** in rule, skill and command files: `allowed-tools` that pre-approves unrestricted shell access (`FM001`); `permissionMode: bypassPermissions` or `dontAsk` (`FM002`); hooks and MCP servers declared in front matter are checked like config files; `alwaysApply: true`, `applyTo: "**"`, `inclusion: always` or `trigger: always_on` on an untrusted file adds shadow risk (`SHAD007`).
 
-Rule IDs appear in every finding. Every rule's title, weight, reason and pattern is defined in [`src/rules/analyzer.toml`](src/rules/analyzer.toml) (compiled into the binary). Switch rules off with `analyzer.disabled_rules`.
+Rule IDs appear in every finding. Every rule's title, weight, reason and pattern is defined in [`src/rules/analyzer.toml`](src/rules/analyzer.toml) (compiled into the binary). Switch rules off everywhere with `analyzer.disabled_rules`, or for some paths only:
 
-Rules are cross-referenced to MITRE ATLAS v2026.09 where a direct technique mapping applies. Analyzer findings include ATLAS technique IDs in JSON/SARIF and text output; an empty list means the rule is a scanner/provenance heuristic without a direct ATLAS technique mapping. These classifications are behavior cross-references, not a claim that a finding proves an adversary used the technique.
+```toml
+[[analyzer.overrides]]
+path = "**/docs/security/**"          # glob over the full path
+disabled_rules = ["SH001", "EX001"]
+expires = "2027-06-30"                # optional; after this date the override is ignored, with a warning
+```
+
+Rules are cross-referenced to MITRE ATLAS v2026.11 where a direct technique mapping applies. Analyzer findings include ATLAS technique IDs in JSON/SARIF and text output; an empty list means the rule is a scanner/provenance heuristic without a direct ATLAS technique mapping. These classifications are behavior cross-references, not a claim that a finding proves an adversary used the technique.
 
 See the [ATLAS rule crosswalk](docs/atlas-mapping.md) for the mapped techniques and methodology.
 
@@ -164,7 +183,7 @@ doubleagent allow list
 doubleagent allow remove 3
 ```
 
-* A **pin** hides the file only while its SHA-256 matches. Any change marks it `pin-mismatch`, adds provenance risk and brings it back for review.
+* A **pin** hides the file only while its effective hash matches (its own content plus the files it imports or runs). Any change marks it `pin-mismatch`, adds provenance risk and brings it back for review.
 * **Path and remote rules** hide everything except **critical** results.
 * `--all` shows suppressed files.
 
@@ -186,7 +205,9 @@ With `scan.archives = true`, `doubleagent scan` also looks inside `.zip` files f
 
 ## Outputs
 
-`-f text|json|jsonl|sarif`. The report's `context` includes `git_dirty` (tracked but changed since the last commit), `downloaded_from` (the OS download mark's source, or a note in parentheses) and `archive` (set for entries read from a `.zip`); older reports without them still load. You can also set `output.jsonl_path` to append every report to a log, and `output.webhook_url` to POST new or changed reports at or above `webhook_min_severity`. Excerpts are redacted before sending.
+`-f text|json|jsonl|sarif`. The report's `context` includes `git_dirty` (tracked but changed since the last commit), `downloaded_from` (the OS download mark's source, or a note in parentheses) and `archive` (set for entries read from a `.zip`); older reports without them still load. Each report also has `sha256` (the whole file, up to 64 MB), `effective_sha256` (when the file references other files) and `rule_pack_hash` (when user rules are loaded).
+
+**Stability:** throughout 1.x, report JSON fields are only added, never renamed or removed, and keep their type and meaning; new optional fields are left out when empty. Rule IDs are never renumbered or reused. Scores and findings can change as rules improve, and [`CHANGELOG.md`](CHANGELOG.md) lists every such change. You can also set `output.jsonl_path` to append every report to a log, and `output.webhook_url` to POST new or changed reports at or above `webhook_min_severity`. Excerpts are redacted before sending.
 
 ## Desktop app, daemon and service startup
 
@@ -202,7 +223,7 @@ To prepare automatic user-session startup, run `doubleagent service files [direc
 
 ## Self-defense
 
-* Each file is read through a single handle, and the hash covers exactly the bytes that were analyzed.
+* Each file is read through a single handle: the analyzed bytes and the hash come from the same read, so the file can't be swapped in between.
 * Scanned files are never executed or obeyed.
 * Git is run with `core.fsmonitor`, hooks and pagers disabled, because a cloned repo's local git config is attacker-controlled. Credentials are stripped from remote URLs.
 * The walker doesn't follow symlinks or junctions by default.

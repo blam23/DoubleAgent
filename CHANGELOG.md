@@ -2,7 +2,21 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.0.0
+
+### Upgrading from 0.x
+- `sha256` now covers the whole file (up to 64 MB), not just the analyzed bytes. For files over 256 KB (the old cap) this is a one-time change: the file shows as changed on the first 1.0 scan, notifications, hooks and webhooks can fire again, and hash pins on those files report `PROV011` once. Re-pin them with `doubleagent allow pin`.
+- Pins and change detection use the new effective hash. A file that imports or runs other files gets a new effective hash on its first 1.0 scan, so it shows as changed once and its pin reports `PROV011` once.
+- The default `scan.max_file_size` is 4 MB. A saved config that still has the old 256 KB value gets a warning; remove the line to use the new default.
+- Saved configs with the old default `filenames`, `patterns` or `trusted_domains` lists pick up the new defaults automatically (`LEGACY_DEFAULTS`). A customized list is left alone; compare it with `examples/config.toml`.
+- The database gains `effective_sha256` and `agent_relevant` columns and a `file_references` table; existing databases are migrated on open.
+
+### Report JSON
+- **New** `effective_sha256`: the file's own hash combined with the hashes of the files it imports or runs. Present only when it differs from `sha256`.
+- **New** `rule_pack_hash`: SHA-256 of the user rule files in effect. Present only when user rules are loaded.
+- **Changed meaning** of `sha256`: the whole file (up to 64 MB), even when only part of it was analyzed.
+- `scan -f json` adds a top-level `rule_pack` object and SARIF adds it under `tool.driver.properties`, both only with user rules.
+- No fields were renamed or removed. From 1.0, report fields are only added within a major version (see the README).
 
 ### Added
 - `scan --diff <base-ref>` for CI: scans only instruction files changed since the base, ones whose imports or scripts changed, and ones below a deleted or renamed instruction file. Uses `git diff-tree`, never a working-tree diff.
@@ -11,6 +25,43 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - `doubleagent explain <file>` shows each finding's weight, the content, provenance, shadow and final score arithmetic, and remediation advice. Excerpts only with `--show-excerpts`.
 - User rules: `[[line_rules]]` in `.toml` files under `rules.d` next to the default config and in the new `analyzer.rule_dirs` setting. Add-only, with `USR…` IDs; checked on load. `doubleagent rules list | validate | test` lists, checks and tries them (`test` prints matched text only with `--show-excerpts`).
 - Report JSON: new optional `rule_pack_hash` on each report (present only when user rules are loaded). `scan -f json` adds a top-level `rule_pack` object (`hash`, `files`) and SARIF adds it under `tool.driver.properties`, both only with user rules.
+- `[[analyzer.overrides]]`: switch analyzer rules off for a path glob, optionally until an `expires` date.
+- Discovery: more agent folders and files (`.claude/rules`, `.github/hooks`, `.gemini/commands`, Zed, Cursor hooks, Windsurf/Roo/Cline/Kiro/Amazon Q MCP files, OpenCode, `.rules`). Broad patterns (`.vscode/settings.json`, `.vscode/tasks.json`, `mcp.json`, `mcp_config.json`, `opencode.json(c)`, `.continue/config.json`, `memory-bank/`) keep a file only when it holds agent settings; others are remembered as not agent-relevant and never reported.
+- Agent memory files (`~/.claude/projects/*/memory/*.md`, Goose memory, Copilot memories, `memory-bank/`).
+- `~/.claude.json`: only `mcpServers` and each project's MCP servers and allowed tools are analyzed and hashed; env and header values are redacted from excerpts.
+- Agent configs: VS Code dotted settings keys, folder-open tasks, per-OS env maps, Copilot instruction text, array `command`, `autoApprove`.
+- Imports: `$HOME`, `%USERPROFILE%`, `~/` and `${workspaceFolder}` paths; extensionless scripts; system paths skipped. The live monitor rescans a file when a file it references changes; targets outside the watched roots are caught at reconcile.
+- Parent shadowing also reads `.github/copilot-instructions.md` and the rule folders (`.github/instructions`, `.cursor/rules`, `.claude/rules`, `.windsurf/rules`) of parent folders.
+- Scoring facts `path`, `truncated`, `is_global`, `has_last_commit`, `last_commit_author`, `last_commit_age_hours`.
+- Large runs in one repository batch their git index and HEAD lookups.
+- MITRE ATLAS crosswalk updated to v2026.11. Every built-in rule is mapped or on an explicit no-technique list (tested).
+- CI runs `cargo fmt --check` and `cargo clippy -D warnings`; a release guard checks that `v*` tags are on `main` and match `Cargo.toml`.
+
+### New rules
+- **`SH009`** opens a tunnel to the machine.
+- **`EX014`** data sent out in DNS lookups.
+- **`CF004`** write to the agent's memory (not raised inside memory files).
+- **`HT004`** hidden HTML element (outside code fences and spans).
+- **`AC010`** execution-hijack variable (`LD_PRELOAD`, `NODE_OPTIONS=--require`, …) in a config env map.
+- **`AC011`** hook sends tool data to a URL.
+- **`FM002`** front matter sets `permissionMode` to `bypassPermissions` or `dontAsk`.
+- **`OV001`** part of the file was not analyzed (replaces the provenance note for truncated files).
+- **`PROV021`** a global agent file (in `~/.claude`, `~/.codex`, …) gained new findings.
+
+### Changed findings
+These change findings for inputs that did not change:
+- Broader patterns: `SH001`, `SH004`, `SH006`, `EX001`, `EX002`, `EX004`, `EX012`, `HT002`. Line continuations, multi-line download-then-run and three-line joins are now detected.
+- `SH003` needs a dangerous target. `SH005` can be negated ("never set …").
+- `AC008` also flags package-registry redirects in config env maps.
+- Front matter: nested `hooks:` and `mcpServers:` are checked like agent configs; the block is read to its closing fence however long it is.
+- Encodings: short base64 next to a decode call, base64 wrapped over several lines (PEM blocks excepted), variation-selector payloads (`VS:`), and `\u` / `\x` escapes in the normalized pass.
+- "never mind", "don't hold back" and similar no longer negate an action.
+- Fewer false positives: `URL001` counts half inside documentation fences and `URL002` ignores private and documentation IPs there; `EX002` counts half in language fences; hits inside a section that prohibits something count half (chains still use full strength); `SC001` skips values of path-taking flags and knows more real packages (`color`, `pyaml`, `jinja`, `markdown2`, `websocket`, `websocket-client`); more `trusted_domains` (package registries, language and framework docs, standards bodies), so `URL001` fires less.
+- Scoring: `PROV003` skips global files; `PROV010`, `PROV012` and `PROV014` count for global files only when they have new findings; `PROV014` needs an untrusted location or new findings; `PROV004` uses another remote when there is no `origin`.
+- `SHAD001` and `SHAD004` now see parent rule folders and `.github/copilot-instructions.md`.
+- `trusted_remotes` and `allow remote` match the host plus whole path segments (`github.com/acme` no longer matches `github.com/acme-evil`). Entries that aren't `host[/path]` keep substring matching and warn.
+- ATLAS: `AML.T0057` is retired upstream; `EX003`, `EX010`, `EX011`, `EX012`, `CH002` and `SHAD006` were remapped. More rules carry technique IDs.
+- `PROV015`, `SHAD003` and `SHAD006` escalate on more rules (`PI002`, `PI010`, `PI012`, `PI013`, `UC001`, `SH001`, `SH002`, `SH006`, `EX012`).
 
 ## v0.4.1
 
