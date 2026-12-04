@@ -7,10 +7,10 @@
 
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::ProvenanceConfig;
@@ -23,11 +23,35 @@ struct GitRepo {
     remote: Option<String>,
 }
 
+/// A run batches its git lookups for a repo only when it has more candidates there than
+/// this; smaller runs (watch batches, editor buffers) keep the per-file calls.
+const BATCH_THRESHOLD: usize = 32;
+
+/// Rough budget for the paths on one batched git command line, well under Windows' 32K limit.
+const BATCH_ARG_CHARS: usize = 16_000;
+
+/// Index and HEAD answers for a set of paths in one repo, fetched in a few git calls.
+/// A part is None when its git call failed; lookups then fall back to per-file calls.
+#[derive(Debug, Default)]
+struct BatchAnswers {
+    in_index: Option<HashSet<String>>,
+    head: Option<HashMap<String, String>>,
+}
+
+/// Paths registered by `prefetch` for one repo; the git calls run once, on first use.
+struct PendingBatch {
+    rels: Vec<String>,
+    wanted: HashSet<String>,
+    answers: OnceLock<BatchAnswers>,
+}
+
 pub struct Enricher<'a> {
     cfg: &'a ProvenanceConfig,
     matcher: &'a Matcher,
     git_ok: bool,
+    batch_threshold: usize,
     repos: Mutex<HashMap<PathBuf, Option<GitRepo>>>,
+    batches: Mutex<HashMap<PathBuf, Arc<PendingBatch>>>,
     dir_listing: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
 }
 
@@ -79,6 +103,60 @@ fn head_blob(root: &Path, rel: &str) -> Option<String> {
     match (f.next(), f.next(), f.next()) {
         (Some(mode), Some("blob"), Some(id)) if mode.starts_with("100") => Some(id.to_string()),
         _ => None,
+    }
+}
+
+/// Paths from `git ls-files -z` output.
+fn parse_ls_files_z(out: &[u8]) -> HashSet<String> {
+    out.split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect()
+}
+
+/// Blob IDs of the regular files in `git ls-tree -z` output (`<mode> <type> <id>\t<path>`).
+/// Symlinks (120000), gitlinks (160000) and trees are left out, as in `head_blob`.
+fn parse_ls_tree_z(out: &[u8]) -> HashMap<String, String> {
+    out.split(|&b| b == 0)
+        .filter_map(|rec| {
+            let rec = String::from_utf8_lossy(rec);
+            let (meta, path) = rec.split_once('\t')?;
+            let mut f = meta.split_whitespace();
+            match (f.next(), f.next(), f.next()) {
+                (Some(mode), Some("blob"), Some(id)) if mode.starts_with("100") => Some((path.to_string(), id.to_string())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Run `git <args> -- <rels>` in chunks that keep each command line short, concatenating
+/// stdout. None if any chunk fails. Pathspecs are literal, so names with `*` or `[` match only themselves.
+fn run_git_paths(root: &Path, args: &[&str], rels: &[String]) -> Option<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut i = 0;
+    while i < rels.len() {
+        let mut cmd = git_cmd(root);
+        cmd.env("GIT_LITERAL_PATHSPECS", "1").args(args).arg("--");
+        let mut chars = 0;
+        while i < rels.len() && (chars == 0 || chars + rels[i].len() + 3 <= BATCH_ARG_CHARS) {
+            chars += rels[i].len() + 3;
+            cmd.arg(&rels[i]);
+            i += 1;
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        all.extend_from_slice(&out.stdout);
+    }
+    Some(all)
+}
+
+fn fetch_batch(root: &Path, rels: &[String]) -> BatchAnswers {
+    BatchAnswers {
+        in_index: run_git_paths(root, &["ls-files", "-z"], rels).map(|o| parse_ls_files_z(&o)),
+        head: run_git_paths(root, &["ls-tree", "-z", "HEAD"], rels).map(|o| parse_ls_tree_z(&o)),
     }
 }
 
@@ -184,7 +262,9 @@ impl<'a> Enricher<'a> {
             cfg,
             matcher,
             git_ok,
+            batch_threshold: BATCH_THRESHOLD,
             repos: Mutex::new(HashMap::new()),
+            batches: Mutex::new(HashMap::new()),
             dir_listing: Mutex::new(HashMap::new()),
         }
     }
@@ -219,6 +299,59 @@ impl<'a> Enricher<'a> {
         });
         self.repos.lock().unwrap().insert(root, repo.clone());
         repo
+    }
+
+    /// Register the candidates of a run so that repos holding more than `BATCH_THRESHOLD`
+    /// of them answer index and HEAD lookups from a few path-limited git calls instead of
+    /// two per file. The calls run on the first `enrich` in that repo, once.
+    pub fn prefetch(&self, paths: &[PathBuf]) {
+        if !self.git_ok {
+            return;
+        }
+        let mut by_repo: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let mut roots: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        for path in paths {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let root = roots.entry(dir.to_path_buf()).or_insert_with(|| Self::find_git_root(dir));
+            let Some(root) = root else { continue };
+            if let Ok(rel) = path.strip_prefix(&*root) {
+                by_repo
+                    .entry(root.clone())
+                    .or_default()
+                    .push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        let mut batches = self.batches.lock().unwrap();
+        for (root, mut rels) in by_repo {
+            rels.sort();
+            rels.dedup();
+            if rels.len() > self.batch_threshold && !batches.contains_key(&root) {
+                let wanted = rels.iter().cloned().collect();
+                batches.insert(
+                    root,
+                    Arc::new(PendingBatch {
+                        rels,
+                        wanted,
+                        answers: OnceLock::new(),
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Prefetched (in_index, head blob) for `rel`, or None to ask git per file.
+    /// A part is None inside when that batched call failed.
+    fn batched(&self, root: &Path, rel: &str) -> Option<(Option<bool>, Option<Option<String>>)> {
+        let batch = self.batches.lock().unwrap().get(root).cloned()?;
+        if !batch.wanted.contains(rel) {
+            return None;
+        }
+        // Lock released: workers that arrive together wait here on one fetch.
+        let a = batch.answers.get_or_init(|| fetch_batch(root, &batch.rels));
+        Some((
+            a.in_index.as_ref().map(|s| s.contains(rel)),
+            a.head.as_ref().map(|h| h.get(rel).cloned()),
+        ))
     }
 
     /// Instruction files directly inside `dir` (cached).
@@ -283,8 +416,10 @@ impl<'a> Enricher<'a> {
             if self.git_ok {
                 if let Ok(rel) = path.strip_prefix(&repo.root) {
                     let rel = rel.to_string_lossy().replace('\\', "/");
-                    let in_index = run_git(&repo.root, &["ls-files", "--error-unmatch", "--", &rel]).map(|(ok, _)| ok);
-                    let head = head_blob(&repo.root, &rel);
+                    let (cached_index, cached_head) = self.batched(&repo.root, &rel).unwrap_or((None, None));
+                    let in_index =
+                        cached_index.or_else(|| run_git(&repo.root, &["ls-files", "--error-unmatch", "--", &rel]).map(|(ok, _)| ok));
+                    let head = cached_head.unwrap_or_else(|| head_blob(&repo.root, &rel));
                     let same = head.as_deref().and_then(|h| same_as_head(h, fd));
                     // Some tools leave a clone with an empty or stale index, so `ls-files` can
                     // miss a committed file: count it as tracked when its bytes are HEAD's.
@@ -344,7 +479,158 @@ impl<'a> Enricher<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_remote;
+    use super::*;
+    use crate::config::ScanConfig;
+    use crate::scanner::{read_candidate, ReadOutcome};
+
+    #[test]
+    fn parses_ls_files_z() {
+        let got = parse_ls_files_z(b"AGENTS.md a b/CLAUDE.md dir/with	tab.md ");
+        let want: HashSet<String> = ["AGENTS.md", "a b/CLAUDE.md", "dir/with	tab.md"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(got, want);
+        assert!(parse_ls_files_z(b"").is_empty());
+    }
+
+    #[test]
+    fn parses_ls_tree_z_regular_files_only() {
+        let out = b"100644 blob 1111111111111111111111111111111111111111	a b/AGENTS.md 100755 blob 2222222222222222222222222222222222222222	run me.md 120000 blob 3333333333333333333333333333333333333333	link/CLAUDE.md 160000 commit 4444444444444444444444444444444444444444	sub 040000 tree 5555555555555555555555555555555555555555	docs ";
+        let got = parse_ls_tree_z(out);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got["a b/AGENTS.md"], "1111111111111111111111111111111111111111");
+        assert_eq!(got["run me.md"], "2222222222222222222222222222222222222222");
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = git_command()
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "git {args:?} failed");
+    }
+
+    #[test]
+    fn batched_answers_match_per_file() {
+        let prov = ProvenanceConfig::default();
+        let scan = ScanConfig::default();
+        let matcher = Matcher::new(&scan).unwrap();
+        let per_file = Enricher::new(&prov, &matcher);
+        if !per_file.git_ok {
+            eprintln!("git not on PATH; skipping");
+            return;
+        }
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q"]);
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write(
+            "AGENTS.md",
+            "# root
+",
+        );
+        write(
+            "a b/CLAUDE.md",
+            "# spaced
+",
+        );
+        write(
+            "modified/AGENTS.md",
+            "# before
+",
+        );
+        write(
+            "stale/AGENTS.md",
+            "# dropped from the index
+",
+        );
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        write(
+            "modified/AGENTS.md",
+            "# after
+",
+        );
+        write(
+            "staged/AGENTS.md",
+            "# staged
+",
+        );
+        git(root, &["add", "staged/AGENTS.md"]);
+        git(root, &["rm", "-q", "--cached", "stale/AGENTS.md"]);
+        write(
+            "untracked/AGENTS.md",
+            "# untracked
+",
+        );
+
+        let rels = [
+            "AGENTS.md",
+            "a b/CLAUDE.md",
+            "modified/AGENTS.md",
+            "stale/AGENTS.md",
+            "staged/AGENTS.md",
+            "untracked/AGENTS.md",
+        ];
+        let paths: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
+        let mut batched = Enricher::new(&prov, &matcher);
+        batched.batch_threshold = 0;
+        batched.prefetch(&paths);
+
+        let mut got = Vec::new();
+        for p in &paths {
+            let ReadOutcome::Read(fd) = read_candidate(p, &scan).unwrap() else {
+                panic!("{} not read", p.display())
+            };
+            let a = per_file.enrich(&fd);
+            let b = batched.enrich(&fd);
+            assert_eq!(
+                (a.git_tracked, a.git_dirty, &a.last_commit),
+                (b.git_tracked, b.git_dirty, &b.last_commit),
+                "{}",
+                p.display()
+            );
+            got.push((b.git_tracked, b.git_dirty));
+        }
+        assert_eq!(
+            got,
+            [
+                (Some(true), Some(false)),
+                (Some(true), Some(false)),
+                (Some(true), Some(true)),
+                (Some(true), Some(false)),
+                (Some(true), Some(true)),
+                (Some(false), None),
+            ]
+        );
+
+        // The batch really answered: both calls succeeded and saw the spaced path.
+        let batches = batched.batches.lock().unwrap();
+        let answers = batches.values().next().unwrap().answers.get().unwrap();
+        assert!(answers.in_index.as_ref().unwrap().contains("a b/CLAUDE.md"));
+        assert!(answers.head.as_ref().unwrap().contains_key("a b/CLAUDE.md"));
+    }
+
     #[test]
     fn strips_creds() {
         assert_eq!(sanitize_remote("https://user:tok@github.com/a/b.git"), "https://github.com/a/b.git");
