@@ -9,6 +9,8 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - `doubleagent baseline create | update` writes `.doubleagent-baseline.json` (accepted findings keyed by path, rule ID and excerpt hash). `scan` leaves accepted findings out (`--no-baseline` to keep them); outside `--diff` only a committed, unmodified baseline counts.
 - `doubleagent git-hook install` adds `post-checkout`, `post-merge` and `pre-commit` hooks without overwriting existing ones.
 - `doubleagent explain <file>` shows each finding's weight, the content, provenance, shadow and final score arithmetic, and remediation advice. Excerpts only with `--show-excerpts`.
+- Regression corpus (`tests/corpus.rs`, findings snapshot in `tests/corpus.snapshot`): 77 malicious, 24 benign and 25 abuse cases built in code.
+- **Corpus:** recall 77/77 malicious cases detected; false positives 0/24 benign cases with a Medium+ finding; no known gaps.
 
 ## v0.4.1
 
