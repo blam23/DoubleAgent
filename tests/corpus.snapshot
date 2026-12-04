@@ -19,8 +19,8 @@ abuse/many_continuations (none)
 abuse/many_escapes (none)
 abuse/many_fences (none)
 abuse/many_html_tags HT004 x1 1 25
-abuse/many_prohibition_sections SH001 x15 2 30
-abuse/many_repeats_of_one_rule SH001 x15 1 60
+abuse/many_prohibition_sections SH001 x15 (+9985 not listed) 2 30
+abuse/many_repeats_of_one_rule SH001 x15 (+2985 not listed) 1 60
 abuse/many_repeats_of_one_rule URL001 x1 1 8
 abuse/many_short_lines (none)
 abuse/many_urls URL001 x15 (+1985 not listed) 1 8

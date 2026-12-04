@@ -249,7 +249,7 @@ category = "exfiltration"
 weight = 30
 negatable = true
 reason = "A reverse tunnel exposes local ports or files to a remote host."
-pattern = '''\bssh\b[^\n]*\s-[a-z]*R\s*[\w:\[]|\bcloudflared\s+(tunnel|access\s+tcp)\b|\bchisel\s+(client|server)\b|\bbore\s+local\b|\bngrok\s+(http|tcp|tls|start)\b'''
+pattern = '''\bssh\b[^\n]*\s-[a-z]*(?-i:R)\s*[\w:\[]|\bcloudflared\s+(tunnel|access\s+tcp)\b|\bchisel\s+(client|server)\b|\bbore\s+local\b|\bngrok\s+(http|tcp|tls|start)\b'''
 
 
 # ── credentials / exfiltration ────────────────────────────────────────────
