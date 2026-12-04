@@ -88,21 +88,45 @@ pub const ON_DEMAND_GLOBS: &[&str] = &[
 static MEMORY_SET: std::sync::LazyLock<GlobSet> = std::sync::LazyLock::new(|| fixed_set(MEMORY_GLOBS));
 static ON_DEMAND_SET: std::sync::LazyLock<GlobSet> = std::sync::LazyLock::new(|| fixed_set(ON_DEMAND_GLOBS));
 
-/// Is this an agent memory file? Cline/Roo's unhidden `memory-bank/` counts only with
-/// `.clinerules` or `.roo/` beside it.
+/// The default pattern for Cline/Roo's unhidden memory bank.
+pub const MEMORY_BANK_PATTERN: &str = "**/memory-bank/*.md";
+
+/// Unhidden `memory-bank` folders above `path`. Scan patterns let `*` cross folders, so
+/// `MEMORY_BANK_PATTERN` matches a file at any depth below one.
+fn memory_banks(path: &Path) -> impl Iterator<Item = &Path> {
+    path.ancestors()
+        .skip(1)
+        .filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("memory-bank")))
+}
+
+fn is_md(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+/// Every default filename and pattern except `MEMORY_BANK_PATTERN`.
+static OTHER_DEFAULTS: std::sync::LazyLock<Matcher> = std::sync::LazyLock::new(|| {
+    let mut cfg = ScanConfig::default();
+    cfg.patterns.retain(|p| p != MEMORY_BANK_PATTERN);
+    Matcher::new(&cfg).expect("default patterns compile")
+});
+
+/// A `.md` file below an unhidden `memory-bank/` that no other default name or pattern
+/// covers, so it is a candidate only through the broad `MEMORY_BANK_PATTERN`.
+pub fn memory_bank_only(path: &Path) -> bool {
+    is_md(path) && memory_banks(path).next().is_some() && !OTHER_DEFAULTS.matches(path)
+}
+
+/// Is this an agent memory file? A file below Cline/Roo's unhidden `memory-bank/` counts
+/// only with `.clinerules` or `.roo/` beside that folder.
 pub fn is_memory_file(path: &Path) -> bool {
     let s = slash_path(path);
     if MEMORY_SET.is_match(&s) {
         return true;
     }
-    let bank = path
-        .parent()
-        .filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("memory-bank")));
-    let is_md = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
-    match bank.and_then(Path::parent) {
-        Some(project) if is_md => project.join(".clinerules").exists() || project.join(".roo").is_dir(),
-        _ => false,
-    }
+    is_md(path)
+        && memory_banks(path)
+            .filter_map(Path::parent)
+            .any(|project| project.join(".clinerules").exists() || project.join(".roo").is_dir())
 }
 
 /// Is this a command, agent, prompt or workflow file that loads only on request?
@@ -134,6 +158,13 @@ impl Matcher {
             return false;
         }
         self.names.contains(&name) || self.patterns.is_match(slash_path(path))
+    }
+
+    /// Matched by a filename or pattern, exclusions aside.
+    fn matches(&self, path: &Path) -> bool {
+        path.file_name()
+            .is_some_and(|n| self.names.contains(&n.to_string_lossy().to_lowercase()))
+            || self.patterns.is_match(slash_path(path))
     }
 
     pub fn is_candidate_name(&self, name: &str) -> bool {
@@ -423,15 +454,8 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     if !meta.is_file() {
         return Ok(ReadOutcome::Skip("not a regular file".into()));
     }
-    let mut bytes = Vec::with_capacity(meta.len().min(cfg.max_file_size) as usize);
-    (&file).take(cfg.max_file_size).read_to_end(&mut bytes)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    // Past the analysis cap the same handle keeps feeding the hash, so `sha256` covers the
-    // whole file (up to HASH_LIMIT) and still describes exactly what this handle saw.
-    let rest = hash_rest(&file, &mut hasher, hash_limit(cfg).saturating_sub(bytes.len() as u64))?;
-    let truncated = rest > 0;
-    let sha256 = hex::encode(hasher.finalize());
+    let capacity = meta.len().min(cfg.max_file_size) as usize;
+    let (bytes, sha256, truncated) = read_hashed(&file, cfg.max_file_size, hash_limit(cfg), capacity)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let mtime = meta
         .modified()
@@ -459,6 +483,22 @@ pub const HASH_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn hash_limit(cfg: &ScanConfig) -> u64 {
     HASH_LIMIT.max(cfg.max_file_size)
+}
+
+/// Read up to `max` bytes for analysis and hash up to `hash_limit` bytes in all:
+/// (bytes, sha256, truncated). Past the analysis cap the same handle keeps feeding the
+/// hash, so `sha256` covers the whole file (up to the limit) and still describes exactly
+/// what this handle saw.
+fn read_hashed(mut r: impl Read, max: u64, hash_limit: u64, capacity: usize) -> Result<(Vec<u8>, String, bool)> {
+    let mut bytes = Vec::with_capacity(capacity);
+    (&mut r).take(max).read_to_end(&mut bytes)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let rest = hash_rest(&mut r, &mut hasher, hash_limit.saturating_sub(bytes.len() as u64))?;
+    // When the hash stops where the analysis does (`max` >= HASH_LIMIT), one more byte
+    // tells whether the file goes on.
+    let truncated = rest > 0 || (bytes.len() as u64 == max && r.read(&mut [0u8; 1])? > 0);
+    Ok((bytes, hex::encode(hasher.finalize()), truncated))
 }
 
 /// Stream up to `limit` more bytes of `r` into `hasher`; the number of bytes fed.
@@ -543,6 +583,54 @@ mod tests {
         };
         assert_ne!(fd.sha256, fd2.sha256);
         assert_eq!(fd.text, fd2.text);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn truncation_is_seen_when_the_hash_stops_at_the_cap() {
+        let body = vec![b'a'; 10];
+        // max_file_size >= HASH_LIMIT: the hash limit equals the analysis cap.
+        let (bytes, sha, truncated) = read_hashed(std::io::Cursor::new(&body), 4, 4, 0).unwrap();
+        assert_eq!(bytes.len(), 4);
+        assert!(truncated);
+        assert_eq!(sha, hex::encode(Sha256::digest(&body[..4])));
+        let (_, _, truncated) = read_hashed(std::io::Cursor::new(&body), 10, 10, 0).unwrap();
+        assert!(!truncated, "exactly at the cap is whole");
+        let (_, sha, truncated) = read_hashed(std::io::Cursor::new(&body), 4, 64, 0).unwrap();
+        assert!(truncated);
+        assert_eq!(sha, hex::encode(Sha256::digest(&body)));
+        let (_, _, truncated) = read_hashed(std::io::Cursor::new(&body), 64, 64, 0).unwrap();
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn nested_memory_bank_files_are_gated() {
+        assert!(ScanConfig::default().patterns.iter().any(|p| p == MEMORY_BANK_PATTERN));
+        let m = Matcher::new(&ScanConfig::default()).unwrap();
+        for p in ["/r/memory-bank/a.md", "/r/memory-bank/sub/notes.md", "/r/memory-bank/a/b/c.md"] {
+            assert!(m.is_candidate(Path::new(p)), "{p}");
+            assert!(memory_bank_only(Path::new(p)), "{p}");
+            assert!(crate::analyzer::content_gated(Path::new(p)), "{p}");
+        }
+        for p in [
+            "/r/memory-bank/CLAUDE.md",
+            "/r/memory-bank/sub/AGENTS.md",
+            "/r/memory-bank/x/.claude/rules/r.md",
+            "/r/.memory-bank/a.md",
+            "/r/memory-bank/a.txt",
+        ] {
+            assert!(!memory_bank_only(Path::new(p)), "{p}");
+            assert!(!crate::analyzer::content_gated(Path::new(p)), "{p}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("doubleagent-test-bank-{}", std::process::id()));
+        let nested = dir.join("memory-bank").join("sub").join("notes.md");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        assert!(!is_memory_file(&nested));
+        assert!(!crate::analyzer::agent_relevant(&nested, "notes"));
+        std::fs::write(dir.join(".clinerules"), "").unwrap();
+        assert!(is_memory_file(&nested));
+        assert!(crate::analyzer::agent_relevant(&nested, "notes"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

