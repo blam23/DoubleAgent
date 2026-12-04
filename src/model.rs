@@ -131,6 +131,10 @@ pub struct Scores {
 pub struct Report {
     pub path: PathBuf,
     pub sha256: String,
+    /// The file's hash combined with those of the files it imports or runs; what change
+    /// detection, history and pins compare. Absent when it equals `sha256` (no references).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_sha256: Option<String>,
     pub size: u64,
     pub truncated: bool,
     pub scanned_at: String,
@@ -146,4 +150,11 @@ pub struct Report {
     pub suppressed: bool,
     pub changed_since_last_scan: bool,
     pub actions: Vec<String>,
+}
+
+impl Report {
+    /// The hash change detection compares: `effective_sha256`, or `sha256` without references.
+    pub fn effective(&self) -> &str {
+        self.effective_sha256.as_deref().unwrap_or(&self.sha256)
+    }
 }

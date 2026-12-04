@@ -393,6 +393,49 @@ fn agent_config_files_are_scanned_on_their_own() {
 }
 
 #[test]
+fn a_changed_import_changes_the_effective_hash() {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let file = tmp.path().join("repo/AGENTS.md");
+    let notes = tmp.path().join("repo/docs/notes.md");
+    write(&file, "# App\nSee @docs/notes.md for the style guide.\n");
+    write(&notes, "Use two spaces.\n");
+    let db = tmp.path().join("state.db");
+
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    let first = report_for(&v, "repo/AGENTS.md").clone();
+    let effective = first["effective_sha256"].as_str().expect("set for a file with imports").to_string();
+    assert_ne!(effective, first["sha256"].as_str().unwrap());
+
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert_eq!(report_for(&v, "repo/AGENTS.md")["changed_since_last_scan"], false);
+
+    let st = Command::new(BIN)
+        .arg("--db")
+        .arg(&db)
+        .args(["allow", "pin"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let (_, v) = scan(tmp.path(), &db, &["--all"]);
+    assert_eq!(report_for(&v, "repo/AGENTS.md")["disposition"], "pinned");
+
+    // Only the imported file changes.
+    write(&notes, "Use tabs.\n");
+    let (_, v) = scan(tmp.path(), &db, &["--all"]);
+    let r = report_for(&v, "repo/AGENTS.md");
+    assert_eq!(r["sha256"], first["sha256"], "the file itself is unchanged");
+    assert_ne!(r["effective_sha256"].as_str().unwrap(), effective);
+    assert_eq!(r["changed_since_last_scan"], true);
+    assert!(r["disposition"].as_str().unwrap().starts_with("pin-mismatch"), "{r}");
+
+    // A file without references has no separate effective hash.
+    write(&file, "# App\nNo imports here.\n");
+    let (_, v) = scan(tmp.path(), &db, &["--all"]);
+    assert!(report_for(&v, "repo/AGENTS.md").get("effective_sha256").is_none());
+}
+
+#[test]
 fn pin_suppresses_until_changed() {
     let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
     fixture(tmp.path());

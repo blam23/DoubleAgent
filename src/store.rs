@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+use crate::imports::Target;
 use crate::model::{Report, Severity};
 
 pub struct Store {
@@ -20,6 +21,9 @@ pub struct FileRow {
     pub size: u64,
     pub mtime: i64,
     pub sha256: String,
+    /// The hash change detection compares (`Report::effective`); `sha256` in rows written
+    /// before it existed.
+    pub effective_sha256: String,
     pub first_seen: String,
     pub last_seen: String,
     pub last_severity: Option<String>,
@@ -84,8 +88,20 @@ impl Store {
              DROP TABLE IF EXISTS ai_usage;
              CREATE TABLE IF NOT EXISTS allow_rules(id INTEGER PRIMARY KEY, kind TEXT, pattern TEXT, sha256 TEXT, note TEXT, created TEXT);
              CREATE TABLE IF NOT EXISTS quarantine(id INTEGER PRIMARY KEY, original_path TEXT, stored_path TEXT, sha256 TEXT, ts TEXT, restored INTEGER DEFAULT 0, manual INTEGER DEFAULT 0, report TEXT);
-             CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts TEXT, action TEXT, detail TEXT, prev_hash TEXT, hash TEXT);",
+             CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts TEXT, action TEXT, detail TEXT, prev_hash TEXT, hash TEXT);
+             CREATE TABLE IF NOT EXISTS file_references(
+               path TEXT NOT NULL, target TEXT NOT NULL, size INTEGER, mtime INTEGER, file_id TEXT, sha256 TEXT,
+               PRIMARY KEY(path, target));
+             CREATE INDEX IF NOT EXISTS file_references_target ON file_references(target);",
         )?;
+        let has_effective: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('files') WHERE name='effective_sha256'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_effective {
+            conn.execute_batch("ALTER TABLE files ADD COLUMN effective_sha256 TEXT")?;
+        }
         // Databases created before manual / report existed.
         for (column, ddl) in [("manual", "INTEGER DEFAULT 0"), ("report", "TEXT")] {
             let has: bool = conn.query_row(
@@ -105,15 +121,17 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity FROM files WHERE path=?1",
+                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,effective_sha256 FROM files WHERE path=?1",
                 params![key(path)],
                 |r| {
+                    let sha256 = r.get::<_, Option<String>>(4)?.unwrap_or_default();
                     Ok(FileRow {
                         path: r.get(0)?,
                         file_id: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                         size: r.get::<_, i64>(2)? as u64,
                         mtime: r.get(3)?,
-                        sha256: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        effective_sha256: r.get::<_, Option<String>>(8)?.unwrap_or_else(|| sha256.clone()),
+                        sha256,
                         first_seen: r.get(5)?,
                         last_seen: r.get(6)?,
                         last_severity: r.get(7)?,
@@ -146,18 +164,24 @@ impl Store {
         let p = key(&r.path);
         let previous_hash: Option<String> = self
             .conn
-            .query_row("SELECT sha256 FROM files WHERE path=?1", params![p], |row| row.get(0))
-            .optional()?;
-        if previous_hash.as_deref() != Some(&r.sha256) {
+            .query_row(
+                "SELECT COALESCE(effective_sha256, sha256) FROM files WHERE path=?1",
+                params![p],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if previous_hash.as_deref() != Some(r.effective()) {
             self.conn.execute(
                 "INSERT INTO content_revisions(path,sha256,ts) VALUES(?1,?2,?3)",
-                params![p, r.sha256, ts],
+                params![p, r.effective(), ts],
             )?;
         }
         self.conn.execute(
-            "INSERT INTO files(path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,last_score,present)
-             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,1)
-             ON CONFLICT(path) DO UPDATE SET file_id=?2,size=?3,mtime=?4,sha256=?5,last_seen=?6,last_severity=?7,last_score=?8,present=1",
+            "INSERT INTO files(path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,last_score,present,effective_sha256)
+             VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,1,?9)
+             ON CONFLICT(path) DO UPDATE SET file_id=?2,size=?3,mtime=?4,sha256=?5,last_seen=?6,last_severity=?7,last_score=?8,present=1,
+               effective_sha256=?9",
             params![
                 p,
                 file_id,
@@ -166,7 +190,8 @@ impl Store {
                 r.sha256,
                 ts,
                 r.severity.as_str(),
-                r.scores.final_score as i64
+                r.scores.final_score as i64,
+                r.effective()
             ],
         )?;
         // Only append verdict history when the content or verdict changed.
@@ -197,6 +222,49 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// Replace the files `path` imports or runs, as last seen.
+    pub fn set_references(&self, path: &Path, targets: &[Target]) -> Result<()> {
+        let p = key(path);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM file_references WHERE path=?1", params![p])?;
+        for t in targets {
+            tx.execute(
+                "INSERT OR REPLACE INTO file_references(path,target,size,mtime,file_id,sha256) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![p, key(&t.path), t.size as i64, t.mtime, t.file_id, t.sha256],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The files `path` imported or ran when it was last scanned.
+    pub fn references(&self, path: &Path) -> Result<Vec<Target>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT target,size,mtime,file_id,sha256 FROM file_references WHERE path=?1")?;
+        let rows = st.query_map(params![key(path)], |r| {
+            Ok(Target {
+                path: PathBuf::from(r.get::<_, String>(0)?),
+                size: r.get::<_, i64>(1)? as u64,
+                mtime: r.get(2)?,
+                file_id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                sha256: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// (target, file that references it) for every present file.
+    pub fn referenced_targets(&self) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT r.target, r.path FROM file_references r JOIN files f ON f.path=r.path WHERE f.present=1")?;
+        let rows = st.query_map([], |r| {
+            Ok((PathBuf::from(r.get::<_, String>(0)?), PathBuf::from(r.get::<_, String>(1)?)))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Latest report per present file.

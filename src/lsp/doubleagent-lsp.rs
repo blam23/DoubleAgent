@@ -525,7 +525,12 @@ impl<'a> Server<'a> {
                 if report.sha256 != on_disk {
                     anyhow::bail!("save the file first: the pin covers the saved content, which differs from what is in the editor");
                 }
-                store.add_allow("pin", &path.to_string_lossy(), Some(&on_disk), Some("pinned from the editor"))?;
+                store.add_allow(
+                    "pin",
+                    &path.to_string_lossy(),
+                    Some(report.effective()),
+                    Some("pinned from the editor"),
+                )?;
                 store.audit("allow", &format!("pin {} (from editor)", path.display()))?;
             }
             "doubleagent.unpin" => {

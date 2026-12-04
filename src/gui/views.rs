@@ -532,12 +532,14 @@ impl DoubleAgentApp {
     fn restore_entry(&mut self, row: &QuarantineRow, whitelist: bool) -> Result<String> {
         let store = Store::open(&self.db_path)?;
         if whitelist {
-            store.add_allow(
-                "pin",
-                &row.original_path,
-                Some(&row.sha256),
-                Some("whitelisted from the Quarantine tab"),
-            )?;
+            // Pins compare the effective hash; the quarantine's verdict carries it when the
+            // file imported or ran others (only if it is still the same content).
+            let pin = row
+                .report
+                .as_ref()
+                .filter(|r| r.sha256 == row.sha256)
+                .map_or(row.sha256.as_str(), |r| r.effective());
+            store.add_allow("pin", &row.original_path, Some(pin), Some("whitelisted from the Quarantine tab"))?;
             store.audit("allow", &format!("pin {} (from quarantine #{})", row.original_path, row.id))?;
         }
         let path = doubleagent::policy::restore(row.id, &store)?;

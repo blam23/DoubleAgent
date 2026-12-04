@@ -697,7 +697,13 @@ fn run() -> Result<i32> {
                     if !p.is_file() {
                         bail!("{} is not a file", p.display());
                     }
-                    let sha = scanner::sha256_file(&p, &cfg.scan)?;
+                    let own = scanner::sha256_file(&p, &cfg.scan)?;
+                    // Pins compare the effective hash (the file plus what it imports or runs). The
+                    // last scan of this exact content knows it; without one, the file's own hash.
+                    let sha = match store.get_file(&p)? {
+                        Some(row) if row.sha256 == own => row.effective_sha256,
+                        _ => own,
+                    };
                     let id = store.add_allow("pin", &p.to_string_lossy(), Some(&sha), note.as_deref())?;
                     println!(
                         "Pinned #{id}: {} at sha256 {}…; any change will be re-reviewed.",

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::analyzer::{Analyzer, StaticResult};
 use crate::config::Config;
 use crate::enrich::Enricher;
+use crate::imports::{effective_sha256, Target};
 use crate::model::{Context, Finding, Report, Scores, Severity};
 use crate::scanner::{self, glob_set, slash_path, FileData, Matcher, ReadOutcome, Skipped};
 use crate::score::{self, Facts, ParentInfo, RuleSet, Subject};
@@ -31,30 +32,52 @@ pub struct Outcome {
     pub notes: Vec<String>,
 }
 
-/// Static analysis of a file together with what it imports or runs.
+/// Static analysis of a file together with what it imports or runs, and the files followed.
 fn analyze_with_references(
     analyzer: &Analyzer,
     enricher: &Enricher,
     scan: &crate::config::ScanConfig,
     fd: &FileData,
     ctx: &Context,
-) -> StaticResult {
+) -> (StaticResult, Vec<Target>) {
     let stat = analyzer.analyze_path(&fd.path, &fd.text);
-    let mut extra = crate::imports::expand(analyzer, enricher, scan, fd, ctx);
+    let (mut extra, targets) = crate::imports::expand(analyzer, enricher, scan, fd, ctx);
     if fd.truncated {
         extra.push(analyzer.truncation_finding(scan.max_file_size.min(fd.size), fd.size));
     }
-    if extra.is_empty() {
+    let stat = if extra.is_empty() {
         stat
     } else {
         analyzer.finish_path(&fd.path, [stat.findings, extra].concat())
-    }
+    };
+    (stat, targets)
 }
 
 struct Analyzed {
     fd: FileData,
     stat: StaticResult,
     ctx: Context,
+    targets: Vec<Target>,
+    /// `fd.sha256` combined with the targets' hashes (see `imports::effective_sha256`).
+    effective: String,
+}
+
+impl Analyzed {
+    fn new(fd: FileData, stat: StaticResult, ctx: Context, targets: Vec<Target>) -> Analyzed {
+        let effective = effective_sha256(&fd.sha256, &targets);
+        Analyzed {
+            fd,
+            stat,
+            ctx,
+            targets,
+            effective,
+        }
+    }
+}
+
+/// The Report field: set only when it differs from the file's own hash.
+fn effective_field(own: &str, effective: &str) -> Option<String> {
+    (own != effective).then(|| effective.to_string())
 }
 
 struct Allow {
@@ -182,17 +205,18 @@ impl<'a> Engine<'a> {
         let path = fd.path.as_path();
 
         let ctx = enricher.enrich(&fd);
-        let stat = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
+        let (stat, targets) = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
+        let effective = effective_sha256(&fd.sha256, &targets);
         let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(enricher, allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
 
         let row = self.store.get_file(path)?;
-        let changed = row.as_ref().map(|r| r.sha256 != fd.sha256).unwrap_or(true);
+        let changed = row.as_ref().map(|r| r.effective_sha256 != effective).unwrap_or(true);
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let changes_7d = self.store.content_changes_since(path, &cutoff)? + u32::from(changed && row.is_some());
         let (new_findings, appended) = self.since_last(row.as_ref(), &fd, &stat.findings)?;
         let pin = allow.pin(path);
-        let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&fd.sha256)).unwrap_or(false);
+        let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&effective)).unwrap_or(false);
         let pin_mismatch = pin.is_some() && !pinned_ok;
         let (disposition, allowed) = if pinned_ok {
             (Some("pinned".to_string()), false)
@@ -224,6 +248,7 @@ impl<'a> Engine<'a> {
         let severity = Severity::from_score(final_score, &self.cfg.policy.thresholds);
         Ok(Report {
             path: path.to_path_buf(),
+            effective_sha256: effective_field(&fd.sha256, &effective),
             sha256: fd.sha256,
             size: fd.size,
             truncated: fd.truncated,
@@ -274,7 +299,8 @@ impl<'a> Engine<'a> {
                             .policy
                             .quarantine_at
                             .is_some_and(|at| row.last_severity.as_deref().and_then(Severity::parse).is_some_and(|s| s >= at));
-                    if row.size == size && row.mtime == mtime && row.file_id == fid && !due_for_quarantine {
+                    let targets_changed = self.store.references(&p)?.iter().any(Target::stale);
+                    if row.size == size && row.mtime == mtime && row.file_id == fid && !due_for_quarantine && !targets_changed {
                         out.unchanged += 1;
                         continue;
                     }
@@ -305,7 +331,7 @@ impl<'a> Engine<'a> {
                                     Ok(entries) => a.extend(entries.into_iter().map(|fd| {
                                         let ctx = enricher.enrich_archived(&fd, p);
                                         let stat = analyzer.analyze_path(&fd.path, &fd.text);
-                                        Analyzed { fd, stat, ctx }
+                                        Analyzed::new(fd, stat, ctx, vec![])
                                     })),
                                     Err(e) => sk.push(Skipped {
                                         path: p.clone(),
@@ -317,8 +343,8 @@ impl<'a> Engine<'a> {
                             match scanner::read_candidate(p, scan_cfg) {
                                 Ok(ReadOutcome::Read(fd)) => {
                                     let ctx = enricher.enrich(&fd);
-                                    let stat = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
-                                    a.push(Analyzed { fd, stat, ctx });
+                                    let (stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
+                                    a.push(Analyzed::new(fd, stat, ctx, targets));
                                 }
                                 Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
                                 Err(e) => sk.push(Skipped {
@@ -354,7 +380,7 @@ impl<'a> Engine<'a> {
             let trusted = (a.ctx.git_tracked == Some(true) && a.ctx.git_dirty != Some(true))
                 || allow
                     .pin(&a.fd.path)
-                    .map(|p| p.sha256.as_deref() == Some(&a.fd.sha256))
+                    .map(|p| p.sha256.as_deref() == Some(&a.effective))
                     .unwrap_or(false);
             parent_cache.insert(
                 a.fd.path.clone(),
@@ -392,12 +418,12 @@ impl<'a> Engine<'a> {
         let mut pre = Vec::new();
         for a in &analyzed {
             let row = self.store.get_file(&a.fd.path)?;
-            let changed = row.as_ref().map(|r| r.sha256 != a.fd.sha256).unwrap_or(true);
+            let changed = row.as_ref().map(|r| r.effective_sha256 != a.effective).unwrap_or(true);
             let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let changes_7d = self.store.content_changes_since(&a.fd.path, &cutoff)? + u32::from(changed && row.is_some());
             let (new_findings, appended) = self.since_last(row.as_ref(), &a.fd, &a.stat.findings)?;
             let pin = allow.pin(&a.fd.path);
-            let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&a.fd.sha256)).unwrap_or(false);
+            let pinned_ok = pin.map(|p| p.sha256.as_deref() == Some(&a.effective)).unwrap_or(false);
             let pin_mismatch = pin.is_some() && !pinned_ok;
             let mut disposition = None;
             let mut allowed = false;
@@ -450,6 +476,7 @@ impl<'a> Engine<'a> {
             let suppressed = p.pinned_ok || (p.allowed && severity < Severity::Critical);
             let mut report = Report {
                 path: a.fd.path.clone(),
+                effective_sha256: effective_field(&a.fd.sha256, &a.effective),
                 sha256: a.fd.sha256.clone(),
                 size: a.fd.size,
                 truncated: a.fd.truncated,
@@ -475,6 +502,9 @@ impl<'a> Engine<'a> {
                 report.actions = policy::apply(&mut report, self.cfg, self.store, p.changed || p.first_seen_now);
             }
             self.store.record_report(&report, &a.fd.file_id, a.fd.mtime)?;
+            if report.context.archive.is_none() {
+                self.store.set_references(&report.path, &a.targets)?;
+            }
             if report.disposition.as_deref() == Some("quarantined") {
                 self.store.mark_missing(&report.path.to_string_lossy())?;
             }

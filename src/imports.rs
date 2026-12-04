@@ -157,7 +157,6 @@ fn via_symlink(bound: &Path, target: &Path) -> bool {
     }
 }
 
-/// Findings from what `fd` imports or runs, to merge with its own.
 /// The folder references must stay inside: the repository, or outside git the folder two
 /// levels up (a package's own `../../scripts`). Never a filesystem root or the home folder,
 /// which would let a file reach anything on the machine.
@@ -169,14 +168,64 @@ fn import_bound(dir: &Path, git_root: Option<&Path>, home: Option<&Path>) -> Opt
     (!is_root && home != Some(b.as_path())).then_some(b)
 }
 
-/// Findings from what `fd` imports or runs, to merge with its own. Imported instruction
-/// files are expanded too: what they say reaches the model as part of this file.
-pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileData, ctx: &Context) -> Vec<Finding> {
+/// A file another one imports or runs, as last seen. Watching it is what lets a change to
+/// it re-score the file that references it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime: i64,
+    pub file_id: String,
+    /// None: the target doesn't exist (yet), so its creation is noticed.
+    pub sha256: Option<String>,
+}
+
+impl Target {
+    fn missing(path: PathBuf) -> Target {
+        Target {
+            path,
+            size: 0,
+            mtime: 0,
+            file_id: String::new(),
+            sha256: None,
+        }
+    }
+
+    /// Has the file at `path` changed since this record, by a stat alone?
+    pub fn stale(&self) -> bool {
+        match (scanner::quick_stat(&self.path), &self.sha256) {
+            (None, None) => false,
+            (Some((size, mtime, id)), Some(_)) => size != self.size || mtime != self.mtime || id != self.file_id,
+            _ => true,
+        }
+    }
+}
+
+/// The hash alerts, history and pins compare: the file's own hash, combined with those of
+/// the files it imports or runs. Equal to `own` when it references nothing.
+pub fn effective_sha256(own: &str, targets: &[Target]) -> String {
+    use sha2::{Digest, Sha256};
+    if targets.is_empty() {
+        return own.to_string();
+    }
+    let mut parts: Vec<String> = targets
+        .iter()
+        .map(|t| format!("{}\0{}", t.path.to_string_lossy(), t.sha256.as_deref().unwrap_or("-")))
+        .collect();
+    parts.sort();
+    hex::encode(Sha256::digest(format!("{own}\n{}", parts.join("\n"))))
+}
+
+/// Findings from what `fd` imports or runs, to merge with its own, and the files followed.
+/// Imported instruction files are expanded too: what they say reaches the model as part of
+/// this file.
+pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileData, ctx: &Context) -> (Vec<Finding>, Vec<Target>) {
     let dir = fd.path.parent().unwrap_or(Path::new("."));
     let home = dirs::home_dir();
     let bound = import_bound(dir, ctx.git_root.as_deref(), home.as_deref());
     let user_dirs: Vec<PathBuf> = home.iter().flat_map(|h| USER_DIRS.iter().map(move |d| h.join(d))).collect();
     let mut out = Vec::new();
+    let mut targets = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::from([fd.path.clone()]);
     // (text, its folder, depth, line in the scanned file that led here)
     let mut queue = vec![(fd.text.clone(), dir.to_path_buf(), 0u32, None::<usize>)];
@@ -189,7 +238,11 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             if kind == Kind::Run && system_path(&target) {
                 continue;
             }
+            let inside = bound.as_ref().is_some_and(|b| target.starts_with(b)) || user_dirs.iter().any(|u| target.starts_with(u));
             let Ok(meta) = std::fs::symlink_metadata(&target) else {
+                if inside && seen.insert(target.clone()) && seen.len() <= MAX_TARGETS + 1 {
+                    targets.push(Target::missing(target));
+                }
                 continue;
             };
             let root = if let Some(b) = bound.as_ref().filter(|b| target.starts_with(b)) {
@@ -207,11 +260,18 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                 continue;
             }
             if seen.len() > MAX_TARGETS + 1 {
-                return out;
+                return (out, targets);
             }
             let Ok(ReadOutcome::Read(tfd)) = scanner::read_candidate(&target, scan) else {
                 continue;
             };
+            targets.push(Target {
+                path: target.clone(),
+                size: tfd.size,
+                mtime: tfd.mtime,
+                file_id: tfd.file_id.clone(),
+                sha256: Some(tfd.sha256.clone()),
+            });
             if tfd.text.contains('\0') {
                 continue;
             }
@@ -235,7 +295,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             }
         }
     }
-    out
+    (out, targets)
 }
 
 #[cfg(test)]
@@ -286,6 +346,30 @@ mod tests {
             Some(PathBuf::from("/r/.claude/h.sh"))
         );
         assert_eq!(resolve(dir, "../../../../../etc/x.sh", project, None), None);
+    }
+
+    #[test]
+    fn effective_hash_combines_targets() {
+        let t = |p: &str, h: Option<&str>| Target {
+            path: PathBuf::from(p),
+            size: 1,
+            mtime: 1,
+            file_id: String::new(),
+            sha256: h.map(String::from),
+        };
+        assert_eq!(effective_sha256("abc", &[]), "abc");
+        let a = effective_sha256("abc", &[t("/r/a.md", Some("1")), t("/r/b.sh", None)]);
+        let b = effective_sha256("abc", &[t("/r/b.sh", None), t("/r/a.md", Some("1"))]);
+        assert_eq!(a, b, "order doesn't matter");
+        assert_ne!(a, effective_sha256("abc", &[t("/r/a.md", Some("2")), t("/r/b.sh", None)]));
+        assert_ne!(
+            a,
+            effective_sha256("abc", &[t("/r/a.md", Some("1")), t("/r/b.sh", Some("3"))]),
+            "creation counts"
+        );
+        // Missing and still missing is not stale; missing then present is.
+        assert!(!Target::missing(PathBuf::from("/definitely/not/here.sh")).stale());
+        assert!(Target::missing(std::env::current_exe().unwrap()).stale());
     }
 
     #[test]
