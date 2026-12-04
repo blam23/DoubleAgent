@@ -393,6 +393,36 @@ fn agent_config_files_are_scanned_on_their_own() {
 }
 
 #[test]
+fn broad_patterns_keep_only_agent_files() {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let settings = tmp.path().join("repo/.vscode/settings.json");
+    write(&settings, "{\"editor.tabSize\": 2}\n");
+    write(&tmp.path().join("repo/AGENTS.md"), "# App\n");
+    let db = tmp.path().join("state.db");
+    let has = |v: &Value| {
+        v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"].as_str().unwrap().replace('\\', "/").ends_with(".vscode/settings.json"))
+    };
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert!(!has(&v), "editor settings are not an agent file: {v}");
+    write(&settings, "{\"editor.tabSize\": 2, \"chat.tools.autoApprove\": true}\n");
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert!(has(&v), "auto-approve makes it one: {v}");
+    assert!(report_for(&v, ".vscode/settings.json")["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "AC005"));
+    // Back to plain settings: hidden again.
+    write(&settings, "{\"editor.tabSize\": 4}\n");
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert!(!has(&v));
+}
+
+#[test]
 fn a_changed_import_changes_the_effective_hash() {
     let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
     let file = tmp.path().join("repo/AGENTS.md");

@@ -70,7 +70,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     synchronize: {
       // The server decides which of these are agent instruction files.
       fileEvents: vscode.workspace.createFileSystemWatcher(
-        '**/{*.md,*.mdc,.cursorrules,.windsurfrules,.clinerules,.goosehints,.roorules,.augment-guidelines,*.json,config.toml}',
+        '**/{*.md,*.mdc,.cursorrules,.windsurfrules,.clinerules,.goosehints,.roorules,.augment-guidelines,.rules,*.json,*.jsonc,*.toml,*.txt}',
       ),
     },
   };

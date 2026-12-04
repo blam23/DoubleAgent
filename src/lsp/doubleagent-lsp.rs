@@ -354,9 +354,21 @@ impl<'a> Server<'a> {
         self.publish(uri_text, path, text, version, report);
     }
 
-    fn publish(&mut self, uri_text: &str, path: &Path, text: &str, version: Option<i64>, report: anyhow::Result<Report>) {
+    fn publish(&mut self, uri_text: &str, path: &Path, text: &str, version: Option<i64>, report: anyhow::Result<Option<Report>>) {
         let mut report = match report {
-            Ok(report) => report,
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                // Matched a broad pattern but holds nothing for an agent: clear what was shown.
+                let mut params = json!({"uri": uri_text, "diagnostics": []});
+                if let Some(version) = version {
+                    params["version"] = json!(version);
+                }
+                self.notify("textDocument/publishDiagnostics", params);
+                if self.reports.remove(uri_text).is_some() {
+                    self.send_summary();
+                }
+                return;
+            }
             Err(error) => {
                 eprintln!("analysis failed for {}: {error:#}", path.display());
                 return;

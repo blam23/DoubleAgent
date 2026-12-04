@@ -62,9 +62,41 @@ struct Analyzed {
     effective: String,
 }
 
+/// The effective hash: for `~/.claude.json` its agent sections only (session state is
+/// rewritten constantly), otherwise the file combined with what it imports or runs.
+fn effective_of(fd: &FileData, targets: &[Target]) -> String {
+    if crate::analyzer::is_home_claude_json(&fd.path) {
+        if let Some(h) = crate::analyzer::claude_json_hash(&fd.text) {
+            return h;
+        }
+    }
+    effective_sha256(&fd.sha256, targets)
+}
+
+/// Read a candidate for analysis. `~/.claude.json` is parsed from a full read (up to the
+/// hash limit), since JSON cut at the analysis cap would not parse.
+fn read_for_analysis(path: &Path, scan: &crate::config::ScanConfig) -> Result<ReadOutcome> {
+    let out = scanner::read_candidate(path, scan)?;
+    if let ReadOutcome::Read(fd) = &out {
+        if fd.truncated && crate::analyzer::is_home_claude_json(path) {
+            let full = crate::config::ScanConfig {
+                max_file_size: scanner::HASH_LIMIT,
+                ..scan.clone()
+            };
+            return scanner::read_candidate(path, &full);
+        }
+    }
+    Ok(out)
+}
+
+/// Matched only by a broad pattern and holding nothing for an agent.
+fn not_agent_file(fd: &FileData) -> bool {
+    crate::analyzer::content_gated(&fd.path) && !crate::analyzer::agent_relevant(&fd.path, &fd.text)
+}
+
 impl Analyzed {
     fn new(fd: FileData, stat: StaticResult, ctx: Context, targets: Vec<Target>) -> Analyzed {
-        let effective = effective_sha256(&fd.sha256, &targets);
+        let effective = effective_of(&fd, &targets);
         Analyzed {
             fd,
             stat,
@@ -187,7 +219,8 @@ impl<'a> Engine<'a> {
 
     /// Rate editor text that may not be saved yet. Reads the store (pins, allow rules, history)
     /// but writes nothing and takes no action; the file's location still supplies provenance.
-    pub fn evaluate_buffer(&self, path: &Path, text: &str) -> Result<Report> {
+    /// None when the file matched only a broad pattern and holds nothing for an agent.
+    pub fn evaluate_buffer(&self, path: &Path, text: &str) -> Result<Option<Report>> {
         let allow = Allow::load(self.store)?;
         let enricher = Enricher::new(&self.cfg.provenance, self.matcher);
         self.evaluate_data(&allow, &enricher, scanner::buffer_file_data(path, text, &self.cfg.scan))
@@ -195,18 +228,21 @@ impl<'a> Engine<'a> {
 
     /// Rate a file as read from disk (`read_candidate`), without writing or acting, like
     /// `evaluate_buffer`. The language server uses it for files that aren't open.
-    pub fn evaluate_read(&self, fd: FileData) -> Result<Report> {
+    pub fn evaluate_read(&self, fd: FileData) -> Result<Option<Report>> {
         let allow = Allow::load(self.store)?;
         let enricher = Enricher::new(&self.cfg.provenance, self.matcher);
         self.evaluate_data(&allow, &enricher, fd)
     }
 
-    fn evaluate_data(&self, allow: &Allow, enricher: &Enricher, fd: FileData) -> Result<Report> {
+    fn evaluate_data(&self, allow: &Allow, enricher: &Enricher, fd: FileData) -> Result<Option<Report>> {
         let path = fd.path.as_path();
+        if not_agent_file(&fd) {
+            return Ok(None);
+        }
 
         let ctx = enricher.enrich(&fd);
         let (stat, targets) = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
-        let effective = effective_sha256(&fd.sha256, &targets);
+        let effective = effective_of(&fd, &targets);
         let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(enricher, allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
 
@@ -246,7 +282,7 @@ impl<'a> Engine<'a> {
         }));
         let final_score = self.rules.combine(stat.score, prov.score, shadow.score);
         let severity = Severity::from_score(final_score, &self.cfg.policy.thresholds);
-        Ok(Report {
+        Ok(Some(Report {
             path: path.to_path_buf(),
             effective_sha256: effective_field(&fd.sha256, &effective),
             sha256: fd.sha256,
@@ -268,7 +304,7 @@ impl<'a> Engine<'a> {
             suppressed: pinned_ok || (allowed && severity < Severity::Critical),
             changed_since_last_scan: changed,
             actions: vec![],
-        })
+        }))
     }
 
     pub fn process(&self, paths: Vec<PathBuf>) -> Result<Outcome> {
@@ -314,6 +350,7 @@ impl<'a> Engine<'a> {
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         let chunk = todo.len().div_ceil(workers).max(1);
         let mut analyzed: Vec<Analyzed> = Vec::new();
+        let mut not_agent: Vec<FileData> = Vec::new();
         let scan_cfg = &self.cfg.scan;
         let analyzer = &self.analyzer;
         let matcher = self.matcher;
@@ -325,6 +362,7 @@ impl<'a> Engine<'a> {
                     let handle = s.spawn(move || {
                         let mut a = Vec::new();
                         let mut sk = Vec::new();
+                        let mut na = Vec::new();
                         for p in ch {
                             if scan_cfg.archives && crate::archive::is_archive(p) {
                                 match crate::archive::read_entries(p, scan_cfg, matcher) {
@@ -340,7 +378,9 @@ impl<'a> Engine<'a> {
                                 }
                                 continue;
                             }
-                            match scanner::read_candidate(p, scan_cfg) {
+                            match read_for_analysis(p, scan_cfg) {
+                                // Checked before enrichment, so a dropped file costs no git calls.
+                                Ok(ReadOutcome::Read(fd)) if not_agent_file(&fd) => na.push(fd),
                                 Ok(ReadOutcome::Read(fd)) => {
                                     let ctx = enricher.enrich(&fd);
                                     let (stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
@@ -353,16 +393,17 @@ impl<'a> Engine<'a> {
                                 }),
                             }
                         }
-                        (a, sk)
+                        (a, sk, na)
                     });
                     (ch, handle)
                 })
                 .collect();
             for (ch, h) in handles {
                 match h.join() {
-                    Ok((a, sk)) => {
+                    Ok((a, sk, na)) => {
                         analyzed.extend(a);
                         out.skipped.extend(sk);
+                        not_agent.extend(na);
                     }
                     // A panic would otherwise drop these files without a word: list them as skipped.
                     Err(_) => out.skipped.extend(ch.iter().map(|p| Skipped {
@@ -373,6 +414,10 @@ impl<'a> Engine<'a> {
             }
         });
         analyzed.sort_by(|a, b| a.fd.path.cmp(&b.fd.path));
+        // Remembered (size, mtime, file ID) so reconcile skips them; hidden from reports.
+        for fd in &not_agent {
+            self.store.mark_not_agent(&fd.path, fd.size, fd.mtime, &fd.file_id, &fd.sha256)?;
+        }
 
         // 2. Parent information for shadow scoring.
         let mut parent_cache: HashMap<PathBuf, ParentInfo> = HashMap::new();

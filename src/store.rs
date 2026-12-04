@@ -102,6 +102,14 @@ impl Store {
         if !has_effective {
             conn.execute_batch("ALTER TABLE files ADD COLUMN effective_sha256 TEXT")?;
         }
+        let has_relevant: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('files') WHERE name='agent_relevant'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_relevant {
+            conn.execute_batch("ALTER TABLE files ADD COLUMN agent_relevant INTEGER DEFAULT 1")?;
+        }
         // Databases created before manual / report existed.
         for (column, ddl) in [("manual", "INTEGER DEFAULT 0"), ("report", "TEXT")] {
             let has: bool = conn.query_row(
@@ -181,7 +189,7 @@ impl Store {
             "INSERT INTO files(path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,last_score,present,effective_sha256)
              VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,1,?9)
              ON CONFLICT(path) DO UPDATE SET file_id=?2,size=?3,mtime=?4,sha256=?5,last_seen=?6,last_severity=?7,last_score=?8,present=1,
-               effective_sha256=?9",
+               effective_sha256=?9,agent_relevant=1",
             params![
                 p,
                 file_id,
@@ -221,6 +229,21 @@ impl Store {
                 params![p, serde_json::to_string(r)?, ts],
             )?;
         }
+        Ok(())
+    }
+
+    /// A file matched only by a broad pattern that holds nothing for an agent: remembered
+    /// (so reconcile skips it while unchanged) and hidden from reports.
+    pub fn mark_not_agent(&self, path: &Path, size: u64, mtime: i64, file_id: &str, sha256: &str) -> Result<()> {
+        let ts = now();
+        self.conn.execute(
+            "INSERT INTO files(path,file_id,size,mtime,sha256,first_seen,last_seen,present,agent_relevant,effective_sha256)
+             VALUES(?1,?2,?3,?4,?5,?6,?6,1,0,?5)
+             ON CONFLICT(path) DO UPDATE SET file_id=?2,size=?3,mtime=?4,sha256=?5,last_seen=?6,present=1,agent_relevant=0,
+               effective_sha256=?5",
+            params![key(path), file_id, size as i64, mtime, sha256, ts],
+        )?;
+        self.conn.execute("DELETE FROM file_references WHERE path=?1", params![key(path)])?;
         Ok(())
     }
 
@@ -271,7 +294,7 @@ impl Store {
     pub fn latest_reports(&self, min: Severity) -> Result<Vec<Report>> {
         let mut st = self.conn.prepare(
             "SELECT v.report FROM verdicts v JOIN files f ON f.path=v.path
-             WHERE f.present=1 AND v.id=(SELECT MAX(id) FROM verdicts WHERE path=v.path)",
+             WHERE f.present=1 AND COALESCE(f.agent_relevant,1)=1 AND v.id=(SELECT MAX(id) FROM verdicts WHERE path=v.path)",
         )?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();

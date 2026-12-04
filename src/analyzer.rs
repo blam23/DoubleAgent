@@ -14,7 +14,7 @@ use crate::config::{AnalyzerConfig, Thresholds};
 use crate::model::{Finding, Severity};
 use crate::text::{self, Invisible};
 
-pub use agentconfig::is_agent_config;
+pub use agentconfig::{agent_relevant, claude_json_hash, content_gated, is_agent_config, is_home_claude_json};
 pub use frontmatter::always_apply;
 
 const BUILTIN: &str = include_str!("rules/analyzer.toml");
