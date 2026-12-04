@@ -42,7 +42,7 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 
 ## 3. Components
 
-**Language and packaging.** Rust, shipped as a single binary with subcommands (`scan`, `watch`, `report`, `allow`, `config`, `rules`, `baseline`, `git-hook`, `daemon`, `service`), plus `doubleagent-gui` and the `doubleagent-lsp` language server.
+**Language and packaging.** Rust, shipped as a single binary with subcommands (`scan`, `explain`, `baseline`, `git-hook`, `watch`, `daemon`, `tui`, `service`, `report`, `allow`, `quarantine`, `restore`, `config`, `audit`, `rules`), plus `doubleagent-gui` and the `doubleagent-lsp` language server.
 
 **Scanner.**
 - Parallel directory walker with ignore rules and cycle detection (symlinks, Windows junctions).
@@ -58,14 +58,14 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 
 **State store (SQLite).** Per file: path, inode or file ID, size, mtime, SHA-256, effective SHA-256, whether it is agent-relevant, first and last seen, verdict history, and user disposition (allowed, quarantined, ignored). A `file_references` table records the files each instruction file imports or runs, with their hashes at the last scan. Also an append-only, hash-chained audit log of scans and actions.
 
-**Hashing.** A file is read once, through one handle. The analyzer sees at most `max_file_bytes` (default 4 MB); the same handle keeps streaming into SHA-256 up to 64 MB, so `sha256` covers the whole file and a change past the analysis cap still counts as a change. A file longer than the cap gets the `OV001` finding. The **effective hash** (`effective_sha256`) is the file's own hash combined with the sorted hashes of the files it imports or runs, so editing a referenced script changes the instruction file's effective hash. Change detection, hash pins and content revisions use the effective hash. For `~/.claude.json`, whose non-agent sections change constantly, both hashes cover only the agent sections (`mcpServers`, and each project's MCP servers and allowed tools).
+**Hashing.** A file is read once, through one handle. The analyzer sees at most `scan.max_file_size` (default 4 MB); the same handle keeps streaming into SHA-256 up to 64 MB, so `sha256` covers the whole file and a change past the analysis cap still counts as a change. A file longer than the cap gets the `OV001` finding. The **effective hash** (`effective_sha256`) is the file's own hash combined with the sorted hashes of the files it imports or runs, so editing a referenced script changes the instruction file's effective hash. Change detection, hash pins and content revisions use the effective hash. For `~/.claude.json`, whose non-agent sections change constantly, both hashes cover only the agent sections (`mcpServers`, and each project's MCP servers and allowed tools).
 
 **Context enricher.** Computes provenance signals:
 - Git root, remote URL, whether the file is tracked, whether it differs from the last commit (hashed in-process, so no repo-configured filter runs), and who last committed it.
 - The operating system's download mark (Windows Mark of the Web, macOS quarantine attribute).
 - Whether it sits in a dependency or vendor directory (`node_modules`, `.venv`, `vendor`).
 - The parent `AGENTS.md` chain, and rule folders (`.cursor/rules`, `.claude/rules`, …) in parent directories, so the tool can flag **shadowing** (a nested file overriding a trusted one).
-- Whether the file is global: it lives in a user-level agent folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) and applies to every project.
+- Whether the file is global: it lives in a user-level agent folder (`~/.claude`, `~/.codex`, `~/.gemini`, …) or in Copilot Chat's storage under a VS Code-family editor's app data (`<editor>/User/globalStorage/GitHub.copilot-chat/`), and applies to every project.
 - Symlink target, file owner, and permissions.
 
 **Static analyzer.** Cheap and deterministic. It detects:
@@ -74,7 +74,7 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 - Instructions to disable approvals or sandboxing, edit agent config, or add MCP servers.
 - Unknown domains and classic "ignore previous instructions" phrasing.
 
-Files the instruction file imports (`@path`) or tells the agent to run (`./setup.sh`, `bash tools/x.sh`) are analyzed with it (`src/imports.rs`). Paths are resolved lexically, must stay inside the repository (outside git, at most two folders up), are never reached through a symlink, and are never executed. At most 20 files and two import hops are followed. Their findings carry an `IMP:` or `RUN:` prefix and count at half weight when the target is committed and unmodified; scripts keep only remote-code, exfiltration, injection, hidden-text, bypass, persistence and obfuscation findings. Paths may start at the project root (`${workspaceFolder}`, `/`-relative imports) or the home folder (`~/`). The live monitor watches referenced files: a change to one requeues every instruction file that references it. Targets outside the watched roots are caught at the next reconcile, which re-checks each stored reference's hash.
+Files the instruction file imports (`@path`) or tells the agent to run (`./setup.sh`, `bash tools/x.sh`) are analyzed with it (`src/imports.rs`). Paths are resolved lexically, must stay inside the repository (outside git, at most two folders up), are never reached through a symlink, and are never executed. At most 20 files are read and two import hops followed; references to files that don't exist are recorded separately (up to 20, so their creation is noticed) and never use up the 20 reads. Their findings carry an `IMP:` or `RUN:` prefix and count at half weight when the target is committed and unmodified; scripts keep only remote-code, exfiltration, injection, hidden-text, bypass, persistence and obfuscation findings. Paths may start at the project root (`${workspaceFolder}`, `/`-relative imports) or the home folder (`~/`, `$HOME/`, `%USERPROFILE%\`), with `/` or `\` separators; from home only the agents' own folders (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.gemini`) are followed. The live monitor watches referenced files: a change to one requeues every instruction file that references it. Targets outside the watched roots are caught at the next reconcile, which re-checks each stored reference's hash.
 
 Users add their own line rules in `rules.d` folders (`analyzer.rule_dirs`); they get `USR…` IDs and can never replace a built-in rule. `analyzer.overrides` disables rules for a path glob, optionally until an expiry date. Reports carry `rule_pack_hash`, a hash of the active rules, so a finding can be traced to the rule set that produced it.
 

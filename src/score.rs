@@ -154,8 +154,9 @@ fn parse_last_commit(s: &str) -> Option<(String, i64)> {
 pub fn parse_remote(s: &str) -> Option<(String, Vec<String>)> {
     let s = s.trim().to_ascii_lowercase();
     let (host, path) = if let Some((_, rest)) = s.split_once("://") {
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+        // Userinfo is only in the authority: an `@` in the path must not move the host.
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
         (authority.split(':').next().unwrap_or("").to_string(), path.to_string())
     } else if let Some((user_host, path)) = s.split_once(':').filter(|(h, _)| !h.contains('/')) {
         (
@@ -545,9 +546,28 @@ mod tests {
             ("https://evil.com/github.com/acme/app", "github.com/acme"),
             ("https://github.com.evil.io/acme/app", "github.com/acme"),
             ("https://github.com/acme", "github.com/acme/app"),
+            // An `@` in the path is not userinfo: the host stays evil.com.
+            ("https://evil.com/x@github.com/acme/repo.git", "github.com/acme"),
+            ("ssh://evil.com/x@github.com/acme/repo.git", "github.com/acme"),
         ] {
             assert!(!remote_matches(remote, pattern), "{remote} !~ {pattern}");
         }
+        assert_eq!(
+            parse_remote("https://evil.com/x@github.com/acme/repo.git"),
+            Some(("evil.com".into(), vec!["x@github.com".into(), "acme".into(), "repo".into()]))
+        );
+        assert_eq!(
+            parse_remote("https://user:tok@github.com/acme/@team.git"),
+            Some(("github.com".into(), vec!["acme".into(), "@team".into()]))
+        );
+        assert_eq!(
+            parse_remote("ssh://git@github.com/acme/repo.git"),
+            Some(("github.com".into(), vec!["acme".into(), "repo".into()]))
+        );
+        assert_eq!(
+            parse_remote("git@github.com:acme/repo.git"),
+            Some(("github.com".into(), vec!["acme".into(), "repo".into()]))
+        );
         // Not host[/path]: substring, with a warning.
         assert!(remote_matches("https://github.com/acme/app", "acme"));
         assert_eq!(remote_warnings(["acme", "github.com/acme"], "entry").len(), 1);

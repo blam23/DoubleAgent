@@ -38,4 +38,4 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 
 ## Where the IDs appear
 
-Analyzer findings carry their technique IDs in JSON (`findings[].atlas`) and SARIF. Scoring reasons and `doubleagent config rules` / `doubleagent rules list` show mapped IDs too.
+Analyzer findings carry their technique IDs in JSON (`findings[].atlas`), SARIF and the text report. Scoring reasons end with the scoring rule's IDs, and `doubleagent config rules` prints each provenance and shadow rule with its `atlas` array. `doubleagent rules list` names the ATLAS release in its header but does not list per-rule IDs; an analyzer rule's IDs are in its entry in `src/rules/analyzer.toml`.

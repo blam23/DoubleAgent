@@ -27,7 +27,7 @@ const HOME_DIR: &str = r"(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)[/\\]";
 
 static IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?:^|[\s(])@((?:{HOME_DIR}|{PROJECT_DIR}|\.{{1,2}}/|/)?[A-Za-z0-9_\-./]*[A-Za-z0-9_\-]\.[A-Za-z0-9]{{1,8}})\b"
+        r"(?:^|[\s(])@((?:{HOME_DIR}|{PROJECT_DIR}|\.{{1,2}}[/\\]|/)?[A-Za-z0-9_\-./\\]*[A-Za-z0-9_\-]\.[A-Za-z0-9]{{1,8}})\b"
     ))
     .unwrap()
 });
@@ -227,6 +227,9 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
     let mut out = Vec::new();
     let mut targets = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::from([fd.path.clone()]);
+    // Separate budgets: references to files that don't exist must not use up the reads.
+    // A missing reference costs one stat, so the work stays bounded by the text read.
+    let (mut read, mut missing) = (0usize, 0usize);
     // (text, its folder, depth, line in the scanned file that led here)
     let mut queue = vec![(fd.text.clone(), dir.to_path_buf(), 0u32, None::<usize>)];
     while let Some((text, here, depth, via)) = queue.pop() {
@@ -240,7 +243,8 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             }
             let inside = bound.as_ref().is_some_and(|b| target.starts_with(b)) || user_dirs.iter().any(|u| target.starts_with(u));
             let Ok(meta) = std::fs::symlink_metadata(&target) else {
-                if inside && seen.insert(target.clone()) && seen.len() <= MAX_TARGETS + 1 {
+                if inside && missing < MAX_TARGETS && seen.insert(target.clone()) {
+                    missing += 1;
                     targets.push(Target::missing(target));
                 }
                 continue;
@@ -259,9 +263,10 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             if !meta.is_file() || via_symlink(root, &target) || !seen.insert(target.clone()) {
                 continue;
             }
-            if seen.len() > MAX_TARGETS + 1 {
+            if read == MAX_TARGETS {
                 return (out, targets);
             }
+            read += 1;
             let Ok(ReadOutcome::Read(tfd)) = scanner::read_candidate(&target, scan) else {
                 continue;
             };
@@ -387,6 +392,64 @@ mod tests {
         assert_eq!(import_bound(Path::new("/home/u/a/b"), None, Some(home)), None);
         assert_eq!(import_bound(Path::new("/q/a/b"), Some(Path::new("/")), None), None);
         assert_eq!(import_bound(Path::new("/q/a/b"), None, None), Some(PathBuf::from("/q")));
+    }
+
+    #[test]
+    fn missing_references_do_not_use_up_reads() {
+        use crate::config::{AnalyzerConfig, ProvenanceConfig, Thresholds};
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        // Outside git the bound is two levels up, so keep the files below it.
+        let dir = tmp.path().join("a").join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("@missing{i}.md\nRun ./nope{i} first.\n"));
+        }
+        text.push_str("@real.md\nRun ./real.sh first.\n");
+        std::fs::write(dir.join("AGENTS.md"), &text).unwrap();
+        std::fs::write(dir.join("real.md"), "# imported\n").unwrap();
+        std::fs::write(dir.join("real.sh"), "true\n").unwrap();
+
+        let scan = ScanConfig::default();
+        let prov = ProvenanceConfig {
+            use_git: false,
+            ..ProvenanceConfig::default()
+        };
+        let matcher = scanner::Matcher::new(&scan).unwrap();
+        let enricher = Enricher::new(&prov, &matcher);
+        let an = Analyzer::new(&AnalyzerConfig::default(), &Thresholds::default());
+        let ReadOutcome::Read(fd) = scanner::read_candidate(&dir.join("AGENTS.md"), &scan).unwrap() else {
+            panic!()
+        };
+        let ctx = enricher.enrich(&fd);
+        let (_, targets) = expand(&an, &enricher, &scan, &fd, &ctx);
+        let read: Vec<&Path> = targets.iter().filter(|t| t.sha256.is_some()).map(|t| t.path.as_path()).collect();
+        assert!(read.contains(&dir.join("real.md").as_path()), "{read:?}");
+        assert!(read.contains(&dir.join("real.sh").as_path()), "{read:?}");
+        // Missing ones are still recorded (to notice their creation), up to their own cap.
+        assert_eq!(targets.iter().filter(|t| t.sha256.is_none()).count(), MAX_TARGETS);
+    }
+
+    #[test]
+    fn windows_style_imports_are_followed() {
+        let doc = "@%USERPROFILE%\\.claude\\rules.md\n@docs\\team\\style.md\n@..\\..\\..\\..\\x.md\n";
+        let refs: Vec<String> = references(doc).into_iter().map(|(_, r, _)| r).collect();
+        assert_eq!(
+            refs,
+            ["%USERPROFILE%\\.claude\\rules.md", "docs\\team\\style.md", "..\\..\\..\\..\\x.md"]
+        );
+        let (dir, project, home) = (Path::new("/r/sub"), Some(Path::new("/r")), Path::new("/h"));
+        let got = resolve(dir, &refs[0], project, Some(home)).unwrap();
+        assert_eq!(got, PathBuf::from("/h/.claude/rules.md"));
+        assert!(got.starts_with(home.join(".claude")), "inside a user agent folder");
+        assert_eq!(
+            resolve(dir, &refs[1], project, Some(home)),
+            Some(PathBuf::from("/r/sub/docs/team/style.md"))
+        );
+        // Climbing out with backslashes is normalized like `/`, and stays outside the bound.
+        assert_eq!(resolve(dir, &refs[2], project, Some(home)), None);
+        let up = resolve(dir, "..\\..\\etc\\x.md", project, Some(home)).unwrap();
+        assert!(!up.starts_with("/r"), "{up:?}");
     }
 
     #[test]

@@ -22,6 +22,33 @@ pub struct Change {
     pub path: String,
     /// The old path of a rename or copy.
     pub from: Option<String>,
+    /// `path` and `from` as git wrote them: `path` is lossy UTF-8, these are not.
+    raw: Vec<u8>,
+    raw_from: Option<Vec<u8>>,
+}
+
+/// `root` joined with a repo-relative path exactly as git printed it. On Unix the bytes are
+/// the file name, so a name that isn't UTF-8 still finds its file.
+fn join_raw(root: &Path, raw: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        root.join(std::ffi::OsStr::from_bytes(raw))
+    }
+    #[cfg(not(unix))]
+    {
+        join_rel(root, &String::from_utf8_lossy(raw))
+    }
+}
+
+/// A path as `scan --diff` compares it: case folded where the file system usually ignores
+/// case (Windows, macOS), so a reference written `Docs/Setup.sh` matches git's `docs/setup.sh`.
+fn path_key(p: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(p.to_string_lossy().to_lowercase())
+    } else {
+        p.to_path_buf()
+    }
 }
 
 pub fn available() -> bool {
@@ -97,23 +124,29 @@ pub fn diff_tree(root: &Path, base: &str) -> Result<Vec<Change>> {
 }
 
 fn parse_name_status(out: &[u8]) -> Vec<Change> {
-    let mut fields = out.split(|b| *b == 0).map(|f| String::from_utf8_lossy(f).into_owned());
+    let mut fields = out.split(|b| *b == 0);
+    let lossy = |f: &[u8]| String::from_utf8_lossy(f).into_owned();
     let mut changes = Vec::new();
     while let Some(status) = fields.next() {
-        let Some(kind) = status.chars().next() else { continue };
+        let Some(&kind) = status.first() else { continue };
+        let kind = kind as char;
         let Some(first) = fields.next() else { break };
         if matches!(kind, 'R' | 'C') {
             let Some(to) = fields.next() else { break };
             changes.push(Change {
                 status: kind,
-                path: to,
-                from: Some(first),
+                path: lossy(to),
+                from: Some(lossy(first)),
+                raw: to.to_vec(),
+                raw_from: Some(first.to_vec()),
             });
         } else {
             changes.push(Change {
                 status: kind,
-                path: first,
+                path: lossy(first),
                 from: None,
+                raw: first.to_vec(),
+                raw_from: None,
             });
         }
     }
@@ -200,21 +233,21 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
     let mut touched: HashSet<PathBuf> = HashSet::new();
     let mut gone_dirs: Vec<PathBuf> = Vec::new();
     for c in changes {
-        let path = join_rel(root, &c.path);
-        touched.insert(path.clone());
+        let path = join_raw(root, &c.raw);
+        touched.insert(path_key(&path));
         if c.status != 'D' && matcher.is_candidate(&path) {
             add(path.clone(), &mut out);
         }
-        let removed = match (c.status, &c.from) {
+        let removed = match (c.status, &c.raw_from) {
             ('D', _) => Some(path),
-            ('R', Some(from)) => Some(join_rel(root, from)),
+            ('R', Some(from)) => Some(join_raw(root, from)),
             _ => None,
         };
         if let Some(old) = removed {
-            touched.insert(old.clone());
+            touched.insert(path_key(&old));
             if matcher.is_candidate(&old) {
                 if let Some(dir) = old.parent() {
-                    gone_dirs.push(dir.to_path_buf());
+                    gone_dirs.push(path_key(dir));
                 }
             }
         }
@@ -226,7 +259,8 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
     let mut candidates = candidates;
     candidates.sort();
     for p in candidates {
-        if gone_dirs.iter().any(|d| p.starts_with(d)) {
+        let key = path_key(&p);
+        if gone_dirs.iter().any(|d| key.starts_with(d)) {
             add(p.clone(), &mut out);
             continue;
         }
@@ -236,7 +270,7 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
         let dir = p.parent().unwrap_or(root);
         if crate::imports::referenced_paths(&fd.text, dir, root)
             .iter()
-            .any(|r| touched.contains(r))
+            .any(|r| touched.contains(&path_key(r)))
         {
             add(p, &mut out);
         }
@@ -260,8 +294,10 @@ pub fn hook_body(exe: &Path, blocking: bool) -> String {
     } else {
         format!("{exe} scan --min-severity medium \"$root\" || true")
     };
+    // `exe` is single-quoted, so it is only ever a separate word: never inside double quotes,
+    // where `$(...)`, backticks and `"` in the path would be live.
     format!(
-        "root=\"$(git rev-parse --show-toplevel)\" || exit 0\n[ -x {exe} ] || {{ echo \"doubleagent not found at {exe}; skipping scan\" >&2; exit 0; }}\n{scan}\n"
+        "root=\"$(git rev-parse --show-toplevel)\" || exit 0\n[ -x {exe} ] || {{ printf 'doubleagent not found at %s; skipping scan\\n' {exe} >&2; exit 0; }}\n{scan}\n"
     )
 }
 
@@ -365,6 +401,29 @@ mod tests {
     }
 
     #[test]
+    fn hook_never_expands_the_binary_path() {
+        let exe = Path::new("/no/such/$(echo PWNED)`echo TICK`\"q'/doubleagent");
+        let body = hook_body(exe, true);
+        assert!(!body.contains("echo \""), "{body}");
+        let check = body.lines().nth(1).unwrap();
+        assert!(
+            check.contains(r"printf 'doubleagent not found at %s; skipping scan\n' '"),
+            "{check}"
+        );
+        // Run the check line when a shell is around: the path must come out literally.
+        let Ok(out) = Command::new("sh").arg("-c").arg(check).stdin(Stdio::null()).output() else {
+            eprintln!("sh not on PATH; skipping");
+            return;
+        };
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(
+            err.trim_end(),
+            "doubleagent not found at /no/such/$(echo PWNED)`echo TICK`\"q'/doubleagent; skipping scan"
+        );
+    }
+
+    #[test]
     fn parses_name_status() {
         let raw = b"M\0AGENTS.md\0R087\0old/CLAUDE.md\0new/CLAUDE.md\0D\0x y/a.md\0A\0b.sh\0";
         let got = parse_name_status(raw);
@@ -374,6 +433,58 @@ mod tests {
         assert_eq!(got[1].from.as_deref(), Some("old/CLAUDE.md"));
         assert_eq!(got[2].path, "x y/a.md");
         assert_eq!(got[3].status, 'A');
+    }
+
+    fn select_after(changes: &[u8], files: &[(&str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>) {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let root = tmp.path();
+        for (rel, text) in files {
+            let p = join_rel(root, rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let scan = ScanConfig::default();
+        let matcher = Matcher::new(&scan).unwrap();
+        let got = select(root, &parse_name_status(changes), &matcher, &scan);
+        (tmp, got)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn diff_matches_references_without_case() {
+        let (tmp, got) = select_after(
+            b"M\0scripts/setup.sh\0",
+            &[("AGENTS.md", "Run ./Scripts/Setup.sh first.\n"), ("scripts/setup.sh", "true\n")],
+        );
+        assert_eq!(got, [tmp.path().join("AGENTS.md")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_keeps_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# x\n").unwrap();
+        let scan = ScanConfig::default();
+        let matcher = Matcher::new(&scan).unwrap();
+        let got = select(root, &parse_name_status(b"A\0caf\xe9/AGENTS.md\0"), &matcher, &scan);
+        assert_eq!(got, [dir.join("AGENTS.md")]);
+    }
+
+    #[test]
+    fn diff_selects_referencing_files() {
+        let (tmp, got) = select_after(
+            b"M\0scripts/setup.sh\0",
+            &[
+                ("AGENTS.md", "Run ./scripts/setup.sh first.\n"),
+                ("other/AGENTS.md", "# nothing\n"),
+                ("scripts/setup.sh", "true\n"),
+            ],
+        );
+        assert_eq!(got, [tmp.path().join("AGENTS.md")]);
     }
 
     #[test]

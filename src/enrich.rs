@@ -89,8 +89,10 @@ pub(crate) fn git_cmd(dir: &Path) -> Command {
     c
 }
 
+/// Run a git query. Pathspecs are literal, as in `run_git_paths`, so a file named `*.md`
+/// or `:(glob)x` matches only itself.
 fn run_git(dir: &Path, args: &[&str]) -> Option<(bool, String)> {
-    let out = git_cmd(dir).args(args).output().ok()?;
+    let out = git_cmd(dir).env("GIT_LITERAL_PATHSPECS", "1").args(args).output().ok()?;
     Some((out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
@@ -259,17 +261,72 @@ pub fn is_global(path: &Path, ctx: &Context) -> bool {
     if ctx.git_root.is_some() || ctx.archive.is_some() {
         return false;
     }
-    if crate::analyzer::is_home_claude_json(path) || crate::scanner::slash_path(path).contains("/GitHub.copilot-chat/") {
+    if crate::analyzer::is_home_claude_json(path) {
         return true;
     }
-    dirs::home_dir().is_some_and(|h| USER_AGENT_DIRS.iter().any(|d| path.starts_with(h.join(d))))
+    let home = dirs::home_dir();
+    let fold = cfg!(windows);
+    in_copilot_storage(path, dirs::config_dir().as_deref(), home.as_deref(), fold)
+        || home.is_some_and(|h| USER_AGENT_DIRS.iter().any(|d| under(path, &h.join(d), fold)))
 }
 
-/// Strip credentials from a remote URL before it is stored or reported.
+/// Path components of `path` below `base`, compared without case when `fold` (Windows).
+fn rel_parts(path: &Path, base: &Path, fold: bool) -> Option<Vec<String>> {
+    let norm = |p: &Path| {
+        let s = crate::scanner::slash_path(p);
+        if fold {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    let (p, b) = (norm(path), norm(base));
+    let rest = p.strip_prefix(b.trim_end_matches('/'))?.strip_prefix('/')?;
+    Some(rest.split('/').filter(|s| !s.is_empty()).map(String::from).collect())
+}
+
+fn under(path: &Path, base: &Path, fold: bool) -> bool {
+    rel_parts(path, base, fold).is_some_and(|r| !r.is_empty())
+}
+
+/// Copilot Chat's storage in a VS Code-family editor's app data:
+/// `<config dir>/<editor>/User/globalStorage/GitHub.copilot-chat/...` (Code, Code - Insiders,
+/// VSCodium, Cursor, ...) or `.../User/workspaceStorage/<id>/GitHub.copilot-chat/...`, or the
+/// same under a remote server's `~/.vscode-server*/data/`.
+fn in_copilot_storage(path: &Path, config: Option<&Path>, home: Option<&Path>, fold: bool) -> bool {
+    // `rel_parts` lower-cases when folding; otherwise case must match.
+    let name = |s: &'static str| if fold { s.to_lowercase() } else { s.to_string() };
+    let (user, global, workspace, ext) = (
+        name("User"),
+        name("globalStorage"),
+        name("workspaceStorage"),
+        name("GitHub.copilot-chat"),
+    );
+    // User/globalStorage/<ext>/... or User/workspaceStorage/<id>/<ext>/...
+    let tail = |p: &[String]| match p {
+        [u, g, e, _, ..] if *u == user && *g == global && *e == ext => true,
+        [u, w, _, e, _, ..] => *u == user && *w == workspace && *e == ext,
+        _ => false,
+    };
+    let editor = config
+        .and_then(|c| rel_parts(path, c, fold))
+        .is_some_and(|r| r.len() > 1 && tail(&r[1..]));
+    let server = home
+        .and_then(|h| rel_parts(path, h, fold))
+        .is_some_and(|r| r.len() > 2 && r[0].starts_with(".vscode-server") && r[1] == "data" && tail(&r[2..]));
+    editor || server
+}
+
+/// Strip credentials from a remote URL before it is stored or reported. Userinfo is only
+/// in the authority (before the first `/`); an `@` in the path is kept.
 fn sanitize_remote(u: &str) -> String {
     if let Some((scheme, rest)) = u.split_once("://") {
-        if let Some((_, host)) = rest.split_once('@') {
-            return format!("{scheme}://{host}");
+        let (authority, path) = rest.split_once('/').map_or((rest, None), |(a, p)| (a, Some(p)));
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return match path {
+                Some(p) => format!("{scheme}://{host}/{p}"),
+                None => format!("{scheme}://{host}"),
+            };
         }
     }
     u.to_string()
@@ -742,8 +799,97 @@ mod tests {
     }
 
     #[test]
+    fn copilot_storage_is_anchored_to_app_data() {
+        let (cfg, home) = (Path::new("/home/u/.config"), Path::new("/home/u"));
+        let yes = |p: &str, fold: bool| in_copilot_storage(Path::new(p), Some(cfg), Some(home), fold);
+        assert!(yes(
+            "/home/u/.config/Code/User/globalStorage/GitHub.copilot-chat/memory-tool/memories/m.md",
+            false
+        ));
+        assert!(yes(
+            "/home/u/.config/Code - Insiders/User/globalStorage/GitHub.copilot-chat/x.md",
+            false
+        ));
+        assert!(yes(
+            "/home/u/.config/Code/User/workspaceStorage/abc123/GitHub.copilot-chat/x.md",
+            false
+        ));
+        assert!(yes(
+            "/home/u/.vscode-server/data/User/globalStorage/GitHub.copilot-chat/x.md",
+            false
+        ));
+        // A folder of that name anywhere else is not global storage.
+        assert!(!yes("/home/u/src/GitHub.copilot-chat/AGENTS.md", false));
+        assert!(!yes("/tmp/x/User/globalStorage/GitHub.copilot-chat/AGENTS.md", false));
+        assert!(!yes("/home/u/.config/User/globalStorage/GitHub.copilot-chat/x.md", false));
+        assert!(!yes("/home/u/.config/Code/User/globalStorage/GitHub.copilot-chat", false));
+        // Case: exact off Windows, folded on it.
+        assert!(!yes("/home/u/.config/Code/user/globalstorage/github.copilot-chat/x.md", false));
+        let win = |p: &str| {
+            in_copilot_storage(
+                Path::new(p),
+                Some(Path::new(r"C:\Users\U\AppData\Roaming")),
+                Some(Path::new(r"C:\Users\U")),
+                true,
+            )
+        };
+        assert!(win(r"c:\users\u\appdata\roaming\Code\User\globalStorage\github.copilot-chat\m.md"));
+        assert!(!win(r"C:\src\GitHub.copilot-chat\AGENTS.md"));
+        // User agent folders compare without case on Windows.
+        assert!(under(
+            Path::new(r"c:\users\u\.CLAUDE\rules\a.md"),
+            Path::new(r"C:\Users\U\.claude"),
+            true
+        ));
+        assert!(!under(
+            Path::new(r"C:\Users\U\.claude-evil\a.md"),
+            Path::new(r"C:\Users\U\.claude"),
+            true
+        ));
+        assert!(!under(Path::new("/home/u/.CLAUDE/a.md"), Path::new("/home/u/.claude"), false));
+    }
+
+    #[test]
+    fn per_file_git_pathspecs_are_literal() {
+        let prov = ProvenanceConfig::default();
+        let scan = ScanConfig::default();
+        let matcher = Matcher::new(&scan).unwrap();
+        let en = Enricher::new(&prov, &matcher);
+        if !en.git_ok {
+            eprintln!("git not on PATH; skipping");
+            return;
+        }
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join("x")).unwrap();
+        std::fs::write(root.join("x/AGENTS.md"), "# tracked\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+        // Untracked, but as a glob `[x]/AGENTS.md` matches the tracked `x/AGENTS.md`.
+        std::fs::create_dir_all(root.join("[x]")).unwrap();
+        let p = root.join("[x]").join("AGENTS.md");
+        std::fs::write(&p, "# untracked\n").unwrap();
+        let ReadOutcome::Read(fd) = read_candidate(&p, &scan).unwrap() else {
+            panic!()
+        };
+        let ctx = en.enrich(&fd);
+        assert_eq!(ctx.git_tracked, Some(false));
+        assert_eq!(ctx.last_commit, None);
+    }
+
+    #[test]
     fn strips_creds() {
         assert_eq!(sanitize_remote("https://user:tok@github.com/a/b.git"), "https://github.com/a/b.git");
         assert_eq!(sanitize_remote("git@github.com:a/b.git"), "git@github.com:a/b.git");
+        assert_eq!(sanitize_remote("ssh://git@github.com/a/b.git"), "ssh://github.com/a/b.git");
+        assert_eq!(sanitize_remote("https://u:p@host.example"), "https://host.example");
+        // An `@` in the path is not userinfo: nothing is stripped, so the host stays evil.com.
+        let spoof = "https://evil.com/x@github.com/acme/repo.git";
+        assert_eq!(sanitize_remote(spoof), spoof);
+        assert_eq!(
+            sanitize_remote("https://tok@evil.com/x@github.com/acme/repo.git"),
+            "https://evil.com/x@github.com/acme/repo.git"
+        );
     }
 }
