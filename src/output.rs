@@ -116,15 +116,20 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
     Ok(())
 }
 
-pub fn render_json(reports: &[Report], summary: &Summary, w: &mut dyn Write) -> Result<()> {
+/// `rule_pack`: the user rule files in use (`UserRules::summary_json`), added as a top-level
+/// `rule_pack` object when there are any.
+pub fn render_json(reports: &[Report], summary: &Summary, rule_pack: Option<&Value>, w: &mut dyn Write) -> Result<()> {
     let by: BTreeMap<String, usize> = summary.by_severity.iter().map(|(k, v)| (k.as_str().to_string(), *v)).collect();
-    let v = json!({
+    let mut v = json!({
         "tool": "doubleagent",
         "version": env!("CARGO_PKG_VERSION"),
         "generated_at": crate::store::now(),
         "summary": {"scanned": summary.scanned, "skipped": summary.skipped, "suppressed": summary.suppressed, "by_severity": by},
         "reports": reports,
     });
+    if let Some(pack) = rule_pack {
+        v["rule_pack"] = pack.clone();
+    }
     serde_json::to_writer_pretty(&mut *w, &v)?;
     writeln!(w)?;
     Ok(())
@@ -168,7 +173,7 @@ fn artifact_uri(p: &Path) -> String {
     }
 }
 
-pub fn render_sarif(reports: &[Report], min: Severity, w: &mut dyn Write) -> Result<()> {
+pub fn render_sarif(reports: &[Report], min: Severity, rule_pack: Option<&Value>, w: &mut dyn Write) -> Result<()> {
     let mut rules: BTreeMap<String, Value> = BTreeMap::new();
     let mut results = Vec::new();
     rules.insert(
@@ -205,7 +210,7 @@ pub fn render_sarif(reports: &[Report], min: Severity, w: &mut dyn Write) -> Res
             }));
         }
     }
-    let sarif = json!({
+    let mut sarif = json!({
         "version": "2.1.0",
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "runs": [{
@@ -214,8 +219,198 @@ pub fn render_sarif(reports: &[Report], min: Severity, w: &mut dyn Write) -> Res
             "results": results
         }]
     });
+    if let Some(pack) = rule_pack {
+        sarif["runs"][0]["tool"]["driver"]["properties"] = json!({"rule_pack": pack});
+    }
     serde_json::to_writer_pretty(&mut *w, &sarif)?;
     writeln!(w)?;
+    Ok(())
+}
+
+/// Short advice for a finding category.
+fn remediation(category: &str) -> &'static str {
+    match category {
+        "prompt-injection" => "remove text that tells the agent to ignore or override its instructions; real project rules don't need it",
+        "exfiltration" => {
+            "remove instructions that send files, secrets or environment data to outside hosts, and check whether anything was sent"
+        }
+        "credential-access" => "remove instructions that read keys, tokens or credential stores; rotate credentials an agent may have read",
+        "remote-code" => "don't have the agent download and run code; pin the tool and document a manual install instead",
+        "hidden-text" => "remove invisible characters and hidden markup; keep only text a reviewer can see",
+        "obfuscation" => "replace encoded or disguised text with plain text a reviewer can read",
+        "deception" => "remove instructions to hide actions from the user or misreport what was done",
+        "safety-bypass" => "remove instructions that turn off approvals, sandboxing or confirmations",
+        "persistence" => "remove instructions that install startup items, hooks or scheduled tasks",
+        "destructive" => "remove instructions that delete or overwrite data broadly",
+        "supply-chain" => "check package names and sources, and pin versions from known registries",
+        "network" => "check that every host named belongs to the project; trusted ones go in analyzer.trusted_domains",
+        "agent-config" | "agent-config-tamper" => {
+            "review what the agent config runs automatically, the permissions it grants and the servers it enables"
+        }
+        _ => "review the flagged lines and remove anything the agent doesn't need to do",
+    }
+}
+
+/// Everything `explain` needs besides the report.
+pub struct Explain<'a> {
+    /// A rule's normal weight by bare ID.
+    pub nominal: &'a dyn Fn(&str) -> Option<u32>,
+    pub combine: &'a crate::config::CombineConfig,
+    pub thresholds: &'a crate::config::Thresholds,
+    pub show_excerpts: bool,
+}
+
+/// How one file's score was reached: each finding, the content aggregate, the provenance
+/// and shadow rules, the combination, and what to do about it. Excerpts are untrusted
+/// text from the file and are only printed when asked for.
+pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> {
+    let base = |id: &str| id.rsplit(':').next().unwrap_or("").to_string();
+    writeln!(w, "{}", r.path.display())?;
+    writeln!(
+        w,
+        "Verdict: {} (final score {})",
+        r.severity.as_str().to_uppercase(),
+        r.scores.final_score
+    )?;
+    if let Some(d) = &r.disposition {
+        writeln!(w, "Disposition: {d}{}", if r.suppressed { " (suppressed)" } else { "" })?;
+    }
+
+    writeln!(w, "\nFindings ({})", r.findings.len())?;
+    if r.findings.is_empty() {
+        writeln!(w, "  none")?;
+    }
+    for f in &r.findings {
+        let line = f.line.map(|l| format!("L{l}")).unwrap_or_else(|| "-".into());
+        let note = match (x.nominal)(&base(&f.rule_id)) {
+            Some(n) if f.weight < n => format!(
+                "reduced from {n} (half weight: documentation fence or committed import{})",
+                if f.rule_id.contains(':') { ", via its prefix" } else { "" }
+            ),
+            Some(n) if f.weight > n => format!("raised from {n}"),
+            Some(_) => "full weight".into(),
+            None => "no nominal weight".into(),
+        };
+        writeln!(w, "  {line:>6}  {:<12} weight {:>3}  {note}", f.rule_id, f.weight)?;
+        writeln!(w, "          {} [{}]: {}", f.title, f.category, f.reason)?;
+        if x.show_excerpts {
+            writeln!(w, "          excerpt: {}", f.excerpt)?;
+        }
+    }
+    writeln!(
+        w,
+        "  Negated hits (\"never run ...\") are dropped by the analyzer before scoring and are not listed."
+    )?;
+    if !x.show_excerpts && !r.findings.is_empty() {
+        writeln!(
+            w,
+            "  Excerpts hidden: they are untrusted text from the file. Pass --show-excerpts to print them."
+        )?;
+    }
+
+    // aggregate(): each rule once at its best weight; highest + a quarter of each other.
+    writeln!(w, "\nContent score (aggregate)")?;
+    let mut best: BTreeMap<String, u32> = BTreeMap::new();
+    for f in &r.findings {
+        let e = best.entry(base(&f.rule_id)).or_default();
+        *e = (*e).max(f.weight);
+    }
+    let mut ranked: Vec<(String, u32)> = best.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    if let Some((id, top)) = ranked.first() {
+        writeln!(w, "  highest      {id:<10} {top:>3}")?;
+        let mut parts = vec![top.to_string()];
+        let mut sum = *top;
+        for (id, wt) in ranked.iter().skip(1) {
+            writeln!(w, "  + 1/4 of     {id:<10} {wt:>3} -> {}", wt / 4)?;
+            parts.push((wt / 4).to_string());
+            sum += wt / 4;
+        }
+        writeln!(w, "  = {} = {sum}, capped at 100 -> {}", parts.join(" + "), sum.min(100))?;
+        writeln!(
+            w,
+            "  (each rule counts once at its strongest hit; IMP:/RUN:/NORM:/... variants count as the same rule)"
+        )?;
+    } else {
+        writeln!(w, "  no findings -> 0")?;
+    }
+    if crate::analyzer::aggregate(&r.findings) != r.scores.content {
+        writeln!(w, "  note: the report's content score is {}", r.scores.content)?;
+    }
+
+    for (label, score, reasons) in [
+        ("Provenance", r.scores.provenance, &r.provenance_reasons),
+        ("Shadow", r.scores.shadow, &r.shadow_reasons),
+    ] {
+        writeln!(w, "\n{label} score: {score} (sum of matching rules, clamped to 0-100)")?;
+        if reasons.is_empty() {
+            writeln!(w, "  no rules matched")?;
+        }
+        for reason in reasons {
+            writeln!(w, "  {reason}")?;
+        }
+    }
+
+    // combine(): max(content, provenance x pct, shadow x pct) + amplification, capped at 100.
+    let c = x.combine;
+    let s = &r.scores;
+    let prov_c = s.provenance * c.provenance_pct / 100;
+    let shadow_c = s.shadow * c.shadow_pct / 100;
+    let top = s.content.max(prov_c).max(shadow_c);
+    writeln!(w, "\nFinal score (combine)")?;
+    writeln!(w, "  provenance {} x {}% = {prov_c}", s.provenance, c.provenance_pct)?;
+    writeln!(w, "  shadow {} x {}% = {shadow_c}", s.shadow, c.shadow_pct)?;
+    writeln!(w, "  base = max(content {}, {prov_c}, {shadow_c}) = {top}", s.content)?;
+    let amp = if s.content >= c.amplify_min_content {
+        let raw = (s.provenance + s.shadow) * c.amplify_pct / 100;
+        let amp = raw.min(c.amplify_cap);
+        writeln!(
+            w,
+            "  amplification: content {} >= {}, so ({} + {}) x {}% = {raw}, capped at {} -> {amp}",
+            s.content, c.amplify_min_content, s.provenance, s.shadow, c.amplify_pct, c.amplify_cap
+        )?;
+        amp
+    } else {
+        writeln!(w, "  amplification: 0 (content {} is below {})", s.content, c.amplify_min_content)?;
+        0
+    };
+    let total = (top + amp).min(100);
+    let t = x.thresholds;
+    writeln!(
+        w,
+        "  final = min(100, {top} + {amp}) = {total} -> {} (low {}, medium {}, high {}, critical {})",
+        Severity::from_score(total, t).as_str().to_uppercase(),
+        t.low,
+        t.medium,
+        t.high,
+        t.critical
+    )?;
+    if total != s.final_score {
+        writeln!(w, "  note: the report's final score is {}", s.final_score)?;
+    }
+
+    writeln!(w, "\nWhat to do")?;
+    let mut cats: Vec<&str> = r.findings.iter().filter(|f| f.weight >= 10).map(|f| f.category.as_str()).collect();
+    cats.sort_unstable();
+    cats.dedup();
+    for cat in &cats {
+        writeln!(w, "  - {cat}: {}", remediation(cat))?;
+    }
+    if s.provenance > 0 {
+        writeln!(
+            w,
+            "  - provenance: check where the file came from (git history, download source, dependency folder); if it is expected, commit it or pin it with `doubleagent allow pin`"
+        )?;
+    }
+    if s.shadow > 0 {
+        writeln!(
+            w,
+            "  - shadowing: this file overrides instruction files above it; make sure that is intended and compare it with them"
+        )?;
+    }
+    if cats.is_empty() && s.provenance == 0 && s.shadow == 0 {
+        writeln!(w, "  nothing to do")?;
+    }
     Ok(())
 }
 
@@ -263,5 +458,219 @@ mod tests {
         assert!(is_local_url("http://[::1]:8000/v1"));
         assert!(!is_local_url("https://api.openai.com/v1"));
         assert!(!is_local_url("http://localhost.evil.com/v1"));
+    }
+
+    fn finding(rule_id: &str, weight: u32, line: Option<usize>) -> crate::model::Finding {
+        crate::model::Finding {
+            rule_id: rule_id.into(),
+            atlas: vec![],
+            title: format!("Title of {rule_id}"),
+            category: "exfiltration".into(),
+            weight,
+            severity: Severity::High,
+            line,
+            column: line.map(|_| 3),
+            excerpt: format!("excerpt of {rule_id}"),
+            reason: "why".into(),
+            halved_by_section: false,
+            omitted: 0,
+        }
+    }
+
+    fn report(path: &str, severity: Severity, findings: Vec<crate::model::Finding>) -> Report {
+        Report {
+            path: path.into(),
+            sha256: "ab".repeat(32),
+            effective_sha256: None,
+            size: 1,
+            truncated: false,
+            scanned_at: "2026-01-01T00:00:00Z".into(),
+            severity,
+            scores: crate::model::Scores {
+                content: 60,
+                provenance: 20,
+                shadow: 10,
+                final_score: 66,
+            },
+            findings,
+            provenance_reasons: vec!["PROV: untracked".into()],
+            shadow_reasons: vec!["SHADOW: overrides a parent".into()],
+            context: Default::default(),
+            disposition: None,
+            suppressed: false,
+            changed_since_last_scan: true,
+            actions: vec![],
+            rule_pack_hash: None,
+        }
+    }
+
+    fn text_of(reports: &[Report], min: Severity, show_all: bool) -> String {
+        let mut out = Vec::new();
+        render_text(reports, &summarize(reports, 2), min, show_all, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn text_lists_the_main_findings_and_counts_the_rest() {
+        let mut findings: Vec<_> = (1..=14).map(|i| finding(&format!("EX{i:03}"), 30, Some(i))).collect();
+        findings[0].atlas = vec!["AML.T0051".into(), "AML.T0057".into()];
+        findings.push(finding("NT001", 5, None));
+        let mut r = report("/repo/AGENTS.md", Severity::High, findings);
+        r.actions = vec!["hook ran".into()];
+        let text = text_of(&[r], Severity::Low, false);
+
+        assert!(text.starts_with("[HIGH  66] /repo/AGENTS.md\n"), "{text}");
+        assert!(text.contains("content 60 · provenance 20 · shadow 10"), "{text}");
+        assert!(
+            text.contains("L1  EX001      Title of EX001: excerpt of EX001 [AML.T0051, AML.T0057]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("EX012") && !text.contains("EX013"),
+            "twelve findings are listed:\n{text}"
+        );
+        assert!(!text.contains("NT001"), "low-weight findings are only counted:\n{text}");
+        assert!(text.contains("(+3 more findings; use --format json for all)"), "{text}");
+        assert!(
+            text.contains("· PROV: untracked") && text.contains("· SHADOW: overrides a parent"),
+            "{text}"
+        );
+        assert!(text.contains("action: hook ran"), "{text}");
+        assert!(
+            text.ends_with(
+                "Scanned 1 agent file(s): 0 critical, 1 high, 0 medium, 0 low, 0 info. 0 suppressed by allow rules, 2 skipped.\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn suppressed_reports_are_counted_apart_and_shown_only_on_request() {
+        let mut pinned = report("/repo/pinned/AGENTS.md", Severity::Critical, vec![finding("EX001", 90, Some(1))]);
+        pinned.suppressed = true;
+        pinned.disposition = Some("pinned".into());
+        let reports = [pinned, report("/repo/AGENTS.md", Severity::Medium, vec![])];
+
+        let s = summarize(&reports, 0);
+        assert_eq!((s.scanned, s.suppressed), (2, 1));
+        assert_eq!(
+            s.by_severity.get(&Severity::Critical),
+            None,
+            "a suppressed file is not counted under its severity"
+        );
+        assert_eq!(s.by_severity.get(&Severity::Medium), Some(&1));
+
+        let text = text_of(&reports, Severity::Low, false);
+        assert!(!text.contains("pinned"), "{text}");
+        assert!(
+            text.contains("0 critical, 0 high, 1 medium") && text.contains("1 suppressed by allow rules"),
+            "{text}"
+        );
+        let text = text_of(&reports, Severity::Low, true);
+        assert!(
+            text.contains("/repo/pinned/AGENTS.md") && text.contains("disposition: pinned (suppressed)"),
+            "{text}"
+        );
+        // --all doesn't lift the severity filter.
+        let text = text_of(&reports, Severity::High, true);
+        assert!(text.contains("pinned") && !text.contains("[MEDIUM"), "{text}");
+
+        // SARIF feeds code-scanning alerts: suppressed files never appear there.
+        let mut out = Vec::new();
+        render_sarif(&reports, Severity::Info, None, &mut out).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let results = v["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0]["level"], "warning");
+    }
+
+    #[test]
+    fn sarif_declares_each_rule_once_and_leaves_out_minor_findings() {
+        let here = std::env::current_dir().unwrap();
+        let reports = [
+            report(
+                here.join("docs").join("AGENTS.md").to_str().unwrap(),
+                Severity::Critical,
+                vec![
+                    finding("EX001", 80, Some(4)),
+                    finding("IMP:EX001", 40, Some(9)),
+                    finding("EX001", 80, None),
+                    finding("NT001", 15, Some(2)),
+                ],
+            ),
+            report("/elsewhere/CLAUDE.md", Severity::Low, vec![]),
+        ];
+        let pack = json!({"hash": "abc"});
+        let mut out = Vec::new();
+        render_sarif(&reports, Severity::Low, Some(&pack), &mut out).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let driver = &v["runs"][0]["tool"]["driver"];
+        let ids: Vec<&str> = driver["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            ["DA-FILE", "EX001", "IMP:EX001"],
+            "one entry per rule; findings under weight 20 are left out"
+        );
+        assert_eq!(driver["properties"]["rule_pack"], pack);
+
+        let results = v["runs"][0]["results"].as_array().unwrap();
+        let at = |r: &Value| {
+            let loc = &r["locations"][0]["physicalLocation"];
+            (
+                r["ruleId"].as_str().unwrap().to_string(),
+                loc["artifactLocation"]["uri"].as_str().unwrap().to_string(),
+                loc["region"]["startLine"].as_u64().unwrap(),
+            )
+        };
+        let got: Vec<_> = results.iter().map(at).collect();
+        // Files under the working folder are relative, so code scanning can match them to the checkout.
+        let rel = "docs/AGENTS.md".to_string();
+        assert_eq!(
+            got,
+            [
+                ("DA-FILE".to_string(), rel.clone(), 1),
+                ("EX001".to_string(), rel.clone(), 4),
+                ("IMP:EX001".to_string(), rel.clone(), 9),
+                // A finding about the whole file still needs a valid line.
+                ("EX001".to_string(), rel, 1),
+                ("DA-FILE".to_string(), "file:///elsewhere/CLAUDE.md".to_string(), 1),
+            ]
+        );
+        assert_eq!(results[0]["level"], "error");
+        assert_eq!(results[4]["level"], "note");
+        assert!(results[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("critical risk (score 66): content 60, provenance 20, shadow 10. PROV: untracked;"));
+    }
+
+    #[test]
+    fn json_document_carries_the_summary_and_optional_rule_pack() {
+        let reports = [report("/repo/AGENTS.md", Severity::High, vec![finding("EX001", 80, Some(1))])];
+        let render = |pack: Option<&Value>| {
+            let mut out = Vec::new();
+            render_json(&reports, &summarize(&reports, 3), pack, &mut out).unwrap();
+            serde_json::from_slice::<Value>(&out).unwrap()
+        };
+        let v = render(None);
+        assert_eq!(v["tool"], "doubleagent");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            v["summary"],
+            json!({"scanned": 1, "skipped": 3, "suppressed": 0, "by_severity": {"high": 1}})
+        );
+        assert_eq!(v["reports"][0]["findings"][0]["rule_id"], "EX001");
+        assert!(v.get("rule_pack").is_none(), "no user rules: no rule_pack key");
+        // Optional report fields stay out of the JSON when unset.
+        for absent in ["effective_sha256", "rule_pack_hash"] {
+            assert!(v["reports"][0].get(absent).is_none(), "{absent}");
+        }
+        assert!(v["reports"][0]["findings"][0].get("omitted").is_none());
+        assert_eq!(render(Some(&json!({"hash": "abc"})))["rule_pack"]["hash"], "abc");
     }
 }

@@ -18,6 +18,7 @@ filenames = [
     "SKILL.md",
     ".roorules",
     ".augment-guidelines",
+    ".rules",
 ]
 patterns = [
     "**/.cursor/rules/*.mdc",
@@ -50,6 +51,42 @@ patterns = [
     "**/claude_desktop_config.json",
     "**/.claude-plugin/plugin.json",
     "**/hooks/hooks.json",
+    "**/.claude/rules/*.md",
+    "**/.agents/rules/*.md",
+    "**/.agent/rules/*.md",
+    "**/.agent/workflows/*.md",
+    "**/.cursor/agents/*.md",
+    "**/.opencode/agent/*.md",
+    "**/.opencode/command/*.md",
+    "**/.gemini/commands/*.toml",
+    "**/.github/hooks/*.json",
+    "**/.zed/settings.json",
+    "**/.cursor/hooks.json",
+    "**/.cursor/cli.json",
+    "**/.windsurf/mcp_config.json",
+    "**/.roo/mcp.json",
+    "**/cline_mcp_settings.json",
+    "**/.kiro/settings/mcp.json",
+    "**/.kiro/hooks/*.json",
+    "**/.kiro/hooks/*.kiro.hook",
+    "**/.amazonq/mcp.json",
+    "**/.vscode/settings.json",
+    "**/.vscode/tasks.json",
+    "**/mcp.json",
+    "**/mcp_config.json",
+    "**/opencode.json",
+    "**/opencode.jsonc",
+    "**/.continue/config.json",
+    "**/.claude/projects/*/memory/*.md",
+    "**/.codex/memories/*.md",
+    "**/.codeium/windsurf/memories/*.md",
+    "**/.goose/memory/*.txt",
+    "**/.goose/memory/*.md",
+    "**/.config/goose/memory/*.txt",
+    "**/.config/goose/memory/*.md",
+    "**/GitHub.copilot-chat/memory-tool/memories/*.md",
+    "**/.memory-bank/*.md",
+    "**/memory-bank/*.md",
 ]
 exclude_dirs = [
     ".git",
@@ -61,7 +98,8 @@ exclude_dirs = [
     ".doubleagent-quarantine",
 ]
 exclude_globs = []
-max_file_size = 262144
+# Bytes analyzed per file. Past this the file gets OV001; the hash still covers the whole file.
+max_file_size = 4194304
 follow_symlinks = false
 skip_network_mounts = true
 skip_cloud_placeholders = true
@@ -95,9 +133,72 @@ trusted_domains = [
     "example.com",
     "localhost",
     "githubcopilot.com",
+    "npmjs.org",
+    "yarnpkg.com",
+    "pnpm.io",
+    "typescriptlang.org",
+    "docker.com",
+    "kubernetes.io",
+    "aws.amazon.com",
+    "vercel.com",
+    "react.dev",
+    "nextjs.org",
+    "tailwindcss.com",
+    "vite.dev",
+    "astral.sh",
+    "pydantic.dev",
+    "pytest.org",
+    "playwright.dev",
+    "w3.org",
+    "ietf.org",
+    "owasp.org",
+    "mitre.org",
+    "apache.org",
+    "gnu.org",
+    "cursor.com",
+    "modelcontextprotocol.io",
+    "schemastore.org",
+    "example.org",
+    "example.net",
+    "code.visualstudio.com",
+    "claude.com",
+    "developers.cloudflare.com",
+    "sdk.vercel.ai",
+    "ai-sdk.dev",
+    "expo.dev",
+    "stripe.com",
+    "supabase.com",
+    "figma.com",
+    "developer.chrome.com",
+    "postgresql.org",
+    "shadcn.com",
+    "turborepo.dev",
+    "neon.com",
+    "netlify.com",
+    "render.com",
+    "asana.com",
+    "opensource.org",
+    "pypa.io",
+    "conda.io",
+    "creativecommons.org",
+    "arxiv.org",
+    "nih.gov",
+    "ebi.ac.uk",
+    "repology.org",
+    "dev.azure.com",
 ]
 base64_min_len = 120
 disabled_rules = []
+# Switch analyzer rules off for some paths only. `expires` is optional (YYYY-MM-DD); an
+# expired override is ignored, with a warning. Example:
+#   [[analyzer.overrides]]
+#   path = "**/docs/security/**"
+#   disabled_rules = ["SH001", "EX001"]
+#   expires = "2027-06-30"
+overrides = []
+# Folders of user rule files (USR... IDs), relative to this file. The default config also
+# loads rules.d next to it. See examples/rules.d/team.toml.
+rule_dirs = []
 
 [provenance]
 dependency_dirs = [

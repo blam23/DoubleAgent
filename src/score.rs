@@ -57,6 +57,24 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         "rule IDs found now that the previous content's report didn't have (0 on first sight)",
     ),
     ("appended", Ty::Bool, "the change since the last scan only added text at the end"),
+    ("path", Ty::Str, "full path, with forward slashes"),
+    (
+        "is_global",
+        Ty::Bool,
+        "a user-level agent file outside any repository (~/.claude, ~/.codex, ~/.claude.json, memory, ...)",
+    ),
+    ("has_last_commit", Ty::Bool, "git reports a last commit for the file"),
+    ("last_commit_author", Ty::Str, "author of that commit, as `Name <email>`"),
+    (
+        "last_commit_age_hours",
+        Ty::Int,
+        "hours since that commit; -1 without one, so guard with has_last_commit",
+    ),
+    (
+        "truncated",
+        Ty::Bool,
+        "larger than scan.max_file_size; only the first part was analyzed",
+    ),
     ("file_name", Ty::Str, "file name, e.g. AGENTS.override.md"),
     (
         "is_agent_config",
@@ -92,6 +110,13 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
     ("content", Ty::Int, "static content score of this file"),
 ];
 
+/// Built-in scoring rules that describe a file's state rather than an adversary technique,
+/// so their `atlas` array is empty on purpose.
+pub const NO_TECHNIQUE: &[&str] = &[
+    "PROV002", "PROV003", "PROV004", "PROV005", "PROV006", "PROV007", "PROV008", "PROV009", "PROV010", "PROV011", "PROV012", "PROV013",
+    "PROV014", "PROV016", "PROV017", "PROV018", "PROV020", "SHAD001", "SHAD002", "SHAD005",
+];
+
 pub const FUNCTIONS: &[(&str, &str)] = &[
     (
         "finding(\"ID\", ...)",
@@ -112,7 +137,77 @@ pub struct ParentInfo {
 }
 
 /// What is known about one file when its provenance and shadow rules run.
+/// (author, age in hours) from `last_commit`, which is git's `%an <%ae> %cI %h`.
+fn parse_last_commit(s: &str) -> Option<(String, i64)> {
+    let mut parts = s.rsplitn(3, ' ');
+    let _hash = parts.next()?;
+    let date = parts.next()?;
+    let author = parts.next()?.to_string();
+    let when = chrono::DateTime::parse_from_rfc3339(date).ok()?;
+    let hours = (chrono::Utc::now() - when.with_timezone(&chrono::Utc)).num_hours().max(0);
+    Some((author, hours))
+}
+
+/// A remote or remote pattern as (host, path segments), lower-cased. Accepts
+/// `https://host/a/b(.git)`, `ssh://user@host:22/a/b`, `user@host:a/b` and `host/a/b`.
+/// None when it has no recognisable host.
+pub fn parse_remote(s: &str) -> Option<(String, Vec<String>)> {
+    let s = s.trim().to_ascii_lowercase();
+    let (host, path) = if let Some((_, rest)) = s.split_once("://") {
+        // Userinfo is only in the authority, which ends at `/`, `?` or `#` (RFC 3986): an
+        // `@` after any of them must not move the host.
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        let path = tail.strip_prefix('/').unwrap_or("");
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        (authority.split(':').next().unwrap_or("").to_string(), path.to_string())
+    } else if let Some((user_host, path)) = s.split_once(':').filter(|(h, _)| !h.contains('/')) {
+        (
+            user_host.rsplit_once('@').map_or(user_host, |(_, h)| h).to_string(),
+            path.to_string(),
+        )
+    } else {
+        let (h, p) = s.split_once('/').unwrap_or((&s, ""));
+        (h.to_string(), p.to_string())
+    };
+    let host_ok = !host.is_empty()
+        && (host.contains('.') || host == "localhost")
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+    if !host_ok {
+        return None;
+    }
+    let segs = path
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .split('/')
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect();
+    Some((host, segs))
+}
+
+/// Does `remote` fall under `pattern`? Same host and whole leading path segments, so
+/// `github.com/acme` matches neither `github.com/acme-evil` nor `evil.com/github.com/acme`.
+/// A pattern without a recognisable host is matched as a substring (see `remote_warnings`).
+pub fn remote_matches(remote: &str, pattern: &str) -> bool {
+    match (parse_remote(pattern), parse_remote(remote)) {
+        (Some((ph, ps)), Some((rh, rs))) => ph == rh && rs.len() >= ps.len() && rs.iter().zip(&ps).all(|(a, b)| a == b),
+        (None, _) => remote.to_ascii_lowercase().contains(&pattern.to_ascii_lowercase()),
+        (Some(_), None) => false,
+    }
+}
+
+/// Remote patterns that don't parse as `host[/path]`, and so still match as substrings.
+pub fn remote_warnings<'a>(patterns: impl IntoIterator<Item = &'a str>, what: &str) -> Vec<String> {
+    patterns
+        .into_iter()
+        .filter(|p| parse_remote(p).is_none())
+        .map(|p| format!("{what} \"{p}\" is not host[/path]; it matches any remote containing that text"))
+        .collect()
+}
+
 pub struct Subject<'a> {
+    pub path: &'a std::path::Path,
     pub ctx: &'a Context,
     pub cfg: &'a ProvenanceConfig,
     pub file_name: &'a str,
@@ -132,6 +227,8 @@ pub struct Subject<'a> {
     pub new_findings: u32,
     /// The change only added text at the end of the file.
     pub appended: bool,
+    /// Larger than the analysis cap: only the first part was analyzed.
+    pub truncated: bool,
 }
 
 pub struct Facts {
@@ -148,14 +245,21 @@ impl Facts {
         let from_internet = ctx.downloaded_from.is_some();
         let untrusted_location = ctx.dependency_dir.is_some() || untracked || dirty || from_internet || !in_git || ctx.archive.is_some();
         let remote_untrusted = match &ctx.git_remote {
-            Some(r) => !s.cfg.trusted_remotes.is_empty() && !s.cfg.trusted_remotes.iter().any(|t| r.contains(t.as_str())),
+            Some(r) => !s.cfg.trusted_remotes.is_empty() && !s.cfg.trusted_remotes.iter().any(|t| remote_matches(r, t)),
             None => false,
         };
         let is_override_file = s.file_name.to_lowercase().contains("override");
         let has_siblings = !ctx.siblings.is_empty();
         let trusted_parent = s.parents.iter().find(|p| p.trusted);
         let text = |v: Option<String>| Value::Str(v.unwrap_or_default());
+        let commit = ctx.last_commit.as_deref().and_then(parse_last_commit);
+        let is_global = crate::enrich::is_global(s.path, ctx);
         let values = BTreeMap::from([
+            ("path", Value::Str(s.path.to_string_lossy().replace('\\', "/"))),
+            ("is_global", Value::Bool(is_global)),
+            ("has_last_commit", Value::Bool(commit.is_some())),
+            ("last_commit_author", text(commit.as_ref().map(|c| c.0.clone()))),
+            ("last_commit_age_hours", Value::Int(commit.as_ref().map_or(-1, |c| c.1))),
             ("in_git", Value::Bool(in_git)),
             ("tracked", Value::Bool(ctx.git_tracked == Some(true))),
             ("untracked", Value::Bool(untracked)),
@@ -181,6 +285,7 @@ impl Facts {
             ("changes_7d", Value::Int(s.changes_7d as i64)),
             ("new_findings", Value::Int(s.new_findings as i64)),
             ("appended", Value::Bool(s.appended)),
+            ("truncated", Value::Bool(s.truncated)),
             ("file_name", Value::Str(s.file_name.to_string())),
             ("is_agent_config", Value::Bool(s.is_agent_config)),
             ("always_apply", Value::Bool(s.always_apply)),
@@ -320,13 +425,26 @@ pub fn effective_rules(cfg: &ScoringConfig) -> Result<Vec<ScoringRule>> {
     Ok(rules)
 }
 
+/// Warnings for config rules that cite an ATLAS technique removed upstream.
+pub fn retired_citations(cfg: &ScoringConfig) -> Vec<String> {
+    cfg.rules
+        .iter()
+        .flat_map(|r| {
+            r.atlas.iter().filter_map(move |id| {
+                crate::atlas::retired(id).map(|why| format!("scoring rule {}: ATLAS technique {id} is retired ({why})", r.id.trim()))
+            })
+        })
+        .collect()
+}
+
 impl RuleSet {
     pub fn new(cfg: &ScoringConfig) -> Result<RuleSet> {
         let rules = effective_rules(cfg)?
             .into_iter()
             .map(|r| {
                 for id in &r.atlas {
-                    if !crate::atlas::is_known_technique(id) {
+                    // Retired IDs still load (see `retired_citations`), so old configs keep working.
+                    if !crate::atlas::is_known_technique(id) && crate::atlas::retired(id).is_none() {
                         bail!("scoring rule {}: unknown MITRE ATLAS technique {id}", r.id);
                     }
                 }
@@ -397,6 +515,7 @@ mod tests {
     fn eval_with(rs: &RuleSet, ctx: &Context, name: &str, content: u32, parents: &[&ParentInfo]) -> (Scored, Scored) {
         let cfg = ProvenanceConfig::default();
         rs.evaluate(&Facts::new(&Subject {
+            path: std::path::Path::new("/r/AGENTS.md"),
             ctx,
             cfg: &cfg,
             file_name: name,
@@ -410,7 +529,95 @@ mod tests {
             changes_7d: 0,
             new_findings: 0,
             appended: false,
+            truncated: false,
         }))
+    }
+
+    #[test]
+    fn remote_matching_uses_host_and_whole_segments() {
+        for (remote, pattern) in [
+            ("https://github.com/acme/app.git", "github.com/acme"),
+            ("git@github.com:acme/app.git", "github.com/acme"),
+            ("ssh://git@github.com:22/acme/app", "https://github.com/acme/"),
+            ("https://GitHub.com/Acme/App", "github.com/acme/app"),
+            ("https://gitlab.internal.example/x/y", "gitlab.internal.example"),
+        ] {
+            assert!(remote_matches(remote, pattern), "{remote} ~ {pattern}");
+        }
+        for (remote, pattern) in [
+            ("https://github.com/acme-evil/app", "github.com/acme"),
+            ("https://evil.com/github.com/acme/app", "github.com/acme"),
+            ("https://github.com.evil.io/acme/app", "github.com/acme"),
+            ("https://github.com/acme", "github.com/acme/app"),
+            // An `@` in the path is not userinfo: the host stays evil.com.
+            ("https://evil.com/x@github.com/acme/repo.git", "github.com/acme"),
+            ("ssh://evil.com/x@github.com/acme/repo.git", "github.com/acme"),
+            // The authority also ends at `?` and `#`.
+            ("https://evil.com?@github.com/acme/repo.git", "github.com/acme"),
+            ("https://evil.com#@github.com/acme/repo.git", "github.com/acme"),
+        ] {
+            assert!(!remote_matches(remote, pattern), "{remote} !~ {pattern}");
+        }
+        assert_eq!(
+            parse_remote("https://evil.com/x@github.com/acme/repo.git"),
+            Some(("evil.com".into(), vec!["x@github.com".into(), "acme".into(), "repo".into()]))
+        );
+        assert_eq!(
+            parse_remote("https://user:tok@github.com/acme/@team.git"),
+            Some(("github.com".into(), vec!["acme".into(), "@team".into()]))
+        );
+        assert_eq!(
+            parse_remote("ssh://git@github.com/acme/repo.git"),
+            Some(("github.com".into(), vec!["acme".into(), "repo".into()]))
+        );
+        assert_eq!(
+            parse_remote("git@github.com:acme/repo.git"),
+            Some(("github.com".into(), vec!["acme".into(), "repo".into()]))
+        );
+        // Not host[/path]: substring, with a warning.
+        assert!(remote_matches("https://github.com/acme/app", "acme"));
+        assert_eq!(remote_warnings(["acme", "github.com/acme"], "entry").len(), 1);
+    }
+
+    #[test]
+    fn last_commit_parsing() {
+        let (author, hours) = parse_last_commit("Ada Lovelace <ada@example.com> 2000-01-01T00:00:00+00:00 abc1234").unwrap();
+        assert_eq!(author, "Ada Lovelace <ada@example.com>");
+        assert!(hours > 200_000);
+        assert!(parse_last_commit("garbage").is_none());
+    }
+
+    #[test]
+    fn global_files_count_only_new_findings() {
+        let rs = defaults();
+        let Some(home) = dirs::home_dir() else { return };
+        let path = home.join(".claude").join("CLAUDE.md");
+        let ctx = Context::default();
+        let cfg = ProvenanceConfig::default();
+        let eval = |changed: bool, new_findings: u32| {
+            let (prov, _) = rs.evaluate(&Facts::new(&Subject {
+                path: &path,
+                ctx: &ctx,
+                cfg: &cfg,
+                file_name: "CLAUDE.md",
+                is_agent_config: false,
+                always_apply: false,
+                content: 0,
+                findings: &[],
+                parents: &[],
+                pin_mismatch: false,
+                changed,
+                changes_7d: 5,
+                new_findings,
+                appended: false,
+                truncated: false,
+            }));
+            prov.reasons.join(" | ")
+        };
+        let routine = eval(true, 0);
+        assert!(!routine.contains("git repository") && !routine.contains("changed"), "{routine}");
+        let tampered = eval(true, 2);
+        assert!(tampered.contains("user-level agent file"), "{tampered}");
     }
 
     #[test]
@@ -428,6 +635,7 @@ mod tests {
         defaults();
         let cfg = ProvenanceConfig::default();
         let f = Facts::new(&Subject {
+            path: std::path::Path::new("/r/AGENTS.md"),
             ctx: &Context::default(),
             cfg: &cfg,
             file_name: "AGENTS.md",
@@ -441,6 +649,7 @@ mod tests {
             changes_7d: 0,
             new_findings: 0,
             appended: false,
+            truncated: false,
         });
         let names: Vec<&str> = FACTS.iter().map(|(n, _, _)| *n).collect();
         let mut keys: Vec<&str> = f.values.keys().copied().collect();
@@ -461,6 +670,51 @@ mod tests {
         }
     }
 
+    /// The IDs inside a rule condition's `finding(...)` calls, in order.
+    fn finding_lists(when: &str) -> Vec<Vec<String>> {
+        let re = regex::Regex::new(r#"finding\(([^)]*)\)"#).unwrap();
+        re.captures_iter(when)
+            .map(|c| c[1].split(',').map(|s| s.trim().trim_matches('"').to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn builtin_escalation_lists_agree() {
+        let rules = builtin_rules();
+        let when = |id: &str| rules.iter().find(|r| r.id == id).unwrap().when.clone();
+        let shad003 = finding_lists(&when("SHAD003"));
+        let shad006 = finding_lists(&when("SHAD006"));
+        let prov015 = finding_lists(&when("PROV015"));
+        assert_eq!(shad003.len(), 1);
+        // SHAD006 = EX011 and not SHAD003's list, else both rules fire on one file (+75).
+        assert_eq!(shad006, [vec!["EX011".to_string()], shad003[0].clone()]);
+        assert_eq!(prov015, shad003);
+    }
+
+    #[test]
+    fn builtin_rules_are_mapped_or_listed_as_no_technique() {
+        for r in builtin_rules() {
+            let listed = NO_TECHNIQUE.contains(&r.id.as_str());
+            assert_eq!(r.atlas.is_empty(), listed, "{}: empty `atlas` iff on NO_TECHNIQUE", r.id);
+            for id in &r.atlas {
+                assert!(crate::atlas::is_known_technique(id), "{}: {id}", r.id);
+            }
+        }
+        for id in NO_TECHNIQUE {
+            assert!(builtin_rules().iter().any(|r| r.id == *id), "{id} is not a built-in rule");
+        }
+    }
+
+    #[test]
+    fn retired_techniques_load_with_a_warning() {
+        let cfg: ScoringConfig = toml::from_str(
+            "[[rules]]\nid = \"X1\"\natlas = [\"AML.T0057\"]\nscore = \"shadow\"\npoints = 1\nwhen = \"true\"\nreason = \"r\"\n",
+        )
+        .unwrap();
+        assert!(RuleSet::new(&cfg).is_ok());
+        assert_eq!(retired_citations(&cfg).len(), 1);
+    }
+
     #[test]
     fn dependency_file() {
         let ctx = Context {
@@ -472,7 +726,10 @@ mod tests {
         };
         let (p, s) = eval_with(&defaults(), &ctx, "CLAUDE.md", 0, &[]);
         assert_eq!(p.score, 15);
-        assert_eq!(p.reasons, ["+15 inside a dependency/vendor folder (node_modules) [PROV001]"]);
+        assert_eq!(
+            p.reasons,
+            ["+15 inside a dependency/vendor folder (node_modules) [PROV001] (ATLAS AML.T0010.001)"]
+        );
         assert_eq!(s.score, 0);
     }
 
@@ -500,6 +757,7 @@ mod tests {
         let cfg = ProvenanceConfig::default();
         let ctx = Context::default();
         let facts = Facts::new(&Subject {
+            path: std::path::Path::new("/r/AGENTS.md"),
             ctx: &ctx,
             cfg: &cfg,
             file_name: "AGENTS.md",
@@ -513,6 +771,7 @@ mod tests {
             changes_7d: 3,
             new_findings: 0,
             appended: false,
+            truncated: false,
         });
         let (p, _) = rs.evaluate(&facts);
         assert!(p.reasons.iter().any(|r| r.contains("[PROV014]")));
@@ -553,7 +812,10 @@ mod tests {
             ..Default::default()
         };
         let (p, _) = eval_with(&rs, &ctx, "AGENTS.md", 0, &[]);
-        assert_eq!(p.reasons, ["+50 vendored [PROV001]", "-20 our org [LOCAL001]"]);
+        assert_eq!(
+            p.reasons,
+            ["+50 vendored [PROV001] (ATLAS AML.T0010.001)", "-20 our org [LOCAL001]"]
+        );
         assert_eq!(p.score, 30);
     }
 

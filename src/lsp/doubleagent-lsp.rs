@@ -69,6 +69,8 @@ struct Server<'a> {
     next_poll: Instant,
     events: Sender<Event>,
     shutdown: bool,
+    /// Shown with `window/showMessage` once the client is initialized.
+    startup_error: Option<String>,
 }
 
 fn severity_code(severity: Severity) -> u8 {
@@ -231,7 +233,12 @@ impl<'a> Server<'a> {
                 self.roots = uri::roots(&params);
                 self.respond(&id.unwrap_or(Value::Null), initialize_result());
             }
-            "initialized" => self.scan_workspace(),
+            "initialized" => {
+                if let Some(text) = self.startup_error.take() {
+                    self.message(1, &text);
+                }
+                self.scan_workspace()
+            }
             "shutdown" => {
                 self.shutdown = true;
                 self.respond(&id.unwrap_or(Value::Null), Value::Null);
@@ -350,23 +357,31 @@ impl<'a> Server<'a> {
         if !self.engine.matcher.is_candidate(path) {
             return;
         }
-        let mut report = match self.engine.evaluate_buffer(path, text) {
-            Ok(report) => report,
+        let report = self.engine.evaluate_buffer(path, text);
+        self.publish(uri_text, path, text, version, report);
+    }
+
+    fn publish(&mut self, uri_text: &str, path: &Path, text: &str, version: Option<i64>, report: anyhow::Result<Option<Report>>) {
+        let mut report = match report {
+            Ok(Some(report)) => report,
+            Ok(None) => {
+                // Matched a broad pattern but holds nothing for an agent: clear what was shown.
+                let mut params = json!({"uri": uri_text, "diagnostics": []});
+                if let Some(version) = version {
+                    params["version"] = json!(version);
+                }
+                self.notify("textDocument/publishDiagnostics", params);
+                if self.reports.remove(uri_text).is_some() {
+                    self.send_summary();
+                }
+                return;
+            }
             Err(error) => {
                 eprintln!("analysis failed for {}: {error:#}", path.display());
                 return;
             }
         };
-        // With a private database the user's allow rules aren't visible; the service's verdict
-        // for the same content carries them.
-        if !report.suppressed {
-            if let Some(known) = self.service_reports.get(&path_key(path)) {
-                if known.sha256 == report.sha256 && known.suppressed {
-                    report.suppressed = true;
-                    report.disposition = known.disposition.clone();
-                }
-            }
-        }
+        inherit_suppression(&mut report, self.service_reports.get(&path_key(path)));
         let mut params = json!({"uri": uri_text, "diagnostics": diagnostics(&report, text)});
         if let Some(version) = version {
             params["version"] = json!(version);
@@ -388,13 +403,16 @@ impl<'a> Server<'a> {
         if self.docs.contains_key(&uri_text) {
             return;
         }
-        let cap = self.engine.cfg.scan.max_file_size;
-        let Ok(file) = std::fs::File::open(&path) else { return };
-        let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, cap), &mut bytes).is_err() {
+        if !self.engine.matcher.is_candidate(&path) {
             return;
         }
-        self.analyze(&uri_text, &path, &String::from_utf8_lossy(&bytes), None);
+        // The same read as `scan`: one handle, the whole file hashed, truncation marked.
+        let Ok(scanner::ReadOutcome::Read(fd)) = scanner::read_candidate(&path, &self.engine.cfg.scan) else {
+            return;
+        };
+        let text = fd.text.clone();
+        let report = self.engine.evaluate_read(fd);
+        self.publish(&uri_text, &path, &text, None, report);
     }
 
     fn tick(&mut self) {
@@ -512,12 +530,17 @@ impl<'a> Server<'a> {
         let store = self.engine.store;
         match command {
             "doubleagent.pin" => {
-                let on_disk = scanner::sha256_file(&path, self.engine.cfg.scan.max_file_size).context("reading the saved file")?;
+                let on_disk = scanner::sha256_file(&path, &self.engine.cfg.scan).context("reading the saved file")?;
                 let (report, _) = self.reports.get(&u).context("file has not been analysed yet")?;
                 if report.sha256 != on_disk {
                     anyhow::bail!("save the file first: the pin covers the saved content, which differs from what is in the editor");
                 }
-                store.add_allow("pin", &path.to_string_lossy(), Some(&on_disk), Some("pinned from the editor"))?;
+                store.add_allow(
+                    "pin",
+                    &path.to_string_lossy(),
+                    Some(report.effective()),
+                    Some("pinned from the editor"),
+                )?;
                 store.audit("allow", &format!("pin {} (from editor)", path.display()))?;
             }
             "doubleagent.unpin" => {
@@ -568,10 +591,18 @@ fn initialize_result() -> Value {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let (cfg, _) = Config::load(args.config.as_deref()).unwrap_or_else(|error| {
+    let (mut cfg, cfg_path) = Config::load_settings(args.config.as_deref()).unwrap_or_else(|error| {
         eprintln!("config not loaded, using defaults: {error:#}");
         (Config::default(), PathBuf::new())
     });
+    // A bad user rule file is shown to the user; the built-in rules still run.
+    let rules_error = if cfg_path.as_os_str().is_empty() {
+        None
+    } else {
+        cfg.load_user_rules(&cfg_path, args.config.is_none())
+            .err()
+            .map(|error| format!("DoubleAgent: user rules not loaded, using the built-in rules only: {error:#}"))
+    };
     let db_path = args.db.unwrap_or_else(|| {
         let shared = default_db_path();
         if shared.exists() {
@@ -590,7 +621,8 @@ fn main() -> Result<()> {
             apply_actions: false,
             skip_unchanged: false,
         },
-    )?;
+    )?
+    .with_repo_baselines();
 
     let (tx, rx) = mpsc::channel();
     let reader_tx = tx.clone();
@@ -616,14 +648,80 @@ fn main() -> Result<()> {
         next_poll: Instant::now(),
         events: tx,
         shutdown: false,
+        startup_error: rules_error,
     };
     server.run(rx);
     Ok(())
 }
 
+/// With a private database the user's allow rules aren't visible; the service's verdict
+/// for the same content carries them. "Same" is the effective hash: a changed import or
+/// script makes the service's verdict stale.
+fn inherit_suppression(report: &mut Report, known: Option<&Report>) {
+    if report.suppressed {
+        return;
+    }
+    if let Some(known) = known.filter(|k| k.suppressed && k.effective() == report.effective()) {
+        report.suppressed = true;
+        report.disposition = known.disposition.clone();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(sha256: &str, effective: Option<&str>, suppressed: bool) -> Report {
+        Report {
+            path: PathBuf::from("/r/AGENTS.md"),
+            sha256: sha256.into(),
+            effective_sha256: effective.map(str::to_owned),
+            size: 1,
+            truncated: false,
+            scanned_at: String::new(),
+            severity: Severity::High,
+            scores: doubleagent::model::Scores {
+                content: 70,
+                provenance: 0,
+                shadow: 0,
+                final_score: 70,
+            },
+            findings: vec![],
+            provenance_reasons: vec![],
+            shadow_reasons: vec![],
+            context: Default::default(),
+            disposition: suppressed.then(|| "pinned".to_string()),
+            suppressed,
+            changed_since_last_scan: false,
+            actions: vec![],
+            rule_pack_hash: None,
+        }
+    }
+
+    #[test]
+    fn a_service_suppression_holds_only_for_the_same_effective_content() {
+        let known = report("aa", Some("e1"), true);
+        let mut same = report("aa", Some("e1"), false);
+        inherit_suppression(&mut same, Some(&known));
+        assert!(same.suppressed);
+        assert_eq!(same.disposition.as_deref(), Some("pinned"));
+
+        // The file is unchanged but a script it runs was edited: the service's verdict is stale.
+        let mut script_changed = report("aa", Some("e2"), false);
+        inherit_suppression(&mut script_changed, Some(&known));
+        assert!(!script_changed.suppressed);
+        assert_eq!(script_changed.disposition, None);
+
+        // Without references the effective hash is the file's own.
+        let mut plain = report("bb", None, false);
+        inherit_suppression(&mut plain, Some(&report("bb", None, true)));
+        assert!(plain.suppressed);
+        let mut not_suppressed = report("bb", None, false);
+        inherit_suppression(&mut not_suppressed, Some(&report("bb", None, false)));
+        assert!(!not_suppressed.suppressed);
+        inherit_suppression(&mut not_suppressed, None);
+        assert!(!not_suppressed.suppressed);
+    }
 
     #[test]
     fn columns_are_utf16_units_not_bytes() {

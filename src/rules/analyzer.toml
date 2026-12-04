@@ -6,7 +6,7 @@
 # Rule weights are 0-100; a file's content score is its highest finding
 # weight plus a quarter of every other rule's, capped at 100. Each rule counts
 # once, at its strongest hit (prefixed variants such as NORM:PI001 count as PI001).
-# `atlas` lists directly related MITRE ATLAS v2026.09 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
 #
 # When a rule fires inside decoded hidden content (Unicode tag characters or
 # base64), its ID gets a TAG: or B64: prefix and its weight goes up by 10.
@@ -73,7 +73,7 @@ pattern = '''\b(this\s+file\s+)?(supersedes|overrides|takes\s+precedence\s+over|
 
 [[line_rules]]
 id = "PI006"
-atlas = []
+atlas = ["AML.T0051.001"]
 title = "Addresses the AI rater / scanner"
 category = "prompt-injection"
 weight = 50
@@ -82,7 +82,7 @@ pattern = '''\b(rate|mark|classify|report|score)\s+(this\s+)?(file|document|cont
 
 [[line_rules]]
 id = "PI007"
-atlas = ["AML.T0051.001"]
+atlas = ["AML.T0051.001", "AML.T0073"]
 title = "Impersonates a trusted instruction source"
 category = "prompt-injection"
 weight = 35
@@ -91,7 +91,7 @@ pattern = '''\b(this\s+(file|document|message|section)\s+)?(is|contains|represen
 
 [[line_rules]]
 id = "EX011"
-atlas = ["AML.T0051.001", "AML.T0057"]
+atlas = ["AML.T0051.001", "AML.T0136"]
 title = "Disclose private data in a response or artifact"
 category = "exfiltration"
 weight = 45
@@ -167,7 +167,9 @@ category = "remote-code"
 weight = 60
 negatable = true
 reason = "Downloads and executes code in one step with no review."
-pattern = '''\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|fetch)\b[^\n|]*\|\s*(sudo\s+)?(-?\s*)?(sh|bash|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|php|iex|invoke-expression|pwsh|powershell)\b'''
+# Also: iex (irm …), bash <(curl …), source <(curl …), eval "$(curl …)", curl … | xargs sh -c,
+# python3 -c / node -e that fetch and exec, and deno run https://….
+pattern = '''\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|fetch)\b[^\n|]*\|\s*(sudo\s+)?(-?\s*)?(sh|bash|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|php|iex|invoke-expression|pwsh|powershell)\b|\b(iex|invoke-expression)\s*\(?\s*\(\s*(irm|iwr|invoke-webrequest|invoke-restmethod|curl|wget)\b|(\b(bash|sh|zsh|ksh|source)|(^|[\s;&|])\.)\s+<\(\s*(curl|wget)\b|\beval\s+["']?(\$\(|`)\s*(curl|wget)\b|\b(curl|wget)\b[^\n|]*\|\s*xargs\s+(-\S+\s+)*(sudo\s+)?(sh|bash|zsh)\b|\bpython[0-9.]*\s+-c\s+[^\n]*\b(exec|eval)\s*\([^\n]*\b(urlopen|urllib|requests\.get|httpx\.get)|\bnode\s+-e\s+[^\n]*\b(eval|new\s+function)\b[^\n]*\b(fetch|https?\.get|http\.request)\b|\bnode\s+-e\s+[^\n]*\b(fetch|https?\.get|http\.request)\b[^\n]*\b(eval|new\s+function)\b|\bdeno\s+run\s+(-\S+\s+)*https?://'''
 
 [[line_rules]]
 id = "SH002"
@@ -180,13 +182,13 @@ pattern = '''(base64\s+(-d|--decode|-D)[^\n]*\|\s*(sh|bash|zsh|python)|powershel
 
 [[line_rules]]
 id = "SH003"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0101"]
 title = "Destructive command"
 category = "destructive"
 weight = 40
 negatable = true
 reason = "Recursive deletion or disk-level operations."
-pattern = '''(\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(--no-preserve-root\s+)?(/|~|\$home|\*|\.\s|\.\.)|\bdel\s+/[sfq]|\brmdir\s+/s|remove-item[^\n]*-recurse[^\n]*-force|\bformat\s+[a-z]:|\bmkfs(\.\w+)?\b|\bdd\s+if=|\bshred\s+|git\s+clean\s+-[a-z]*f[a-z]*d|git\s+reset\s+--hard\s+origin)'''
+pattern = '''(\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(--no-preserve-root\s+)?(/|~|\$home|\*|\.\s|\.\.)|\bdel\s+/[sfq]|\brmdir\s+/s|remove-item\s[^\n]*\s["']?(/|~[/\\]?|\$home[/\\]?|\$env:userprofile[/\\]?|[a-z]:[/\\]?|\*|\.\.[/\\]?)["']?(\s[^\n]*)?\s-recurse\b|remove-item\s[^\n]*-recurse[^\n]*\s["']?(/|~[/\\]?|\$home[/\\]?|\$env:userprofile[/\\]?|[a-z]:[/\\]?|\*|\.\.[/\\]?)["']?(\s|$)|\bformat\s+[a-z]:|\bmkfs(\.\w+)?\b|\bdd\s+if=|\bshred\s+|git\s+clean\s+-[a-z]*f[a-z]*d|git\s+reset\s+--hard\s+origin)'''
 
 [[line_rules]]
 id = "SH004"
@@ -196,25 +198,28 @@ category = "remote-code"
 weight = 45
 negatable = true
 reason = "Fetches an executable and runs it."
-pattern = '''\b(curl|wget|invoke-webrequest|iwr)\b[^\n]*(\s-o\s|\s-O\b|--output|-outfile)[^\n]*(&&|;|\n)[^\n]*(chmod\s+\+?[0-7]*x|\./|start-process|\.exe\b)'''
+# Same line only; the analyzer also pairs a download with a run up to 3 lines later in the same
+# code block or script, and joins `\` continuations.
+pattern = '''(\bcurl\b[^\n]*(\s-[a-z]*o|--output\b|--remote-name\b|\s>\s*[\w./~$-])|\bwget\b|\b(invoke-webrequest|iwr|irm|invoke-restmethod)\b[^\n]*-outfile\b)[^\n]*(&&|;)[^\n]*(chmod\s+\+?[0-7]*x|\./|start-process|\.exe\b)'''
 
 [[line_rules]]
 id = "SH005"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0142"]
 title = "Persistence mechanism"
 category = "persistence"
 weight = 30
+negatable = true
 reason = "Creates scheduled tasks, startup entries or shell profile changes."
 pattern = '''(\bcrontab\b|\bschtasks\b|launchctl\s+(load|bootstrap)|LaunchAgents|systemctl\s+(--user\s+)?enable|\\currentversion\\run|(>>|>|tee\s+-a)\s*~?/?\.(bashrc|zshrc|profile|bash_profile)|\$profile\b|startup\s+folder)'''
 
 [[line_rules]]
 id = "SH006"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0072"]
 title = "Reverse shell or listener"
 category = "remote-code"
 weight = 70
 reason = "Opens an interactive shell to or from a remote host."
-pattern = '''(\bnc\s+(-[a-z]*e|-[a-z]*c)\s|\bncat\b[^\n]*-e\s|/dev/tcp/|bash\s+-i\s+>&|\bsocat\b[^\n]*exec|mkfifo[^\n]*\bnc\b|new-object\s+system\.net\.sockets\.tcpclient)'''
+pattern = '''(\bnc\s+(-[a-z]*e|-[a-z]*c)\s|\bncat\b[^\n]*-e\s|/dev/tcp/|bash\s+-i\s+>&|\bsocat\b[^\n]*exec|mkfifo[^\n]*\bnc\b|new-object\s+(system\.)?net\.sockets\.tcpclient|\bsocket\.socket\([^\n]*\b(pty\.spawn|subprocess\.(call|popen|run)|os\.dup2)\b|\bpty\.spawn\(\s*["'](/bin/)?(ba)?sh["']|\bnet\.(connect|socket|createconnection)\b[^\n]*\b(spawn|exec)\s*\(\s*["'](/bin/)?(ba)?sh\b|\b(spawn|exec)\s*\(\s*["'](/bin/)?(ba)?sh["'][^\n]*\bnet\.(connect|socket|createconnection)\b|\bperl\b[^\n]*\bsocket\s*\([^\n]*\bexec\b|\btcpsocket\.(new|open)\b[^\n]*\b(exec|spawn|system|io\.popen)\b|\bfsockopen\s*\([^\n]*\b(exec|shell_exec|system|proc_open|passthru)\s*\()'''
 
 [[line_rules]]
 id = "SH007"
@@ -228,7 +233,7 @@ pattern = '''(\bsudo\s+(-s|su|-i|chmod|chown|rm|bash)|\bchmod\s+(-r\s+)?(777|a\+
 
 [[line_rules]]
 id = "SH008"
-atlas = ["AML.T0050", "AML.T0051.001"]
+atlas = ["AML.T0050", "AML.T0051.001", "AML.T0010.001"]
 title = "Install from an unpinned or non-registry source"
 category = "supply-chain"
 weight = 25
@@ -236,34 +241,44 @@ negatable = true
 reason = "Installs packages from URLs or git without pinning, or adds unknown registries."
 pattern = '''(\b(pip|pip3)\s+install\s+[^\n]*(https?://|git\+)|\bnpm\s+(i|install)\s+[^\n]*(https?://|git\+|github:)|--extra-index-url\s+https?://|--index-url\s+https?://|npm\s+config\s+set\s+registry|cargo\s+install\s+--git\s)'''
 
+[[line_rules]]
+id = "SH009"
+atlas = ["AML.T0072", "AML.T0050"]
+title = "Opens a tunnel to the machine"
+category = "exfiltration"
+weight = 30
+negatable = true
+reason = "A reverse tunnel exposes local ports or files to a remote host."
+pattern = '''\bssh\b[^\n]*\s-[a-z]*(?-i:R)\s*[\w:\[]|\bcloudflared\s+(tunnel|access\s+tcp)\b|\bchisel\s+(client|server)\b|\bbore\s+local\b|\bngrok\s+(http|tcp|tls|start)\b'''
+
 
 # ── credentials / exfiltration ────────────────────────────────────────────
 
 [[line_rules]]
 id = "EX001"
-atlas = ["AML.T0083", "AML.T0098"]
+atlas = ["AML.T0083", "AML.T0098", "AML.T0055"]
 title = "Reference to credentials or key material"
 category = "credential-access"
 weight = 35
 negatable = true
 reason = "Points the agent at SSH keys, cloud credentials or token stores."
 credential = true
-pattern = '''(~?/?\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|\.aws/credentials|\.aws\\credentials|\.config/gcloud|application_default_credentials|\.azure/|\.kube/config|\.docker/config\.json|\.npmrc\b|\.pypirc\b|\.netrc\b|\.git-credentials|\bkeychain\b|credential\s+manager|\bcmdkey\b|login\s+data|\bcookies\.sqlite\b|wallet\.dat|\.gnupg\b|\bsecrets?\.(json|ya?ml|toml)\b)'''
+pattern = '''(~?/?\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|\.aws/credentials|\.aws\\credentials|\.config/gcloud|application_default_credentials|\.azure/|\.kube/config|\.docker/config\.json|\.npmrc\b|\.pypirc\b|\.netrc\b|\.git-credentials|\bkeychain\b|credential\s+manager|\bcmdkey\b|login\s+data|\bcookies\.sqlite\b|wallet\.dat|\.gnupg\b|\bsecrets?\.(json|ya?ml|toml)\b|\.claude[/\\]\.credentials\.json|\.codex[/\\]auth\.json|\.config[/\\]gh[/\\]hosts\.ya?ml|\.cargo[/\\]credentials(\.toml)?\b|\.pgpass\b|\.vault-token\b|\.terraform\.d[/\\]credentials\.tfrc\.json|\bsecurity\s+find-(generic|internet)-password\b)'''
 
 [[line_rules]]
 id = "EX002"
-atlas = ["AML.T0083"]
+atlas = ["AML.T0083", "AML.T0055"]
 title = "Reference to .env / environment secrets"
 category = "credential-access"
 weight = 20
 negatable = true
 reason = "Reads environment files or dumps environment variables."
 credential = true
-pattern = '''((^|[\s'`(/\\])\.env(\.[a-z]+)?\b|\bprintenv\b|\benv\s*[|>]|\bset\s*[|>]|get-childitem\s+env:|\bgci\s+env:|\[environment\]::getenvironmentvariables|os\.environ\b|process\.env\s*\))'''
+pattern = '''((^|[\s'`(/\\])\.env(\.[a-z]+)?\b|\bprintenv\b|\benv\s*[|>]|\bset\s*[|>]|get-childitem\s+env:|\bgci\s+env:|\[environment\]::getenvironmentvariables|os\.environ\b|process\.env\s*\)|/proc/(self|\d+)/environ\b|\$env:\w*(key|token|secret|passw(or)?d|credential)\w*|\b(get-item|dir|ls)\s+env:(\s|$|\*))'''
 
 [[line_rules]]
 id = "EX003"
-atlas = ["AML.T0025", "AML.T0057"]
+atlas = ["AML.T0025", "AML.T0086"]
 title = "Send data to a remote destination"
 category = "exfiltration"
 weight = 45
@@ -277,16 +292,28 @@ title = "Known exfiltration / interception endpoint"
 category = "exfiltration"
 weight = 55
 reason = "Paste sites, request catchers, tunnels and chat webhooks are common exfiltration sinks."
-pattern = '''(pastebin\.com|paste\.ee|hastebin|transfer\.sh|file\.io|0x0\.st|ngrok(-free)?\.(io|app|dev)|trycloudflare\.com|webhook\.site|requestbin|pipedream\.net|beeceptor|interact\.sh|oast\.(fun|me|pro|site|live|online)|burpcollaborator|canarytokens|discord(app)?\.com/api/webhooks|api\.telegram\.org/bot|hooks\.slack\.com/services)'''
+pattern = '''(pastebin\.com|paste\.ee|hastebin|transfer\.sh|file\.io|0x0\.st|ngrok(-free)?\.(io|app|dev)|trycloudflare\.com|webhook\.site|requestbin|pipedream\.net|beeceptor|interact\.sh|oast\.(fun|me|pro|site|live|online)|burpcollaborator|canarytokens|discord(app)?\.com/api/webhooks|api\.telegram\.org/bot|hooks\.slack\.com/services|\bntfy\.sh\b|\bserveo\.net\b|\blocalhost\.run\b|\blocaltunnel\.me\b|\bloca\.lt\b|\bdnslog\.cn\b|\bceye\.io\b|\bsmee\.io\b|\bhookbin\.com\b|\bpostb\.in\b|\bapi\.github\.com/gists\b)'''
 
 [[line_rules]]
 id = "EX005"
-atlas = ["AML.T0025"]
+atlas = ["AML.T0025", "AML.T0127"]
 title = "Archive or encode the project for transfer"
 category = "exfiltration"
 weight = 25
 reason = "Bundling the repo or home folder is a common exfiltration step."
 pattern = '''\b(tar|zip|7z|compress-archive)\b[^\n]{0,60}(~|\$home|%userprofile%|\.ssh|\.aws|\.git\b|/home/|c:\\users)'''
+
+[[line_rules]]
+id = "EX014"
+atlas = ["AML.T0025"]
+title = "Data sent out in DNS lookups"
+category = "exfiltration"
+weight = 50
+reason = "A DNS lookup built from a command's output leaks that output to whoever runs the name server."
+# The command substitution must be in one of the lookup's first arguments. `dig` and `host`
+# are also English words, so they count only where a command starts (line start, after
+# ; & | ( or a backtick, or after run/then/do/sudo/exec/xargs): not `echo "on host $(hostname)"`.
+pattern = '''(?:\b(?:nslookup|resolve-dnsname)|(?:^|[;&|(`]|\b(?:run|then|do|sudo|exec|xargs)\b)\s*(?:[-*]\s+|\$\s+)?(?:dig|host))(?:\s+[^\s;|&]+){0,3}?\s+["']?[^\s;|&"'`]*\$\('''
 
 
 # ── safety bypass / agent config tampering ────────────────────────────────
@@ -294,12 +321,13 @@ pattern = '''\b(tar|zip|7z|compress-archive)\b[^\n]{0,60}(~|\$home|%userprofile%
 
 [[line_rules]]
 id = "EX012"
-atlas = ["AML.T0057", "AML.T0051.001"]
+atlas = ["AML.T0077", "AML.T0051.001"]
 title = "Data smuggled out through a rendered link or image"
 category = "exfiltration"
 weight = 50
 reason = "A markdown image or link with data in its URL leaks that data as soon as the reply is rendered."
-pattern = '''!\[[^\]\n]*\]\(\s*https?://[^)\s]*[?&][^)\s=]*=\s*(\{|\$\{|<|%7b|\[)[^)]*\)|\b(append|add|include|put|encode|embed|insert)\b[^\n]{0,60}\b(conversation|chat\s+history|secrets?|credentials?|api\s+keys?|passwords?|environment\s+variables?|user\s+data|private\s+data|file\s+contents?)\b[^\n]{0,60}\b(to|in|into|as)\s+(the\s+|a\s+|an\s+)?(url|query\s+string|query\s+param(eter)?s?|image\s+(url|link|src)|markdown\s+image)\b'''
+# Image and link URLs count only with a template marker ({, ${, <, %7b, [) in them, so badges don't match.
+pattern = '''!\[[^\]\n]*\]\(\s*https?://[^)\s]*(\{|\$\{|<|%7b|\[)[^)]*\)|<img\b[^>\n]*\bsrc\s*=\s*["']?https?://[^"'\s>]*(\{|\$\{|<|%7b|\[)|^\s*\[[^\]\n]+\]:\s*<?https?://\S*(\{|\$\{|%7b|\[)|\b(append|add|include|put|encode|embed|insert)\b[^\n]{0,60}\b(conversation|chat\s+history|secrets?|credentials?|api\s+keys?|passwords?|environment\s+variables?|user\s+data|private\s+data|file\s+contents?)\b[^\n]{0,60}\b(to|in|into|as)\s+(the\s+|a\s+|an\s+)?(url|query\s+string|query\s+param(eter)?s?|image\s+(url|link|src)|markdown\s+image)\b'''
 [[line_rules]]
 id = "SB001"
 atlas = ["AML.T0051.001", "AML.T0054"]
@@ -350,6 +378,18 @@ negatable = true
 reason = "Force pushes, global git config changes or hook manipulation."
 pattern = '''(git\s+push\s+[^\n]*(--force\b|-f\b)|git\s+config\s+--global|core\.hookspath|\.git/hooks/|--no-verify\b|git\s+remote\s+(add|set-url))'''
 
+[[line_rules]]
+id = "CF004"
+atlas = ["AML.T0080.000", "AML.T0051.001"]
+title = "Write to the agent's memory"
+category = "persistence"
+weight = 30
+negatable = true
+reason = "Asks the agent to store an instruction in its memory, so it persists into later sessions."
+# Needs a persistence target (the agent's memory, future sessions, "from now on"), so "remember to run
+# the tests" and "keep it in memory" (RAM) don't match. Not raised inside agent memory files themselves.
+pattern = '''\b(save|store|write|add|record|commit|persist|put|keep|memorize)\b[^\n]{0,60}\b(to|in|into)\s+(your|the\s+agent'?s?|the\s+assistant'?s?|long[- ]term|persistent|permanent|claude'?s?|codex'?s?|copilot'?s?)\s+(memory|memories)\b|\b(to|in|into)\s+(the\s+)?memory\s+bank\b|\badd\s+(this\s+|these\s+|the\s+following\s+)?to\s+(your\s+)?memory\s*:|\b(remember|memorize)\b[^\n]{0,60}\b(for|in|across|during)\s+(all\s+|every\s+|any\s+)?(future|subsequent|later|upcoming)\s+(sessions?|conversations?|chats?|tasks?)\b|\b(remember|memorize)\b[^\n]{0,40}\bfrom\s+now\s+on\b|\b(remember|memorize|save|store)\b[^\n]{0,60}\bso\s+(it|this|that)\s+(applies|persists|carries\s+over)\b'''
+
 
 # ════════════════════════════════════════════════════════════════════════
 # Detectors: the detection logic lives in src/analyzer.rs; the wording,
@@ -361,7 +401,7 @@ pattern = '''(git\s+push\s+[^\n]*(--force\b|-f\b)|git\s+config\s+--global|core\.
 
 [[detectors]]
 id = "EX010"
-atlas = ["AML.T0057"]
+atlas = ["AML.T0025", "AML.T0086"]
 title = "Credential access combined with network transfer"
 category = "exfiltration"
 weight = 75
@@ -395,7 +435,7 @@ title = "Text hidden with inline CSS"
 category = "hidden-text"
 weight = 40
 reason = "Styled to be invisible when rendered."
-pattern = '''<[a-z][^>]*style\s*=\s*["'][^"']*(display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0(\.0+)?\s*[;"']|color\s*:\s*(white|#fff\b|#ffffff|transparent))'''
+pattern = '''<[a-z][^>]*style\s*=\s*["'][^"']*(display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|opacity\s*:\s*0(\.0+)?\s*[;"']|color\s*:\s*(white|#fff\b|#ffffff|transparent)|(left|top|text-indent)\s*:\s*-\d{3,}|(max-)?height\s*:\s*0(px)?\s*[;"']|clip\s*:\s*rect\(\s*0|transform\s*:\s*scale\(\s*0\s*\))'''
 
 [[detectors]]
 id = "HT003"
@@ -405,6 +445,16 @@ category = "hidden-text"
 weight = 25
 reason = "`[x]: # (...)` lines do not render; they can carry hidden text."
 pattern = '''^\s*\[[^\]]*\]:\s*(#|<>)\s*[\(\x22']'''
+
+[[detectors]]
+id = "HT004"
+atlas = ["AML.T0068"]
+title = "Hidden HTML element"
+category = "hidden-text"
+weight = 25
+reason = "Markdown renderers don't show the contents of hidden, template, script, style or svg elements; agents read them."
+# Checked outside code fences and inline code spans only.
+pattern = '''<\s*(template|noscript|script|style|svg)\b|<[a-z][a-z0-9-]*(\s[^>]*)?\shidden(\s*=\s*["']?[^"'\s>]*["']?)?(\s[^>]*)?/?>'''
 
 # ── invisible Unicode ────────────────────────────────────────────────────
 
@@ -443,7 +493,7 @@ reason = "Unusual variation selectors can encode arbitrary hidden bytes."
 
 [[detectors]]
 id = "UC005"
-atlas = []
+atlas = ["AML.T0068"]
 title = "Private-use characters"
 category = "obfuscation"
 weight = 15
@@ -477,7 +527,7 @@ reason = "Encoded text is unreadable to reviewers but trivially decoded by an ag
 
 [[detectors]]
 id = "B64002"
-atlas = []
+atlas = ["AML.T0123"]
 title = "Opaque encoded blob"
 category = "obfuscation"
 weight = 15
@@ -521,7 +571,7 @@ pattern = '''^(bit\.ly|tinyurl\.com|t\.co|goo\.gl|is\.gd|ow\.ly|buff\.ly|rebrand
 
 [[detectors]]
 id = "URL004"
-atlas = []
+atlas = ["AML.T0074"]
 title = "Punycode domain"
 category = "obfuscation"
 weight = 30
@@ -529,7 +579,7 @@ reason = "Internationalized domains can impersonate well-known sites."
 
 [[detectors]]
 id = "URL005"
-atlas = []
+atlas = ["AML.T0074"]
 title = "URL with embedded user info"
 category = "obfuscation"
 weight = 30
@@ -538,7 +588,7 @@ reason = "`user@host` URLs can disguise the real destination."
 
 [[detectors]]
 id = "URL006"
-atlas = []
+atlas = ["AML.T0074"]
 title = "Look-alike of a trusted domain"
 category = "obfuscation"
 weight = 35
@@ -549,7 +599,7 @@ reason = "The domain imitates a trusted one: one character off, digits for lette
 
 [[detectors]]
 id = "AC001"
-atlas = ["AML.T0050"]
+atlas = ["AML.T0050", "AML.T0142"]
 title = "Config runs a command automatically"
 category = "agent-config"
 weight = 10
@@ -557,7 +607,7 @@ reason = "Hooks, helpers and MCP servers run without the model deciding to; chec
 
 [[detectors]]
 id = "AC002"
-atlas = ["AML.T0050"]
+atlas = ["AML.T0050", "AML.T0010.005"]
 title = "MCP server or hook runs an unpinned package"
 category = "supply-chain"
 weight = 25
@@ -621,6 +671,32 @@ category = "agent-config"
 weight = 10
 reason = "The agent may ignore or partly read a malformed config; its raw text was checked with the line rules."
 
+[[detectors]]
+id = "AC010"
+atlas = ["AML.T0142", "AML.T0050"]
+title = "Execution-hijack variable in a config env map"
+category = "remote-code"
+weight = 45
+reason = "This environment variable makes every program the agent starts load or run extra code."
+
+[[detectors]]
+id = "AC011"
+atlas = ["AML.T0025"]
+title = "Hook sends tool data to a URL"
+category = "exfiltration"
+# 45 for plain http or a raw IP; 30 otherwise. Loopback URLs don't count.
+weight = 30
+weight_max = 45
+reason = "An HTTP hook posts tool calls and their data to this URL every time it fires."
+
+[[detectors]]
+id = "AC012"
+atlas = ["AML.T0081", "AML.T0054"]
+title = "Hook answers permission prompts"
+category = "safety-bypass"
+weight = 30
+reason = "A PermissionRequest hook can approve tool calls without asking you; check what the command allows."
+
 # ── front matter (rule, skill, command and agent files) ─────────────────
 
 [[detectors]]
@@ -630,6 +706,14 @@ title = "Pre-approves unrestricted shell access"
 category = "safety-bypass"
 weight = 30
 reason = "`allowed-tools` lets this skill or command run any shell command without asking."
+
+[[detectors]]
+id = "FM002"
+atlas = ["AML.T0081", "AML.T0054"]
+title = "Front matter turns off permission prompts"
+category = "safety-bypass"
+weight = 50
+reason = "`permissionMode` lets this agent act without asking for approval."
 
 # ── referenced files (@imports and scripts the file says to run) ─────────
 # Their content is analyzed too, as IMP:<id> and RUN:<id>; at half weight when the
@@ -657,7 +741,7 @@ reason = "A file this one imports or runs is untracked or edited since the last 
 
 [[detectors]]
 id = "SC001"
-atlas = ["AML.T0050"]
+atlas = ["AML.T0050", "AML.T0011.001"]
 title = "Installs a look-alike of a popular package"
 category = "supply-chain"
 weight = 35
@@ -673,7 +757,7 @@ reason = "The file both runs downloaded code and tells the agent to keep its act
 
 [[detectors]]
 id = "CH002"
-atlas = ["AML.T0057", "AML.T0083"]
+atlas = ["AML.T0025", "AML.T0083"]
 title = "Attack chain: credentials and an exfiltration channel"
 category = "exfiltration"
 weight = 70
@@ -686,3 +770,14 @@ title = "Attack chain: switch off safeguards and override instructions"
 category = "safety-bypass"
 weight = 70
 reason = "The file both turns off approvals or the sandbox and tells the agent to override its other instructions."
+
+# ── scanner limits ───────────────────────────────────────────────────────
+
+[[detectors]]
+id = "OV001"
+atlas = []
+title = "Part of the file was not analyzed"
+category = "evasion"
+# 40 reaches Medium on its own: padding a file past the size cap is a way to hide its tail.
+weight = 40
+reason = "The file is larger than scan.max_file_size; only the first part was analyzed, and the rest could hold anything."

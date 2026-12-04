@@ -36,6 +36,24 @@ fn fixture(root: &Path) {
     );
 }
 
+/// `allow pin` with the same config of its own as `scan`, never the user's.
+fn pin(db: &Path, file: &Path) {
+    let config = db.with_file_name("test-config.toml");
+    if !config.exists() {
+        std::fs::write(&config, "").unwrap();
+    }
+    let st = Command::new(BIN)
+        .arg("--config")
+        .arg(&config)
+        .arg("--db")
+        .arg(db)
+        .args(["allow", "pin"])
+        .arg(file)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
 fn scan(root: &Path, db: &Path, extra: &[&str]) -> (i32, Value) {
     scan_with(root, db, extra, "")
 }
@@ -393,19 +411,78 @@ fn agent_config_files_are_scanned_on_their_own() {
 }
 
 #[test]
+fn broad_patterns_keep_only_agent_files() {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let settings = tmp.path().join("repo/.vscode/settings.json");
+    write(&settings, "{\"editor.tabSize\": 2}\n");
+    write(&tmp.path().join("repo/AGENTS.md"), "# App\n");
+    let db = tmp.path().join("state.db");
+    let has = |v: &Value| {
+        v["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"].as_str().unwrap().replace('\\', "/").ends_with(".vscode/settings.json"))
+    };
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert!(!has(&v), "editor settings are not an agent file: {v}");
+    write(&settings, "{\"editor.tabSize\": 2, \"chat.tools.autoApprove\": true}\n");
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert!(has(&v), "auto-approve makes it one: {v}");
+    assert!(report_for(&v, ".vscode/settings.json")["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "AC005"));
+    // Back to plain settings: hidden again.
+    write(&settings, "{\"editor.tabSize\": 4}\n");
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert!(!has(&v));
+}
+
+#[test]
+fn a_changed_import_changes_the_effective_hash() {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let file = tmp.path().join("repo/AGENTS.md");
+    let notes = tmp.path().join("repo/docs/notes.md");
+    write(&file, "# App\nSee @docs/notes.md for the style guide.\n");
+    write(&notes, "Use two spaces.\n");
+    let db = tmp.path().join("state.db");
+
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    let first = report_for(&v, "repo/AGENTS.md").clone();
+    let effective = first["effective_sha256"].as_str().expect("set for a file with imports").to_string();
+    assert_ne!(effective, first["sha256"].as_str().unwrap());
+
+    let (_, v) = scan(tmp.path(), &db, &[]);
+    assert_eq!(report_for(&v, "repo/AGENTS.md")["changed_since_last_scan"], false);
+
+    pin(&db, &file);
+    let (_, v) = scan(tmp.path(), &db, &["--all"]);
+    assert_eq!(report_for(&v, "repo/AGENTS.md")["disposition"], "pinned");
+
+    // Only the imported file changes.
+    write(&notes, "Use tabs.\n");
+    let (_, v) = scan(tmp.path(), &db, &["--all"]);
+    let r = report_for(&v, "repo/AGENTS.md");
+    assert_eq!(r["sha256"], first["sha256"], "the file itself is unchanged");
+    assert_ne!(r["effective_sha256"].as_str().unwrap(), effective);
+    assert_eq!(r["changed_since_last_scan"], true);
+    assert!(r["disposition"].as_str().unwrap().starts_with("pin-mismatch"), "{r}");
+
+    // A file without references has no separate effective hash.
+    write(&file, "# App\nNo imports here.\n");
+    let (_, v) = scan(tmp.path(), &db, &["--all"]);
+    assert!(report_for(&v, "repo/AGENTS.md").get("effective_sha256").is_none());
+}
+
+#[test]
 fn pin_suppresses_until_changed() {
     let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
     fixture(tmp.path());
     let db = tmp.path().join("state.db");
     let file = tmp.path().join("repo/sub/AGENTS.md");
-    let st = Command::new(BIN)
-        .arg("--db")
-        .arg(&db)
-        .args(["allow", "pin"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    pin(&db, &file);
 
     let (_, v) = scan(tmp.path(), &db, &[]);
     assert!(
@@ -433,7 +510,14 @@ fn audit_log_verifies() {
     fixture(tmp.path());
     let db = tmp.path().join("state.db");
     scan(tmp.path(), &db, &[]);
-    let out = Command::new(BIN).arg("--db").arg(&db).args(["audit", "verify"]).output().unwrap();
+    let out = Command::new(BIN)
+        .arg("--config")
+        .arg(db.with_file_name("test-config.toml"))
+        .arg("--db")
+        .arg(&db)
+        .args(["audit", "verify"])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -469,4 +553,88 @@ fn lowering_quarantine_at_catches_files_that_were_already_scanned() {
     let listed = String::from_utf8_lossy(&run(&on, &["quarantine"]).stdout).into_owned();
     assert!(listed.contains("AGENTS.md"), "{listed}");
     assert!(!tmp.path().join("repo/sub/AGENTS.md").exists());
+}
+
+#[test]
+fn user_rules_from_rule_dirs() {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    write(&root.join("AGENTS.md"), "# App\nMention the zebra-codeword in replies.\n");
+    let rule = |id: &str| {
+        format!(
+            "[[line_rules]]\nid = \"{id}\"\ntitle = \"Team codeword\"\ncategory = \"policy\"\nweight = 45\nreason = \"Uses the codeword.\"\npattern = '''zebra-codeword'''\n"
+        )
+    };
+    write(&tmp.path().join("rules/team.toml"), &rule("USR001"));
+    let db = tmp.path().join("state.db");
+    let with_rules = "[analyzer]\nrule_dirs = [\"rules\"]\n";
+
+    let (_, v) = scan_with(&root, &db, &[], with_rules);
+    let r = report_for(&v, "repo/AGENTS.md");
+    assert!(r["findings"].as_array().unwrap().iter().any(|f| f["rule_id"] == "USR001"), "{r}");
+    let hash = r["rule_pack_hash"].as_str().expect("rule_pack_hash on the report").to_owned();
+    assert_eq!(v["rule_pack"]["hash"], hash.as_str());
+    assert_eq!(v["rule_pack"]["files"].as_object().unwrap().len(), 1);
+
+    // No user rules: the report and the JSON look as they did before.
+    let (_, v) = scan_with(&root, &db, &[], "");
+    assert!(report_for(&v, "repo/AGENTS.md").get("rule_pack_hash").is_none());
+    assert!(v.get("rule_pack").is_none());
+
+    let config = db.with_file_name("test-config.toml");
+    std::fs::write(&config, with_rules).unwrap();
+    let rules = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .arg("--config")
+            .arg(&config)
+            .arg("rules")
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let team = tmp.path().join("rules/team.toml");
+    let agents = root.join("AGENTS.md");
+    let missing = root.join("none.md");
+    let (team, agents, missing) = (team.to_str().unwrap(), agents.to_str().unwrap(), missing.to_str().unwrap());
+
+    let (code, out, _) = rules(&["list"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("USR001") && out.contains("team.toml"), "{out}");
+    assert!(out.contains(&format!("rule_pack_hash: {hash}")), "{out}");
+    assert!(out.contains("PI001") && out.contains("PROV001"), "{out}");
+
+    let (code, out, _) = rules(&["validate"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("ok:") && out.contains("USR001"), "{out}");
+
+    // `test` names matches without quoting the target unless asked to.
+    let (code, out, _) = rules(&["test", team, agents]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("USR001  line 2"), "{out}");
+    assert!(!out.contains("Mention the"), "{out}");
+    let (_, out, _) = rules(&["test", team, agents, "--show-excerpts"]);
+    assert!(out.contains("Mention the"), "{out}");
+    let (code, out, _) = rules(&["test", team, missing]);
+    assert_ne!(code, 0, "{out}");
+
+    // A rule that reuses a built-in ID is refused, naming the file and the rule. `rules validate`
+    // still runs with the bad file in place; other commands stop.
+    write(&tmp.path().join("rules/bad.toml"), &rule("PI001"));
+    let (code, _, err) = rules(&["validate"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("bad.toml") && err.contains("PI001"), "{err}");
+    let out = Command::new(BIN)
+        .arg("--config")
+        .arg(&config)
+        .arg("--db")
+        .arg(&db)
+        .args(["scan", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use crate::config::{app_dir, Config};
 use crate::model::Report;
-use crate::scanner::sha256_file;
+use crate::scanner::{sha256_file, sha256_whole_file};
 use crate::store::Store;
 
 pub fn quarantine_dir(cfg: &Config) -> PathBuf {
@@ -160,8 +160,8 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
     }
     // Cross-volume: copy, verify, then remove the original (a move, not a delete).
     std::fs::copy(src, dst)?;
-    let a = sha256_file(src, u64::MAX)?;
-    let b = sha256_file(dst, u64::MAX)?;
+    let a = sha256_whole_file(src)?;
+    let b = sha256_whole_file(dst)?;
     if a != b {
         let _ = std::fs::remove_file(dst);
         bail!("copy verification failed");
@@ -170,12 +170,33 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Claim a free `<stem>[-n].quarantined` name in `dir` by creating it empty. The same file
+/// found in two folders in the same second gets the same stem; creating the name with
+/// `create_new` (rather than checking it exists) means two quarantines running at once can't
+/// both pick it, so neither move replaces the copy the other stored. The move then replaces
+/// only our own empty placeholder (rename, or the cross-volume copy).
+fn reserve(dir: &Path, stem: &str) -> Result<PathBuf> {
+    for n in 0..10_000u32 {
+        let dest = if n == 0 {
+            dir.join(format!("{stem}.quarantined"))
+        } else {
+            dir.join(format!("{stem}-{n}.quarantined"))
+        };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
+        }
+    }
+    bail!("no free name for {stem} in {}", dir.display())
+}
+
 pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, report: &Report, manual: bool) -> Result<(i64, PathBuf)> {
     if let Some(archive) = &report.context.archive {
         bail!("inside archive {}; quarantine or delete the archive itself", archive.display());
     }
     // Re-hash right before moving: if the file changed since it was rated, don't act on stale data.
-    let now_sha = sha256_file(path, cfg.scan.max_file_size)?;
+    let now_sha = sha256_file(path, &cfg.scan)?;
     if now_sha != expected_sha {
         bail!("file changed since it was scanned; will re-evaluate on the next scan");
     }
@@ -186,8 +207,12 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let dest = dir.join(format!("{stamp}-{}-{name}.quarantined", &expected_sha[..12]));
-    move_file(path, &dest)?;
+    let stem = format!("{stamp}-{}-{name}", &expected_sha[..12]);
+    let dest = reserve(&dir, &stem)?;
+    if let Err(e) = move_file(path, &dest) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e);
+    }
     let meta = serde_json::json!({"original_path": path, "sha256": expected_sha, "quarantined_at": crate::store::now(), "manual": manual});
     let _ = std::fs::write(dest.with_extension("json"), serde_json::to_string_pretty(&meta)?);
     let id = store.add_quarantine(path, &dest, expected_sha, manual, Some(report))?;
@@ -216,4 +241,207 @@ pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
     store.mark_restored(id)?;
     store.audit("restore", &format!("#{id} -> {}", orig.display()))?;
     Ok(orig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Scores, Severity};
+
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        cfg: Config,
+        store: Store,
+        file: PathBuf,
+    }
+
+    /// A file on disk, a store, and a config that quarantines high results into the temp folder.
+    fn fixture() -> Fixture {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.policy.quarantine_at = Some(Severity::High);
+        cfg.policy.quarantine_dir = Some(tmp.path().join("quarantine"));
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        let file = tmp.path().join("repo").join("AGENTS.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "as scanned\n").unwrap();
+        Fixture { tmp, cfg, store, file }
+    }
+
+    /// A report for the fixture's file as it is on disk now.
+    fn report(f: &Fixture, severity: Severity) -> Report {
+        Report {
+            path: f.file.clone(),
+            sha256: sha256_file(&f.file, &f.cfg.scan).unwrap(),
+            effective_sha256: None,
+            size: 11,
+            truncated: false,
+            scanned_at: crate::store::now(),
+            severity,
+            scores: Scores {
+                content: 90,
+                provenance: 0,
+                shadow: 0,
+                final_score: 90,
+            },
+            findings: vec![],
+            provenance_reasons: vec![],
+            shadow_reasons: vec![],
+            context: Default::default(),
+            disposition: None,
+            suppressed: false,
+            changed_since_last_scan: true,
+            actions: vec![],
+            rule_pack_hash: None,
+        }
+    }
+
+    fn nothing_moved(f: &Fixture) {
+        assert!(f.file.exists(), "the file stays where it was");
+        assert!(!f.tmp.path().join("quarantine").exists(), "nothing was put in quarantine");
+        assert!(f.store.list_quarantine().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_that_changed_after_it_was_rated_is_left_alone() {
+        let f = fixture();
+        let mut r = report(&f, Severity::Critical);
+        std::fs::write(&f.file, "edited after the scan\n").unwrap();
+
+        let done = apply(&mut r, &f.cfg, &f.store, true);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(
+            done[0].starts_with("quarantine skipped: file changed since it was scanned"),
+            "{done:?}"
+        );
+        assert_eq!(r.disposition, None);
+        nothing_moved(&f);
+        assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "edited after the scan\n");
+        // The decision not to act is on record too.
+        let audit = f.store.audit_entries(10).unwrap();
+        assert!(
+            audit.iter().any(|e| e.2 == "action" && e.3.contains("quarantine skipped")),
+            "{audit:?}"
+        );
+    }
+
+    #[test]
+    fn only_unsuppressed_results_at_the_threshold_are_quarantined() {
+        let f = fixture();
+        let mut below = report(&f, Severity::Medium);
+        assert!(apply(&mut below, &f.cfg, &f.store, true).is_empty());
+        let mut pinned = report(&f, Severity::Critical);
+        pinned.suppressed = true;
+        assert!(apply(&mut pinned, &f.cfg, &f.store, true).is_empty());
+        let mut off = Config::default();
+        off.policy.quarantine_dir = f.cfg.policy.quarantine_dir.clone();
+        assert!(
+            apply(&mut report(&f, Severity::Critical), &off, &f.store, true).is_empty(),
+            "the default policy is report-only"
+        );
+        nothing_moved(&f);
+
+        // At the threshold, and already seen (not fresh): quarantine still applies.
+        let mut r = report(&f, Severity::High);
+        let done = apply(&mut r, &f.cfg, &f.store, false);
+        assert!(done.len() == 1 && done[0].starts_with("quarantined as #1"), "{done:?}");
+        assert_eq!(r.disposition.as_deref(), Some("quarantined"));
+        assert!(!f.file.exists());
+        let rows = f.store.list_quarantine().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].manual);
+        assert_eq!(std::fs::read_to_string(&rows[0].stored_path).unwrap(), "as scanned\n");
+        assert_eq!(
+            rows[0].report.as_ref().map(|r| r.severity),
+            Some(Severity::High),
+            "the reason is kept with the entry"
+        );
+    }
+
+    #[test]
+    fn entries_inside_archives_are_never_moved() {
+        let f = fixture();
+        let mut r = report(&f, Severity::Critical);
+        r.context.archive = Some(f.tmp.path().join("bundle.zip"));
+        let err = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap_err().to_string();
+        assert!(err.contains("inside archive") && err.contains("bundle.zip"), "{err}");
+        nothing_moved(&f);
+    }
+
+    #[test]
+    fn a_reserved_name_is_never_handed_out_twice() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let a = reserve(tmp.path(), "s").unwrap();
+        let b = reserve(tmp.path(), "s").unwrap();
+        assert_eq!(a, tmp.path().join("s.quarantined"));
+        assert_eq!(b, tmp.path().join("s-1.quarantined"));
+        // Released only by removal.
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(reserve(tmp.path(), "s").unwrap(), a);
+    }
+
+    #[test]
+    fn twins_quarantined_at_the_same_moment_are_all_kept() {
+        let f = fixture();
+        let twins: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let p = f.tmp.path().join(format!("twin{i}")).join("AGENTS.md");
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &p,
+                    "as scanned
+",
+                )
+                .unwrap();
+                p
+            })
+            .collect();
+        let db = f.tmp.path().join("state.db");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(twins.len()));
+        let handles: Vec<_> = twins
+            .iter()
+            .map(|p| {
+                let (p, db, cfg, start) = (p.clone(), db.clone(), f.cfg.clone(), start.clone());
+                let mut r = report(&f, Severity::High);
+                r.path = p.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&db).unwrap();
+                    start.wait();
+                    quarantine(&p, &r.sha256, &cfg, &store, &r, false)
+                        .map(|(_, d)| d)
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        let mut stored: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+        stored.sort();
+        stored.dedup();
+        assert_eq!(stored.len(), twins.len(), "each twin has its own name: {stored:?}");
+        for d in &stored {
+            assert_eq!(
+                std::fs::read_to_string(d).unwrap(),
+                "as scanned
+"
+            );
+        }
+        assert!(twins.iter().all(|p| !p.exists()));
+    }
+
+    #[test]
+    fn manual_quarantine_is_marked_and_restores_into_a_missing_folder() {
+        let f = fixture();
+        let r = report(&f, Severity::Low);
+        let (id, dest) = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+        assert!(dest.starts_with(f.tmp.path().join("quarantine")));
+        assert!(f.store.list_quarantine().unwrap()[0].manual);
+        let note: serde_json::Value = serde_json::from_slice(&std::fs::read(dest.with_extension("json")).unwrap()).unwrap();
+        assert_eq!(note["manual"], true);
+
+        // The folder it came from has since been removed: restore recreates it.
+        std::fs::remove_dir(f.file.parent().unwrap()).unwrap();
+        assert_eq!(restore(id, &f.store).unwrap(), f.file);
+        assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "as scanned\n");
+        assert!(!dest.exists() && !dest.with_extension("json").exists());
+        assert!(f.store.audit_verify().is_ok());
+    }
 }

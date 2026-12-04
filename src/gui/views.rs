@@ -532,12 +532,14 @@ impl DoubleAgentApp {
     fn restore_entry(&mut self, row: &QuarantineRow, whitelist: bool) -> Result<String> {
         let store = Store::open(&self.db_path)?;
         if whitelist {
-            store.add_allow(
-                "pin",
-                &row.original_path,
-                Some(&row.sha256),
-                Some("whitelisted from the Quarantine tab"),
-            )?;
+            // Pins compare the effective hash; the quarantine's verdict carries it when the
+            // file imported or ran others (only if it is still the same content).
+            let pin = row
+                .report
+                .as_ref()
+                .filter(|r| r.sha256 == row.sha256)
+                .map_or(row.sha256.as_str(), |r| r.effective());
+            store.add_allow("pin", &row.original_path, Some(pin), Some("whitelisted from the Quarantine tab"))?;
             store.audit("allow", &format!("pin {} (from quarantine #{})", row.original_path, row.id))?;
         }
         let path = doubleagent::policy::restore(row.id, &store)?;
@@ -787,8 +789,11 @@ fn options_form(ui: &mut Ui, draft: &mut Draft, action: &mut Option<OptionsActio
         list_editor(ui, &mut draft.exclude_dirs, 4);
         let mut max_kb = draft.cfg.scan.max_file_size / 1024;
         ui.horizontal(|ui| {
-            ui.label("Largest file to read");
-            ui.add(egui::DragValue::new(&mut max_kb).range(1..=65536).suffix(" KB"));
+            ui.label("Analyze at most");
+            ui.add(egui::DragValue::new(&mut max_kb).range(1..=65536).suffix(" KB"))
+                .on_hover_text(
+                    "Larger files are still hashed in full; only their first part is analyzed, and they get a finding saying so.",
+                );
         });
         draft.cfg.scan.max_file_size = max_kb * 1024;
         ui.checkbox(&mut draft.cfg.scan.follow_symlinks, "Follow symlinks and junctions");

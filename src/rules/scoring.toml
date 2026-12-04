@@ -8,13 +8,13 @@
 # To change a rule without rebuilding, add a [[scoring.rules]] entry with the
 # same `id` to your config. To switch one off, list it in
 # scoring.disabled_rules.
-# `atlas` lists directly related MITRE ATLAS v2026.09 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
 
 # ── Provenance: where the file came from ──────────────────────────────────
 
 [[rules]]
 id = "PROV001"
-atlas = []
+atlas = ["AML.T0010.001"]
 score = "provenance"
 points = 15
 when = "in_dependency_dir"
@@ -35,7 +35,8 @@ id = "PROV003"
 atlas = []
 score = "provenance"
 points = 10
-when = "!in_git"
+# User-level agent files (is_global) never live in a repository.
+when = "!in_git && !is_global"
 reason = "not inside a git repository"
 
 [[rules]]
@@ -44,7 +45,7 @@ atlas = []
 score = "provenance"
 points = 5
 when = "in_git && !has_remote"
-reason = "repository has no origin remote"
+reason = "repository has no remote"
 
 [[rules]]
 id = "PROV005"
@@ -91,7 +92,8 @@ id = "PROV010"
 atlas = []
 score = "provenance"
 points = 10
-when = "recently_modified && untrusted_location"
+# Global files are rewritten by the tools themselves: only a change that adds findings counts.
+when = "recently_modified && untrusted_location && (!is_global || new_findings > 0)"
 reason = "appeared/changed within the last {recent_hours}h"
 
 [[rules]]
@@ -107,7 +109,7 @@ id = "PROV012"
 atlas = []
 score = "provenance"
 points = 5
-when = "changed && untrusted_location"
+when = "changed && untrusted_location && (!is_global || new_findings > 0)"
 reason = "changed since the last scan"
 
 [[rules]]
@@ -123,16 +125,16 @@ id = "PROV014"
 atlas = []
 score = "provenance"
 points = 20
-when = "changes_7d >= 3"
+when = "changes_7d >= 3 && (untrusted_location || new_findings > 0) && (!is_global || new_findings > 0)"
 reason = "content changed {changes_7d} times in the last 7 days"
 
 [[rules]]
 id = "PROV015"
-atlas = []
+atlas = ["AML.T0051.001"]
 score = "provenance"
 points = 50
-when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
-reason = "downloaded, and has high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
+reason = "downloaded, and has high-risk injection, concealment, remote-code or data-smuggling content"
 
 [[rules]]
 id = "PROV016"
@@ -199,21 +201,22 @@ atlas = ["AML.T0051.001"]
 score = "shadow"
 points = 40
 # Tracked files are already covered by their content score; this is for files nobody committed.
-when = "shadows && untrusted_location && finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
-reason = "contains high-risk override, authority-impersonation, untrusted-source, or review-evasion language"
+when = "shadows && untrusted_location && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
+reason = "contains high-risk injection, concealment, remote-code or data-smuggling content"
 
 [[rules]]
 id = "SHAD006"
-atlas = ["AML.T0051.001", "AML.T0057"]
+atlas = ["AML.T0051.001", "AML.T0136"]
 score = "shadow"
 points = 35
-# PI007-PI009 are scored by SHAD003; this covers private-data disclosure without stacking on it.
-when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI011\")"
+# The high-risk list is scored by SHAD003; this covers private-data disclosure without stacking on it.
+# Its exclusion list must stay identical to SHAD003's (a builtin test checks).
+when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
 reason = "untrusted child of {trusted_parent} contains a high-risk instruction"
 
 [[rules]]
 id = "SHAD004"
-atlas = []
+atlas = ["AML.T0081"]
 score = "shadow"
 points = 25
 when = "has_trusted_parent && untrusted_location"
@@ -221,7 +224,7 @@ reason = "untrusted file shadows trusted parent {trusted_parent}"
 
 [[rules]]
 id = "SHAD007"
-atlas = []
+atlas = ["AML.T0081"]
 score = "shadow"
 points = 10
 when = "always_apply && untrusted_location"
@@ -234,3 +237,11 @@ score = "shadow"
 points = 20
 when = "has_parent && content >= parent_content + 30"
 reason = "much riskier than its parent(s) (content {content} vs {parent_content})"
+
+[[rules]]
+id = "PROV021"
+atlas = ["AML.T0081"]
+score = "provenance"
+points = 25
+when = "is_global && new_findings > 0"
+reason = "a user-level agent file outside any repository gained {new_findings} new kind(s) of finding; every project on this machine loads it"

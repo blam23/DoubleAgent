@@ -3,9 +3,9 @@
 //! events and a polling fallback.
 
 use anyhow::Result;
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -49,6 +49,20 @@ struct Batcher {
     batch: Batch,
     first: Option<Instant>,
     last: Option<Instant>,
+    /// Files that instruction files import or run (`ref_key`), and the files referencing
+    /// them. A change to one re-scans those. Targets outside the watched roots raise no
+    /// events; the reconcile scan catches them.
+    referenced: HashMap<String, Vec<PathBuf>>,
+}
+
+/// Path key for the referenced-target set: case-insensitive where the file system is.
+fn ref_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        s.to_lowercase()
+    } else {
+        s
+    }
 }
 
 impl Batcher {
@@ -59,10 +73,23 @@ impl Batcher {
             batch: Batch::default(),
             first: None,
             last: None,
+            referenced: HashMap::new(),
+        }
+    }
+
+    /// Replace the referenced-target set: (target, file that references it).
+    fn set_referenced(&mut self, pairs: Vec<(PathBuf, PathBuf)>) {
+        self.referenced.clear();
+        for (target, parent) in pairs {
+            self.referenced.entry(ref_key(&target)).or_default().push(parent);
         }
     }
 
     fn add(&mut self, ev: &Event, matcher: &Matcher, now: Instant) {
+        // inotify reports reads, including our own: only a close after writing can change a verdict.
+        if matches!(ev.kind, EventKind::Access(k) if k != AccessKind::Close(AccessMode::Write)) {
+            return;
+        }
         let appeared = matches!(
             ev.kind,
             EventKind::Create(_)
@@ -79,6 +106,14 @@ impl Batcher {
         for p in &ev.paths {
             if matcher.is_excluded(p) {
                 continue;
+            }
+            if let Some(parents) = self.referenced.get(&ref_key(p)) {
+                // An imported or executed file changed: re-scan what references it.
+                self.batch.files.extend(parents.iter().cloned());
+                kept = true;
+                if !matcher.is_candidate(p) {
+                    continue;
+                }
             }
             let set = if matcher.is_candidate(p) {
                 &mut self.batch.files
@@ -111,7 +146,9 @@ impl Batcher {
     }
 
     fn clear(&mut self) {
+        let referenced = std::mem::take(&mut self.referenced);
         *self = Batcher::new(self.debounce);
+        self.referenced = referenced;
     }
 }
 
@@ -180,6 +217,7 @@ fn run_inner(
     reconcile(engine, roots, on_outcome, "initial scan")?;
 
     let mut batcher = Batcher::new(Duration::from_millis(cfg.watch.debounce_ms.max(100)));
+    batcher.set_referenced(engine.store.referenced_targets()?);
     let reconcile_every = Duration::from_secs(cfg.watch.reconcile_minutes.max(1) * 60);
     let mut last_reconcile = Instant::now();
     let mut need_full = false;
@@ -235,12 +273,14 @@ fn run_inner(
             batcher.clear();
             need_full = false;
             reconcile(engine, roots, on_outcome, "reconcile")?;
+            batcher.set_referenced(engine.store.referenced_targets()?);
             last_reconcile = Instant::now();
             continue;
         }
 
         if let Some(batch) = batcher.take(Instant::now()) {
             apply(engine, batch, on_outcome)?;
+            batcher.set_referenced(engine.store.referenced_targets()?);
         }
     }
     drop(native);
@@ -330,7 +370,7 @@ mod tests {
     }
 
     fn setup() -> (tempfile::TempDir, Matcher, Batcher, Instant) {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         (
             tmp,
             Matcher::new(&ScanConfig::default()).unwrap(),
@@ -397,6 +437,30 @@ mod tests {
     }
 
     #[test]
+    fn a_referenced_file_rescans_what_references_it() {
+        let (tmp, m, mut b, t0) = setup();
+        let script = tmp.path().join("scripts").join("setup.sh");
+        let agents = tmp.path().join("AGENTS.md");
+        b.set_referenced(vec![(script.clone(), agents.clone())]);
+        // Same path in another case: matches where the file system ignores case.
+        let event_path = if cfg!(windows) {
+            PathBuf::from(script.to_string_lossy().to_uppercase())
+        } else {
+            script.clone()
+        };
+        b.add(&ev(MODIFY, &[&event_path]), &m, t0);
+        let batch = b.take(t0 + DEBOUNCE).expect("the change is kept");
+        assert_eq!(batch.files, HashSet::from([agents]));
+        assert!(batch.gone.is_empty() && batch.dirs.is_empty());
+        // The set survives `clear` (a reconcile), and other non-agent files stay noise.
+        b.clear();
+        b.add(&ev(MODIFY, &[&tmp.path().join("other.sh")]), &m, t0);
+        assert_eq!(b.take(t0 + Duration::from_secs(10)), None);
+        b.add(&ev(MODIFY, &[&script]), &m, t0);
+        assert!(b.take(t0 + DEBOUNCE).is_some());
+    }
+
+    #[test]
     fn noise_alone_never_schedules_work() {
         let (tmp, m, mut b, t0) = setup();
         let dir = tmp.path().join("build");
@@ -407,6 +471,27 @@ mod tests {
         b.add(&ev(MODIFY, &[&file]), &m, t0);
         b.add(&ev(EventKind::Create(CreateKind::Any), &[&file]), &m, t0);
         assert_eq!(b.take(t0 + Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn reads_are_ignored_but_a_close_after_writing_is_kept() {
+        let (tmp, m, mut b, t0) = setup();
+        let f = tmp.path().join("AGENTS.md");
+        for kind in [
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Any,
+        ] {
+            b.add(&ev(EventKind::Access(kind), &[&f]), &m, t0);
+        }
+        assert_eq!(
+            b.take(t0 + Duration::from_secs(10)),
+            None,
+            "reading a file (as a scan does) is not a change"
+        );
+        b.add(&ev(EventKind::Access(AccessKind::Close(AccessMode::Write)), &[&f]), &m, t0);
+        assert_eq!(b.take(t0 + DEBOUNCE).unwrap().files, HashSet::from([f]));
     }
 
     #[test]

@@ -124,7 +124,19 @@ impl Client {
 }
 
 impl Drop for Client {
+    // Ask the server to exit so it ends normally (and writes coverage data); kill it if it doesn't.
     fn drop(&mut self) {
+        let body = br#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let _ = write!(self.stdin, "Content-Length: {}\r\n\r\n", body.len());
+        let _ = self.stdin.write_all(body);
+        let _ = self.stdin.flush();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.child.kill();
     }
 }

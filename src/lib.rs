@@ -3,10 +3,12 @@
 pub mod analyzer;
 pub mod archive;
 pub mod atlas;
+pub mod baseline;
 pub mod config;
 pub mod engine;
 pub mod enrich;
 pub mod expr;
+pub mod gitdiff;
 pub mod imports;
 pub mod model;
 pub mod output;

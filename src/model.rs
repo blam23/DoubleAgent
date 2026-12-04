@@ -82,6 +82,18 @@ pub struct Finding {
     /// The offending text, with invisible characters escaped as <U+XXXX>.
     pub excerpt: String,
     pub reason: String,
+    /// Halved because it sits under a prohibition heading ("## Never do this"). Such hits still
+    /// count toward attack chains; kept here because chains are rebuilt from findings alone.
+    #[serde(skip)]
+    pub halved_by_section: bool,
+    /// How many more findings of this rule the file has that are not listed (at most 15 are
+    /// listed per rule). Set on the last one listed; left out of JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Provenance signals gathered by the context enricher.
@@ -127,6 +139,10 @@ pub struct Scores {
 pub struct Report {
     pub path: PathBuf,
     pub sha256: String,
+    /// The file's hash combined with those of the files it imports or runs; what change
+    /// detection, history and pins compare. Absent when it equals `sha256` (no references).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_sha256: Option<String>,
     pub size: u64,
     pub truncated: bool,
     pub scanned_at: String,
@@ -142,4 +158,15 @@ pub struct Report {
     pub suppressed: bool,
     pub changed_since_last_scan: bool,
     pub actions: Vec<String>,
+    /// SHA-256 identifying the user rule files (`rules.d`, `analyzer.rule_dirs`) the file was
+    /// analyzed with. Absent when no user rules were loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_pack_hash: Option<String>,
+}
+
+impl Report {
+    /// The hash change detection compares: `effective_sha256`, or `sha256` without references.
+    pub fn effective(&self) -> &str {
+        self.effective_sha256.as_deref().unwrap_or(&self.sha256)
+    }
 }

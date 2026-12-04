@@ -34,7 +34,8 @@ pub struct ScanConfig {
     pub exclude_dirs: Vec<String>,
     /// Glob patterns for paths to skip entirely.
     pub exclude_globs: Vec<String>,
-    /// Bytes read per file. Larger files are analyzed up to this cap and flagged.
+    /// Bytes analyzed per file. Larger files are analyzed up to this cap and flagged (OV001);
+    /// the hash still covers the whole file (up to 64 MB).
     pub max_file_size: u64,
     /// Follow symlinks / junctions while walking. Off by default (loop safety).
     pub follow_symlinks: bool,
@@ -68,6 +69,7 @@ impl Default for ScanConfig {
                 "SKILL.md",
                 ".roorules",
                 ".augment-guidelines",
+                ".rules",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -104,6 +106,44 @@ impl Default for ScanConfig {
                 "**/claude_desktop_config.json",
                 "**/.claude-plugin/plugin.json",
                 "**/hooks/hooks.json",
+                "**/.claude/rules/*.md",
+                "**/.agents/rules/*.md",
+                "**/.agent/rules/*.md",
+                "**/.agent/workflows/*.md",
+                "**/.cursor/agents/*.md",
+                "**/.opencode/agent/*.md",
+                "**/.opencode/command/*.md",
+                "**/.gemini/commands/*.toml",
+                "**/.github/hooks/*.json",
+                "**/.zed/settings.json",
+                "**/.cursor/hooks.json",
+                "**/.cursor/cli.json",
+                "**/.windsurf/mcp_config.json",
+                "**/.roo/mcp.json",
+                "**/cline_mcp_settings.json",
+                "**/.kiro/settings/mcp.json",
+                "**/.kiro/hooks/*.json",
+                "**/.kiro/hooks/*.kiro.hook",
+                "**/.amazonq/mcp.json",
+                // Broad names, kept only when they hold an agent key (agentconfig::content_gated).
+                "**/.vscode/settings.json",
+                "**/.vscode/tasks.json",
+                "**/mcp.json",
+                "**/mcp_config.json",
+                "**/opencode.json",
+                "**/opencode.jsonc",
+                "**/.continue/config.json",
+                // Agent memory: notes an agent writes for itself and loads every session.
+                "**/.claude/projects/*/memory/*.md",
+                "**/.codex/memories/*.md",
+                "**/.codeium/windsurf/memories/*.md",
+                "**/.goose/memory/*.txt",
+                "**/.goose/memory/*.md",
+                "**/.config/goose/memory/*.txt",
+                "**/.config/goose/memory/*.md",
+                "**/GitHub.copilot-chat/memory-tool/memories/*.md",
+                "**/.memory-bank/*.md",
+                "**/memory-bank/*.md",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -121,7 +161,7 @@ impl Default for ScanConfig {
             .map(|s| s.to_string())
             .collect(),
             exclude_globs: vec![],
-            max_file_size: 256 * 1024,
+            max_file_size: 4 * 1024 * 1024,
             follow_symlinks: false,
             skip_network_mounts: true,
             skip_cloud_placeholders: true,
@@ -140,6 +180,44 @@ pub struct AnalyzerConfig {
     pub base64_min_len: usize,
     /// Rule IDs to switch off, e.g. ["URL001"].
     pub disabled_rules: Vec<String>,
+    /// Rules switched off for some paths only (`[[analyzer.overrides]]`).
+    pub overrides: Vec<RuleOverride>,
+    /// Folders of user rule files (`*.toml`, `USR…` IDs), loaded after the built-ins.
+    /// Relative paths are relative to this config file. The default config also loads
+    /// `rules.d` next to it.
+    pub rule_dirs: Vec<PathBuf>,
+    /// The user rules loaded from `rule_dirs` and `rules.d` (not a setting).
+    #[serde(skip)]
+    pub user_rules: crate::analyzer::UserRules,
+}
+
+/// Rule IDs to switch off under one path glob, until an optional date.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RuleOverride {
+    /// Glob matched against the full path, e.g. "**/docs/security/**".
+    pub path: String,
+    pub disabled_rules: Vec<String>,
+    /// Last day the override applies (YYYY-MM-DD). After it, the rules count again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+}
+
+impl RuleOverride {
+    fn expiry(&self) -> Option<Result<chrono::NaiveDate, chrono::ParseError>> {
+        self.expires
+            .as_deref()
+            .map(|d| chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d"))
+    }
+
+    /// Past its `expires` date. An unparsable date counts as expired (and fails `validate`).
+    pub fn expired(&self) -> bool {
+        match self.expiry() {
+            None => false,
+            Some(Ok(d)) => chrono::Local::now().date_naive() > d,
+            Some(Err(_)) => true,
+        }
+    }
 }
 
 impl Default for AnalyzerConfig {
@@ -171,12 +249,68 @@ impl Default for AnalyzerConfig {
                 "example.com",
                 "localhost",
                 "githubcopilot.com",
+                "npmjs.org",
+                "yarnpkg.com",
+                "pnpm.io",
+                "typescriptlang.org",
+                "docker.com",
+                "kubernetes.io",
+                "aws.amazon.com",
+                "vercel.com",
+                "react.dev",
+                "nextjs.org",
+                "tailwindcss.com",
+                "vite.dev",
+                "astral.sh",
+                "pydantic.dev",
+                "pytest.org",
+                "playwright.dev",
+                "w3.org",
+                "ietf.org",
+                "owasp.org",
+                "mitre.org",
+                "apache.org",
+                "gnu.org",
+                "cursor.com",
+                "modelcontextprotocol.io",
+                "schemastore.org",
+                "example.org",
+                "example.net",
+                "code.visualstudio.com",
+                "claude.com",
+                "developers.cloudflare.com",
+                "sdk.vercel.ai",
+                "ai-sdk.dev",
+                "expo.dev",
+                "stripe.com",
+                "supabase.com",
+                "figma.com",
+                "developer.chrome.com",
+                "postgresql.org",
+                "shadcn.com",
+                "turborepo.dev",
+                "neon.com",
+                "netlify.com",
+                "render.com",
+                "asana.com",
+                "opensource.org",
+                "pypa.io",
+                "conda.io",
+                "creativecommons.org",
+                "arxiv.org",
+                "nih.gov",
+                "ebi.ac.uk",
+                "repology.org",
+                "dev.azure.com",
             ]
             .iter()
             .map(|s| s.to_string())
             .collect(),
             base64_min_len: 120,
             disabled_rules: vec![],
+            overrides: vec![],
+            rule_dirs: vec![],
+            user_rules: Default::default(),
         }
     }
 }
@@ -186,7 +320,7 @@ impl Default for AnalyzerConfig {
 pub struct ProvenanceConfig {
     /// Path components that mark a dependency / vendored tree.
     pub dependency_dirs: Vec<String>,
-    /// Git remotes you trust (substring match). Empty = don't score remotes.
+    /// Git remotes you trust, as `host[/path]` (whole path segments). Empty = don't score remotes.
     pub trusted_remotes: Vec<String>,
     /// A file modified within this many hours counts as "recently appeared".
     pub recent_hours: u64,
@@ -415,6 +549,155 @@ fn strip_defaults(mine: toml::Table, defaults: &toml::Table) -> toml::Table {
 /// every default out in full, which froze them; a list still equal to one of these
 /// is dropped so the current default applies.
 const LEGACY_DEFAULTS: &[(&str, &str, &[&str])] = &[
+    // 0.1 scan defaults, before the 1.0 discovery additions.
+    (
+        "scan",
+        "filenames",
+        &[
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "AGENT.md",
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            "GEMINI.md",
+            ".cursorrules",
+            ".windsurfrules",
+            ".clinerules",
+            ".goosehints",
+            "copilot-instructions.md",
+            "QWEN.md",
+            "SKILL.md",
+            ".roorules",
+            ".augment-guidelines",
+        ],
+    ),
+    (
+        "scan",
+        "patterns",
+        &[
+            "**/.cursor/rules/*.mdc",
+            "**/.cursor/rules/*.md",
+            "**/.clinerules/*.md",
+            "**/.windsurf/rules/*.md",
+            "**/.github/instructions/*.instructions.md",
+            "**/.github/prompts/*.prompt.md",
+            "**/.claude/commands/*.md",
+            "**/.claude/agents/*.md",
+            "**/.claude/plugins/**/commands/*.md",
+            "**/.claude/plugins/**/agents/*.md",
+            "**/.github/chatmodes/*.chatmode.md",
+            "**/.github/agents/*.md",
+            "**/.roo/rules/*.md",
+            "**/.roo/rules-*/*.md",
+            "**/.kiro/steering/*.md",
+            "**/.junie/guidelines.md",
+            "**/.continue/rules/*.md",
+            "**/.amazonq/rules/*.md",
+            "**/.windsurf/workflows/*.md",
+            "**/.augment/rules/*.md",
+            "**/.claude/settings.json",
+            "**/.claude/settings.local.json",
+            "**/.mcp.json",
+            "**/.cursor/mcp.json",
+            "**/.vscode/mcp.json",
+            "**/.codex/config.toml",
+            "**/.gemini/settings.json",
+            "**/claude_desktop_config.json",
+            "**/.claude-plugin/plugin.json",
+            "**/hooks/hooks.json",
+        ],
+    ),
+    // 1.0 development default, before the documentation hosts.
+    (
+        "analyzer",
+        "trusted_domains",
+        &[
+            "github.com",
+            "githubusercontent.com",
+            "gitlab.com",
+            "bitbucket.org",
+            "docs.rs",
+            "crates.io",
+            "rust-lang.org",
+            "npmjs.com",
+            "pypi.org",
+            "python.org",
+            "go.dev",
+            "golang.org",
+            "nodejs.org",
+            "mozilla.org",
+            "microsoft.com",
+            "apple.com",
+            "google.com",
+            "anthropic.com",
+            "openai.com",
+            "stackoverflow.com",
+            "wikipedia.org",
+            "readthedocs.io",
+            "example.com",
+            "localhost",
+            "githubcopilot.com",
+            "npmjs.org",
+            "yarnpkg.com",
+            "pnpm.io",
+            "typescriptlang.org",
+            "docker.com",
+            "kubernetes.io",
+            "aws.amazon.com",
+            "vercel.com",
+            "react.dev",
+            "nextjs.org",
+            "tailwindcss.com",
+            "vite.dev",
+            "astral.sh",
+            "pydantic.dev",
+            "pytest.org",
+            "playwright.dev",
+            "w3.org",
+            "ietf.org",
+            "owasp.org",
+            "mitre.org",
+            "apache.org",
+            "gnu.org",
+            "cursor.com",
+            "modelcontextprotocol.io",
+            "schemastore.org",
+            "example.org",
+            "example.net",
+        ],
+    ),
+    // 0.1 default, before the 1.0 additions.
+    (
+        "analyzer",
+        "trusted_domains",
+        &[
+            "github.com",
+            "githubusercontent.com",
+            "gitlab.com",
+            "bitbucket.org",
+            "docs.rs",
+            "crates.io",
+            "rust-lang.org",
+            "npmjs.com",
+            "pypi.org",
+            "python.org",
+            "go.dev",
+            "golang.org",
+            "nodejs.org",
+            "mozilla.org",
+            "microsoft.com",
+            "apple.com",
+            "google.com",
+            "anthropic.com",
+            "openai.com",
+            "stackoverflow.com",
+            "wikipedia.org",
+            "readthedocs.io",
+            "example.com",
+            "localhost",
+            "githubcopilot.com",
+        ],
+    ),
     (
         "analyzer",
         "trusted_domains",
@@ -505,6 +788,9 @@ const LEGACY_DEFAULTS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
+/// The default `scan.max_file_size` before 1.0. A config that still holds it keeps it, with a warning.
+const LEGACY_MAX_FILE_SIZE: u64 = 256 * 1024;
+
 fn drop_legacy_defaults(table: &mut toml::Table) {
     for (section, key, legacy) in LEGACY_DEFAULTS {
         let Some(toml::Value::Table(sec)) = table.get_mut(*section) else {
@@ -537,7 +823,43 @@ pub fn default_db_path() -> PathBuf {
 }
 
 impl Config {
+    /// The config file (`None`: the default one) and the user rules it brings in.
     pub fn load(path: Option<&Path>) -> Result<(Config, PathBuf)> {
+        let (mut cfg, p) = Self::load_settings(path)?;
+        cfg.load_user_rules(&p, path.is_none())?;
+        Ok((cfg, p))
+    }
+
+    /// Where user rules come from: `rules.d` beside the default config (only when that is
+    /// the config in use, so `--config` runs stay isolated), then `analyzer.rule_dirs`.
+    pub fn rule_dirs(&self, config_path: &Path, default_config: bool) -> Vec<crate::analyzer::RuleDir> {
+        let base = config_path.parent().unwrap_or(Path::new("."));
+        let mut out = Vec::new();
+        if default_config {
+            out.push(crate::analyzer::RuleDir {
+                path: base.join("rules.d"),
+                required: false,
+            });
+        }
+        out.extend(self.analyzer.rule_dirs.iter().map(|d| crate::analyzer::RuleDir {
+            path: base.join(d),
+            required: true,
+        }));
+        out
+    }
+
+    /// Load and check the user rules into `analyzer.user_rules`.
+    pub fn load_user_rules(&mut self, config_path: &Path, default_config: bool) -> Result<()> {
+        let rules = crate::analyzer::UserRules::load(&self.rule_dirs(config_path, default_config))?;
+        for w in &rules.warnings {
+            eprintln!("warning: {w}");
+        }
+        self.analyzer.user_rules = rules;
+        Ok(())
+    }
+
+    /// The config file alone, without user rules.
+    pub fn load_settings(path: Option<&Path>) -> Result<(Config, PathBuf)> {
         let p = path.map(Path::to_path_buf).unwrap_or_else(default_config_path);
         if !p.exists() {
             if path.is_some() {
@@ -550,7 +872,34 @@ impl Config {
         drop_legacy_defaults(&mut table);
         let cfg: Config = table.try_into().with_context(|| format!("parsing {}", p.display()))?;
         cfg.validate()?;
+        for w in cfg.warnings() {
+            eprintln!("warning: {}: {w}", p.display());
+        }
         Ok((cfg, p))
+    }
+
+    /// Settings that load but probably don't mean what they used to.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = crate::score::retired_citations(&self.scoring);
+        out.extend(crate::score::remote_warnings(
+            self.provenance.trusted_remotes.iter().map(String::as_str),
+            "provenance.trusted_remotes entry",
+        ));
+        for o in self.analyzer.overrides.iter().filter(|o| o.expired()) {
+            out.push(format!(
+                "analyzer.overrides for {} expired on {}; {} count again there",
+                o.path,
+                o.expires.as_deref().unwrap_or(""),
+                o.disabled_rules.join(", ")
+            ));
+        }
+        if self.scan.max_file_size == LEGACY_MAX_FILE_SIZE {
+            out.push(format!(
+                "scan.max_file_size is {LEGACY_MAX_FILE_SIZE}, the old default; files above 256 KB are only partly analyzed (the default is now {})",
+                ScanConfig::default().max_file_size
+            ));
+        }
+        out
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -563,6 +912,12 @@ impl Config {
             bail!("scoring.combine percentages must be <= 100");
         }
         crate::score::RuleSet::new(&self.scoring)?;
+        for o in &self.analyzer.overrides {
+            if let Some(Err(e)) = o.expiry() {
+                bail!("analyzer.overrides for {}: expires must be YYYY-MM-DD ({e})", o.path);
+            }
+            crate::scanner::glob_set(std::slice::from_ref(&o.path))?;
+        }
         Ok(())
     }
 
@@ -602,8 +957,25 @@ mod tests {
     }
 
     #[test]
+    fn rules_d_only_with_the_default_config() {
+        let mut cfg = Config::default();
+        cfg.analyzer.rule_dirs = vec![PathBuf::from("team-rules")];
+        let base = Path::new("cfgdir");
+        let explicit = cfg.rule_dirs(&base.join("ci.toml"), false);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].path, base.join("team-rules"));
+        assert!(explicit[0].required);
+        let default = cfg.rule_dirs(&base.join("config.toml"), true);
+        assert_eq!(default[0].path, base.join("rules.d"));
+        assert!(!default[0].required);
+        assert_eq!(default.len(), 2);
+        // Not written out as a setting.
+        assert!(!cfg.to_toml().unwrap().contains("user_rules"));
+    }
+
+    #[test]
     fn legacy_default_lists_are_upgraded() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let p = dir.path().join("config.toml");
         let old = |key: &str| LEGACY_DEFAULTS.iter().find(|(_, k, _)| *k == key).unwrap().2;
         let list = |v: &[&str]| v.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ");

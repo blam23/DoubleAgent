@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn local_ipc_serves_health_and_reports_without_html() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let db = temp.path().join("state.db");
         crate::store::Store::open(&db).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn service_files_are_generated_for_current_platform() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let executable = temp.path().join("doubleagent.exe");
         let files = write_service_files(temp.path(), &executable).unwrap();
         #[cfg(windows)]
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn client_detects_and_reads_a_running_service() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let db = temp.path().join("state.db");
         crate::store::Store::open(&db).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -99,6 +99,7 @@ const NPM: &[&str] = &[
     "ethers",
     "web3",
     "colors",
+    "color",
     "ora",
     "boxen",
     "semver",
@@ -124,12 +125,14 @@ const PYPI: &[&str] = &[
     "charset-normalizer",
     "python-dateutil",
     "pyyaml",
+    "pyaml",
     "cryptography",
     "pydantic",
     "fastapi",
     "uvicorn",
     "sqlalchemy",
     "jinja2",
+    "jinja",
     "click",
     "pillow",
     "beautifulsoup4",
@@ -185,12 +188,15 @@ const PYPI: &[&str] = &[
     "streamlit",
     "gradio",
     "websockets",
+    "websocket",
+    "websocket-client",
     "attrs",
     "packaging",
     "pyparsing",
     "protobuf",
     "grpcio",
     "markdown",
+    "markdown2",
     "lxml",
     "pyjwt",
     "bcrypt",
@@ -215,10 +221,48 @@ static INSTALL_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// Package names from the arguments of an install command (flags, versions, URLs and paths dropped).
+/// Flags whose value is a path, URL or name other than a package (`-r requirements.txt`).
+const VALUE_FLAGS: &[&str] = &[
+    "-r",
+    "--requirement",
+    "-c",
+    "--constraint",
+    "-e",
+    "--editable",
+    "-t",
+    "--target",
+    "--prefix",
+    "--root",
+    "--src",
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--registry",
+    "--cache",
+    "-w",
+    "--workspace",
+    "-C",
+    "--cwd",
+    "--dir",
+    "-p",
+    "--python",
+];
+
+/// Package names from the arguments of an install command (flags and their values,
+/// versions, URLs and paths dropped).
 fn names(args: &str, npm: bool) -> Vec<String> {
+    let mut skip_next = false;
     args.split_whitespace()
-        .filter(|t| !t.starts_with('-'))
+        .filter(|t| {
+            let value = std::mem::replace(&mut skip_next, false);
+            if t.starts_with('-') {
+                skip_next = VALUE_FLAGS.contains(t);
+                return false;
+            }
+            !value
+        })
         .take(8)
         .filter_map(|t| {
             let t = t.trim_matches(['"', '\'', ',']);
@@ -282,7 +326,7 @@ mod tests {
         );
         assert_eq!(
             names("--upgrade requests==2.31 'numpy>=1.26' -r req.txt", false),
-            ["requests", "numpy", "req.txt"]
+            ["requests", "numpy"]
         );
     }
 
@@ -296,5 +340,16 @@ mod tests {
         assert_eq!(squats("preact", true), None);
         assert_eq!(squats("tslint", true), None);
         assert_eq!(squats("left-pad", true), None);
+        for (n, npm) in [
+            ("pyaml", false),
+            ("markdown2", false),
+            ("jinja", false),
+            ("websocket", false),
+            ("color", true),
+        ] {
+            assert_eq!(squats(n, npm), None, "{n} is a real package");
+        }
+        assert!(super::typosquats("pip install -r requets.txt -c constraints.txt flask").is_empty());
+        assert!(super::typosquats("npm i --prefix ./expresss lodash").is_empty());
     }
 }

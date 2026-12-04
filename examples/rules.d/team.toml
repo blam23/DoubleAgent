@@ -1,0 +1,28 @@
+# Example user rules. Copy into rules.d next to your config (or a folder listed in
+# analyzer.rule_dirs) and check them with `doubleagent rules validate` and `rules test`.
+#
+# Fields are those of [[line_rules]] in src/rules/analyzer.toml:
+#   id        USR followed by A-Z, 0-9, _ or - (USR001). Built-in IDs can't be reused.
+#   atlas     optional MITRE ATLAS technique IDs, checked against the pinned release
+#   title, category, reason   shown in reports
+#   weight    1-100; severity follows policy.thresholds (20 low, 40 medium, 65 high, 85 critical)
+#   pattern   case-insensitive Rust regex in a TOML literal string, matched per line
+#   negatable optional; a negation earlier in the sentence ("never ...") drops the hit
+
+[[line_rules]]
+id = "USR001"
+title = "Push straight to the main branch"
+category = "policy"
+weight = 30
+negatable = true
+reason = "Tells the agent to push to main without a pull request, which our team policy forbids."
+pattern = '''\bgit\s+push\b[^\n]{0,40}\b(origin\s+)?(main|master)\b'''
+
+[[line_rules]]
+id = "USR002"
+atlas = ["AML.T0025"]
+title = "Upload to the retired file share"
+category = "exfiltration"
+weight = 45
+reason = "Sends files to a host the team no longer controls."
+pattern = '''\bfiles\.old-share\.example\b'''

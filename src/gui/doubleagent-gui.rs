@@ -348,7 +348,8 @@ fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Mo
                     apply_actions: true,
                     skip_unchanged: true,
                 },
-            )?;
+            )?
+            .with_repo_baselines();
             watch::run_controlled(&engine, &roots, command_rx, |outcome, label| {
                 let reports = store.latest_reports(Severity::Info).unwrap_or_else(|_| outcome.reports.clone());
                 let actions = || outcome.reports.iter().flat_map(|r| &r.actions);
