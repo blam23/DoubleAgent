@@ -697,7 +697,7 @@ fn run() -> Result<i32> {
                     if !p.is_file() {
                         bail!("{} is not a file", p.display());
                     }
-                    let sha = scanner::sha256_file(&p, cfg.scan.max_file_size)?;
+                    let sha = scanner::sha256_file(&p, &cfg.scan)?;
                     let id = store.add_allow("pin", &p.to_string_lossy(), Some(&sha), note.as_deref())?;
                     println!(
                         "Pinned #{id}: {} at sha256 {}…; any change will be re-reviewed.",

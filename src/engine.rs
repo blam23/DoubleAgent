@@ -40,7 +40,10 @@ fn analyze_with_references(
     ctx: &Context,
 ) -> StaticResult {
     let stat = analyzer.analyze_path(&fd.path, &fd.text);
-    let extra = crate::imports::expand(analyzer, enricher, scan, fd, ctx);
+    let mut extra = crate::imports::expand(analyzer, enricher, scan, fd, ctx);
+    if fd.truncated {
+        extra.push(analyzer.truncation_finding(scan.max_file_size.min(fd.size), fd.size));
+    }
     if extra.is_empty() {
         stat
     } else {
@@ -137,7 +140,9 @@ impl<'a> Engine<'a> {
             None => 0,
         };
         let (bytes, old) = (fd.text.as_bytes(), row.size as usize);
-        let appended = !fd.truncated && old > 0 && bytes.len() > old && hex::encode(Sha256::digest(&bytes[..old])) == row.sha256;
+        // Text decoded with replacement characters isn't the bytes the stored hash covers.
+        let exact = !fd.truncated && !fd.text.contains('\u{FFFD}');
+        let appended = exact && old > 0 && bytes.len() > old && hex::encode(Sha256::digest(&bytes[..old])) == row.sha256;
         Ok((new_findings, appended))
     }
 
@@ -162,30 +167,23 @@ impl<'a> Engine<'a> {
     pub fn evaluate_buffer(&self, path: &Path, text: &str) -> Result<Report> {
         let allow = Allow::load(self.store)?;
         let enricher = Enricher::new(&self.cfg.provenance, self.matcher);
-        let mut fd = match scanner::read_candidate(path, &self.cfg.scan) {
-            Ok(ReadOutcome::Read(fd)) => fd,
-            _ => FileData {
-                path: path.to_path_buf(),
-                text: String::new(),
-                sha256: String::new(),
-                size: 0,
-                truncated: false,
-                mtime: 0,
-                file_id: String::new(),
-                symlink_target: None,
-                world_writable: false,
-            },
-        };
-        let bytes = text.as_bytes();
-        let kept = &bytes[..bytes.len().min(self.cfg.scan.max_file_size as usize)];
-        fd.truncated = kept.len() < bytes.len();
-        fd.text = String::from_utf8_lossy(kept).into_owned();
-        fd.sha256 = hex::encode(Sha256::digest(kept));
-        fd.size = bytes.len() as u64;
+        self.evaluate_data(&allow, &enricher, scanner::buffer_file_data(path, text, &self.cfg.scan))
+    }
+
+    /// Rate a file as read from disk (`read_candidate`), without writing or acting, like
+    /// `evaluate_buffer`. The language server uses it for files that aren't open.
+    pub fn evaluate_read(&self, fd: FileData) -> Result<Report> {
+        let allow = Allow::load(self.store)?;
+        let enricher = Enricher::new(&self.cfg.provenance, self.matcher);
+        self.evaluate_data(&allow, &enricher, fd)
+    }
+
+    fn evaluate_data(&self, allow: &Allow, enricher: &Enricher, fd: FileData) -> Result<Report> {
+        let path = fd.path.as_path();
 
         let ctx = enricher.enrich(&fd);
-        let stat = analyze_with_references(&self.analyzer, &enricher, &self.cfg.scan, &fd, &ctx);
-        let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(&enricher, &allow, p)).collect();
+        let stat = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
+        let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(enricher, allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
 
         let row = self.store.get_file(path)?;
@@ -220,6 +218,7 @@ impl<'a> Engine<'a> {
             changes_7d,
             new_findings,
             appended,
+            truncated: fd.truncated,
         }));
         let final_score = self.rules.combine(stat.score, prov.score, shadow.score);
         let severity = Severity::from_score(final_score, &self.cfg.policy.thresholds);
@@ -426,6 +425,7 @@ impl<'a> Engine<'a> {
                 changes_7d,
                 new_findings,
                 appended,
+                truncated: a.fd.truncated,
             }));
             pre.push(Pre {
                 prov,
@@ -470,12 +470,6 @@ impl<'a> Engine<'a> {
                 changed_since_last_scan: p.changed,
                 actions: vec![],
             };
-            if a.fd.truncated {
-                report.provenance_reasons.push(format!(
-                    "file larger than {} bytes; analyzed the first part only",
-                    self.cfg.scan.max_file_size
-                ));
-            }
             if self.opts.apply_actions {
                 // Notifications and hooks fire once per new/changed content; quarantine applies whenever due.
                 report.actions = policy::apply(&mut report, self.cfg, self.store, p.changed || p.first_seen_now);

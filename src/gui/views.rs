@@ -787,8 +787,11 @@ fn options_form(ui: &mut Ui, draft: &mut Draft, action: &mut Option<OptionsActio
         list_editor(ui, &mut draft.exclude_dirs, 4);
         let mut max_kb = draft.cfg.scan.max_file_size / 1024;
         ui.horizontal(|ui| {
-            ui.label("Largest file to read");
-            ui.add(egui::DragValue::new(&mut max_kb).range(1..=65536).suffix(" KB"));
+            ui.label("Analyze at most");
+            ui.add(egui::DragValue::new(&mut max_kb).range(1..=65536).suffix(" KB"))
+                .on_hover_text(
+                    "Larger files are still hashed in full; only their first part is analyzed, and they get a finding saying so.",
+                );
         });
         draft.cfg.scan.max_file_size = max_kb * 1024;
         ui.checkbox(&mut draft.cfg.scan.follow_symlinks, "Follow symlinks and junctions");

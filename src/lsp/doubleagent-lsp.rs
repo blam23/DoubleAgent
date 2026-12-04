@@ -350,7 +350,12 @@ impl<'a> Server<'a> {
         if !self.engine.matcher.is_candidate(path) {
             return;
         }
-        let mut report = match self.engine.evaluate_buffer(path, text) {
+        let report = self.engine.evaluate_buffer(path, text);
+        self.publish(uri_text, path, text, version, report);
+    }
+
+    fn publish(&mut self, uri_text: &str, path: &Path, text: &str, version: Option<i64>, report: anyhow::Result<Report>) {
+        let mut report = match report {
             Ok(report) => report,
             Err(error) => {
                 eprintln!("analysis failed for {}: {error:#}", path.display());
@@ -388,13 +393,16 @@ impl<'a> Server<'a> {
         if self.docs.contains_key(&uri_text) {
             return;
         }
-        let cap = self.engine.cfg.scan.max_file_size;
-        let Ok(file) = std::fs::File::open(&path) else { return };
-        let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, cap), &mut bytes).is_err() {
+        if !self.engine.matcher.is_candidate(&path) {
             return;
         }
-        self.analyze(&uri_text, &path, &String::from_utf8_lossy(&bytes), None);
+        // The same read as `scan`: one handle, the whole file hashed, truncation marked.
+        let Ok(scanner::ReadOutcome::Read(fd)) = scanner::read_candidate(&path, &self.engine.cfg.scan) else {
+            return;
+        };
+        let text = fd.text.clone();
+        let report = self.engine.evaluate_read(fd);
+        self.publish(&uri_text, &path, &text, None, report);
     }
 
     fn tick(&mut self) {
@@ -512,7 +520,7 @@ impl<'a> Server<'a> {
         let store = self.engine.store;
         match command {
             "doubleagent.pin" => {
-                let on_disk = scanner::sha256_file(&path, self.engine.cfg.scan.max_file_size).context("reading the saved file")?;
+                let on_disk = scanner::sha256_file(&path, &self.engine.cfg.scan).context("reading the saved file")?;
                 let (report, _) = self.reports.get(&u).context("file has not been analysed yet")?;
                 if report.sha256 != on_disk {
                     anyhow::bail!("save the file first: the pin covers the saved content, which differs from what is in the editor");

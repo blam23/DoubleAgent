@@ -352,6 +352,21 @@ impl Analyzer {
         self.mk("", r, w, Some(line), None, excerpt, with_note(&r.reason, note))
     }
 
+    /// OV001: the file is larger than the analysis cap, so its tail went unread.
+    pub fn truncation_finding(&self, analyzed: u64, size: u64) -> Finding {
+        let r = self.det("OV001");
+        let excerpt = format!("analyzed {analyzed} of {size} bytes");
+        self.mk(
+            "",
+            r,
+            r.weight,
+            None,
+            None,
+            &excerpt,
+            with_note(&r.reason, &format!(" ({excerpt})")),
+        )
+    }
+
     /// Drop disabled rules and duplicates, order, and score a set of findings.
     pub fn finish(&self, mut findings: Vec<Finding>) -> StaticResult {
         findings.retain(|f| self.enabled(&f.rule_id) && self.enabled(f.rule_id.rsplit(':').next().unwrap_or("")));

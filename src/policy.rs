@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use crate::config::{app_dir, Config};
 use crate::model::Report;
-use crate::scanner::sha256_file;
+use crate::scanner::{sha256_file, sha256_whole_file};
 use crate::store::Store;
 
 pub fn quarantine_dir(cfg: &Config) -> PathBuf {
@@ -160,8 +160,8 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
     }
     // Cross-volume: copy, verify, then remove the original (a move, not a delete).
     std::fs::copy(src, dst)?;
-    let a = sha256_file(src, u64::MAX)?;
-    let b = sha256_file(dst, u64::MAX)?;
+    let a = sha256_whole_file(src)?;
+    let b = sha256_whole_file(dst)?;
     if a != b {
         let _ = std::fs::remove_file(dst);
         bail!("copy verification failed");
@@ -175,7 +175,7 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         bail!("inside archive {}; quarantine or delete the archive itself", archive.display());
     }
     // Re-hash right before moving: if the file changed since it was rated, don't act on stale data.
-    let now_sha = sha256_file(path, cfg.scan.max_file_size)?;
+    let now_sha = sha256_file(path, &cfg.scan)?;
     if now_sha != expected_sha {
         bail!("file changed since it was scanned; will re-evaluate on the next scan");
     }

@@ -347,6 +347,38 @@ fn file_identity(_meta: &std::fs::Metadata) -> (String, bool) {
     (String::new(), false)
 }
 
+/// FileData for editor text at `path`: the buffer is analyzed and hashed under the same
+/// limits as a read, and the disk supplies only metadata (a stat, no read), so typing
+/// never re-reads or re-hashes the saved file.
+pub fn buffer_file_data(path: &Path, text: &str, cfg: &ScanConfig) -> FileData {
+    let bytes = text.as_bytes();
+    let kept = &bytes[..bytes.len().min(cfg.max_file_size as usize)];
+    let lmeta = std::fs::symlink_metadata(path).ok();
+    let symlink_target = lmeta
+        .as_ref()
+        .filter(|m| m.file_type().is_symlink())
+        .and_then(|_| std::fs::read_link(path).ok());
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (file_id, world_writable) = meta.as_ref().map(file_identity).unwrap_or_default();
+    FileData {
+        path: path.to_path_buf(),
+        text: String::from_utf8_lossy(kept).into_owned(),
+        sha256: sha256_bytes(bytes, cfg),
+        size: bytes.len() as u64,
+        truncated: kept.len() < bytes.len(),
+        mtime,
+        file_id,
+        symlink_target,
+        world_writable,
+    }
+}
+
 /// Stat without opening, so cloud placeholders are never hydrated.
 pub fn quick_stat(path: &Path) -> Option<(u64, i64, String)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -392,12 +424,14 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
         return Ok(ReadOutcome::Skip("not a regular file".into()));
     }
     let mut bytes = Vec::with_capacity(meta.len().min(cfg.max_file_size) as usize);
-    file.take(cfg.max_file_size + 1).read_to_end(&mut bytes)?;
-    let truncated = bytes.len() as u64 > cfg.max_file_size;
-    if truncated {
-        bytes.truncate(cfg.max_file_size as usize);
-    }
-    let sha256 = hex::encode(Sha256::digest(&bytes));
+    (&file).take(cfg.max_file_size).read_to_end(&mut bytes)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    // Past the analysis cap the same handle keeps feeding the hash, so `sha256` covers the
+    // whole file (up to HASH_LIMIT) and still describes exactly what this handle saw.
+    let rest = hash_rest(&file, &mut hasher, hash_limit(cfg).saturating_sub(bytes.len() as u64))?;
+    let truncated = rest > 0;
+    let sha256 = hex::encode(hasher.finalize());
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let mtime = meta
         .modified()
@@ -419,11 +453,49 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     }))
 }
 
-pub fn sha256_file(path: &Path, max: u64) -> Result<String> {
+/// Files are hashed in full up to this size (or `max_file_size`, if larger); past it the
+/// hash covers the first HASH_LIMIT bytes.
+pub const HASH_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn hash_limit(cfg: &ScanConfig) -> u64 {
+    HASH_LIMIT.max(cfg.max_file_size)
+}
+
+/// Stream up to `limit` more bytes of `r` into `hasher`; the number of bytes fed.
+fn hash_rest(r: impl Read, hasher: &mut Sha256, limit: u64) -> Result<u64> {
+    let mut r = r.take(limit);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+}
+
+/// The hash `read_candidate` gives the same file: SHA-256 of its first HASH_LIMIT bytes
+/// (or `max_file_size`, if larger), streamed.
+pub fn sha256_file(path: &Path, cfg: &ScanConfig) -> Result<String> {
     let f = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    f.take(max).read_to_end(&mut bytes)?;
-    Ok(hex::encode(Sha256::digest(&bytes)))
+    let mut hasher = Sha256::new();
+    hash_rest(f, &mut hasher, hash_limit(cfg))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// SHA-256 of every byte of a file, with no limit (to verify a copy).
+pub fn sha256_whole_file(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hash_rest(std::fs::File::open(path)?, &mut hasher, u64::MAX)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// SHA-256 of a whole buffer under the same limit as `sha256_file`.
+pub fn sha256_bytes(bytes: &[u8], cfg: &ScanConfig) -> String {
+    let n = bytes.len().min(hash_limit(cfg) as usize);
+    hex::encode(Sha256::digest(&bytes[..n]))
 }
 
 #[cfg(test)]
@@ -439,6 +511,39 @@ mod tests {
         assert!(m.is_candidate(Path::new("C:\\proj\\.github\\instructions\\x.instructions.md")));
         assert!(!m.is_candidate(Path::new("/x/README.md")));
         assert!(!m.is_candidate(Path::new("/x/.git/AGENTS.md")));
+    }
+
+    #[test]
+    fn hash_covers_the_whole_file_past_the_cap() {
+        let dir = std::env::temp_dir().join(format!("doubleagent-test-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("AGENTS.md");
+        let cfg = ScanConfig {
+            max_file_size: 1024,
+            ..ScanConfig::default()
+        };
+        let mut body = "a".repeat(3000).into_bytes();
+        std::fs::write(&p, &body).unwrap();
+        let ReadOutcome::Read(fd) = read_candidate(&p, &cfg).unwrap() else {
+            panic!()
+        };
+        assert!(fd.truncated);
+        assert_eq!(fd.text.len(), 1024);
+        assert_eq!(fd.sha256, hex::encode(Sha256::digest(&body)));
+        assert_eq!(fd.sha256, sha256_file(&p, &cfg).unwrap());
+        assert_eq!(
+            fd.sha256,
+            buffer_file_data(&p, &String::from_utf8(body.clone()).unwrap(), &cfg).sha256
+        );
+        // A change past the cap still changes the hash.
+        body[2500] = b'b';
+        std::fs::write(&p, &body).unwrap();
+        let ReadOutcome::Read(fd2) = read_candidate(&p, &cfg).unwrap() else {
+            panic!()
+        };
+        assert_ne!(fd.sha256, fd2.sha256);
+        assert_eq!(fd.text, fd2.text);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

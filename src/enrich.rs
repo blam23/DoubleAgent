@@ -173,9 +173,10 @@ pub(crate) fn blob_id(bytes: &[u8], sha256: bool) -> String {
 /// Are the analyzed bytes HEAD's copy? Hashed here rather than by `git hash-object`,
 /// so no repo-configured filter runs and the bytes are exactly the ones analyzed.
 /// Also tried with CRLF turned back into LF, for core.autocrlf checkouts.
-/// None when only part of the file was read.
+/// None when only part of the file was read, or when it isn't valid UTF-8 (the analyzed
+/// text then holds replacement characters, so it can't be compared with git's bytes).
 fn same_as_head(head: &str, fd: &FileData) -> Option<bool> {
-    if fd.truncated {
+    if fd.truncated || fd.text.contains('\u{FFFD}') {
         return None;
     }
     let sha256 = head.len() == 64;
@@ -488,7 +489,7 @@ mod tests {
 
     #[test]
     fn parses_ls_files_z() {
-        let got = parse_ls_files_z(b"AGENTS.md a b/CLAUDE.md dir/with	tab.md ");
+        let got = parse_ls_files_z(b"AGENTS.md\0a b/CLAUDE.md\0dir/with\ttab.md\0");
         let want: HashSet<String> = ["AGENTS.md", "a b/CLAUDE.md", "dir/with	tab.md"]
             .iter()
             .map(|s| s.to_string())
@@ -499,7 +500,7 @@ mod tests {
 
     #[test]
     fn parses_ls_tree_z_regular_files_only() {
-        let out = b"100644 blob 1111111111111111111111111111111111111111	a b/AGENTS.md 100755 blob 2222222222222222222222222222222222222222	run me.md 120000 blob 3333333333333333333333333333333333333333	link/CLAUDE.md 160000 commit 4444444444444444444444444444444444444444	sub 040000 tree 5555555555555555555555555555555555555555	docs ";
+        let out = b"100644 blob 1111111111111111111111111111111111111111\ta b/AGENTS.md\x00100755 blob 2222222222222222222222222222222222222222\trun me.md\x00120000 blob 3333333333333333333333333333333333333333\tlink/CLAUDE.md\x00160000 commit 4444444444444444444444444444444444444444\tsub\x00040000 tree 5555555555555555555555555555555555555555\tdocs\x00";
         let got = parse_ls_tree_z(out);
         assert_eq!(got.len(), 2);
         assert_eq!(got["a b/AGENTS.md"], "1111111111111111111111111111111111111111");

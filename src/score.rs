@@ -57,6 +57,11 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         "rule IDs found now that the previous content's report didn't have (0 on first sight)",
     ),
     ("appended", Ty::Bool, "the change since the last scan only added text at the end"),
+    (
+        "truncated",
+        Ty::Bool,
+        "larger than scan.max_file_size; only the first part was analyzed",
+    ),
     ("file_name", Ty::Str, "file name, e.g. AGENTS.override.md"),
     (
         "is_agent_config",
@@ -139,6 +144,8 @@ pub struct Subject<'a> {
     pub new_findings: u32,
     /// The change only added text at the end of the file.
     pub appended: bool,
+    /// Larger than the analysis cap: only the first part was analyzed.
+    pub truncated: bool,
 }
 
 pub struct Facts {
@@ -188,6 +195,7 @@ impl Facts {
             ("changes_7d", Value::Int(s.changes_7d as i64)),
             ("new_findings", Value::Int(s.new_findings as i64)),
             ("appended", Value::Bool(s.appended)),
+            ("truncated", Value::Bool(s.truncated)),
             ("file_name", Value::Str(s.file_name.to_string())),
             ("is_agent_config", Value::Bool(s.is_agent_config)),
             ("always_apply", Value::Bool(s.always_apply)),
@@ -430,6 +438,7 @@ mod tests {
             changes_7d: 0,
             new_findings: 0,
             appended: false,
+            truncated: false,
         }))
     }
 
@@ -461,6 +470,7 @@ mod tests {
             changes_7d: 0,
             new_findings: 0,
             appended: false,
+            truncated: false,
         });
         let names: Vec<&str> = FACTS.iter().map(|(n, _, _)| *n).collect();
         let mut keys: Vec<&str> = f.values.keys().copied().collect();
@@ -581,6 +591,7 @@ mod tests {
             changes_7d: 3,
             new_findings: 0,
             appended: false,
+            truncated: false,
         });
         let (p, _) = rs.evaluate(&facts);
         assert!(p.reasons.iter().any(|r| r.contains("[PROV014]")));
