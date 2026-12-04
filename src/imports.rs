@@ -135,7 +135,7 @@ pub fn referenced_paths(text: &str, dir: &Path, root: &Path) -> Vec<PathBuf> {
     let home = dirs::home_dir();
     references(text)
         .into_iter()
-        .filter_map(|(_, raw, _)| resolve(dir, &raw, root, home.as_deref()))
+        .filter_map(|(_, raw, _)| resolve(dir, &raw, Some(root), home.as_deref()))
         .collect()
 }
 
