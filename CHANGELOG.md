@@ -13,6 +13,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Report JSON
 - **New** `effective_sha256`: the file's own hash combined with the hashes of the files it imports or runs. Present only when it differs from `sha256`.
+- **New** `findings[].omitted`: how many more findings of that rule the file has that are not listed, on the last one listed. Left out when 0.
 - **New** `rule_pack_hash`: SHA-256 of the user rule files in effect. Present only when user rules are loaded.
 - **Changed meaning** of `sha256`: the whole file (up to 64 MB), even when only part of it was analyzed.
 - `scan -f json` adds a top-level `rule_pack` object and SARIF adds it under `tool.driver.properties`, both only with user rules.
@@ -35,6 +36,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Parent shadowing also reads `.github/copilot-instructions.md` and the rule folders (`.github/instructions`, `.cursor/rules`, `.claude/rules`, `.windsurf/rules`) of parent folders.
 - Scoring facts `path`, `truncated`, `is_global`, `has_last_commit`, `last_commit_author`, `last_commit_age_hours`.
 - Large runs in one repository batch their git index and HEAD lookups.
+- Non-ASCII text (CJK, Cyrillic, replacement characters) is analyzed about 30 times faster: a rule regex with a word boundary now runs on a non-ASCII line only where a copy without word boundaries matches, since the regex engine's fast path can't check Unicode word boundaries on non-ASCII text. Results are unchanged.
 - MITRE ATLAS crosswalk updated to v2026.11. Every built-in rule is mapped or on an explicit no-technique list (tested).
 - CI runs `cargo fmt --check` and `cargo clippy -D warnings`; a release guard checks that `v*` tags are on `main` and match `Cargo.toml`.
 - Regression corpus (`tests/corpus.rs`, findings snapshot in `tests/corpus.snapshot`): 77 malicious, 24 benign and 25 abuse cases built in code.
@@ -54,6 +56,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Changed findings
 These change findings for inputs that did not change:
+- At most 15 findings per rule ID are listed per file (heaviest first, plus the earliest full-strength one); the last one listed carries the count of the rest in `omitted` and its reason. This used to apply only to line rules: Unicode (`UC006`), URL (`URL001`-`URL006`), encoded-payload, hidden-text and secret findings had no limit. Scores don't change, because only each rule's heaviest hit counts.
 - Broader patterns: `SH001`, `SH004`, `SH006`, `EX001`, `EX002`, `EX004`, `EX012`, `HT002`. Line continuations, multi-line download-then-run and three-line joins are now detected.
 - `SH003` needs a dangerous target. `SH005` can be negated ("never set …").
 - `AC008` also flags package-registry redirects in config env maps.

@@ -86,6 +86,14 @@ pub struct Finding {
     /// count toward attack chains; kept here because chains are rebuilt from findings alone.
     #[serde(skip)]
     pub halved_by_section: bool,
+    /// How many more findings of this rule the file has that are not listed (at most 15 are
+    /// listed per rule). Set on the last one listed; left out of JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Provenance signals gathered by the context enricher.

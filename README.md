@@ -205,7 +205,7 @@ With `scan.archives = true`, `doubleagent scan` also looks inside `.zip` files f
 
 ## Outputs
 
-`-f text|json|jsonl|sarif`. The report's `context` includes `git_dirty` (tracked but changed since the last commit), `downloaded_from` (the OS download mark's source, or a note in parentheses) and `archive` (set for entries read from a `.zip`); older reports without them still load. Each report also has `sha256` (the whole file, up to 64 MB), `effective_sha256` (when the file references other files) and `rule_pack_hash` (when user rules are loaded).
+`-f text|json|jsonl|sarif`. The report's `context` includes `git_dirty` (tracked but changed since the last commit), `downloaded_from` (the OS download mark's source, or a note in parentheses) and `archive` (set for entries read from a `.zip`); older reports without them still load. At most 15 findings per rule are listed for a file, heaviest first; the last one listed says how many more there are (`omitted` in JSON). Each report also has `sha256` (the whole file, up to 64 MB), `effective_sha256` (when the file references other files) and `rule_pack_hash` (when user rules are loaded).
 
 **Stability:** throughout 1.x, report JSON fields are only added, never renamed or removed, and keep their type and meaning; new optional fields are left out when empty. Rule IDs are never renumbered or reused. Scores and findings can change as rules improve, and [`CHANGELOG.md`](CHANGELOG.md) lists every such change. You can also set `output.jsonl_path` to append every report to a log, and `output.webhook_url` to POST new or changed reports at or above `webhook_min_severity`. Excerpts are redacted before sending.
 

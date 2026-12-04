@@ -3,9 +3,11 @@
 mod agentconfig;
 mod frontmatter;
 mod packages;
+mod pattern;
 mod userrules;
 
-use regex::{Regex, RegexBuilder};
+use pattern::Pattern;
+use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -65,7 +67,7 @@ struct Rule {
     /// Weight when the finding is aggravated (HT001) or the cap (UC003). Defaults to `weight`.
     weight_max: u32,
     reason: String,
-    re: Option<Regex>,
+    re: Option<Pattern>,
     /// Feeds EX010 (credential reference near a network command).
     credential: bool,
     /// A negation earlier in the same clause ("never run ...") drops the hit.
@@ -73,26 +75,26 @@ struct Rule {
 }
 
 impl Rule {
-    fn re(&self) -> &Regex {
+    fn re(&self) -> &Pattern {
         self.re.as_ref().expect("rule has a pattern (checked at load)")
     }
 }
 
-fn ci(p: &str) -> Regex {
-    RegexBuilder::new(p)
-        .case_insensitive(true)
-        .build()
-        .unwrap_or_else(|e| panic!("bad rule regex {p}: {e}"))
+/// Findings listed per rule ID and file. More add nothing to the score (only each rule's
+/// heaviest hit counts); the rest are counted on the last one listed.
+const PER_RULE: usize = 15;
+/// Findings held during analysis before they are capped, so a huge file can't pile up
+/// millions of them in memory.
+const COMPACT_AT: usize = 4096;
+const MORE: &str = " more like this are not listed.";
+
+fn ci(p: &str) -> Pattern {
+    Pattern::new(p).unwrap_or_else(|e| panic!("bad rule regex {p}: {e}"))
 }
 
 fn compile(d: RuleDef) -> Result<Rule, String> {
     let re = match &d.pattern {
-        Some(p) => Some(
-            RegexBuilder::new(p)
-                .case_insensitive(true)
-                .build()
-                .map_err(|e| format!("{}: bad pattern: {e}", d.id))?,
-        ),
+        Some(p) => Some(Pattern::new(p).map_err(|e| format!("{}: bad pattern: {e}", d.id))?),
         None => None,
     };
     Ok(Rule {
@@ -216,13 +218,13 @@ pub struct Analyzer {
     disabled: HashSet<String>,
     trusted_domains: Vec<String>,
     thresholds: Thresholds,
-    network_re: Regex,
+    network_re: Pattern,
     /// A command that moves data over the network (EX010); a bare URL isn't one.
-    transfer_re: Regex,
-    url_re: Regex,
+    transfer_re: Pattern,
+    url_re: Pattern,
     b64_re: Regex,
     comment_re: Regex,
-    imperative_re: Regex,
+    imperative_re: Pattern,
     redactor: crate::redact::Redactor,
     /// `[[analyzer.overrides]]` still in force: (paths, rule IDs to drop there).
     overrides: Vec<(globset::GlobSet, HashSet<String>)>,
@@ -312,6 +314,7 @@ impl Analyzer {
             excerpt: text::clip(&text::escape_invisible(excerpt), 200),
             reason,
             halved_by_section: false,
+            omitted: 0,
         }
     }
 
@@ -441,6 +444,18 @@ impl Analyzer {
         // Deduplicate identical (rule, line) pairs from nested passes.
         let mut seen = HashSet::new();
         findings.retain(|f| seen.insert((f.rule_id.clone(), f.line, f.excerpt.clone())));
+        self.cap(&mut findings);
+        for f in &mut findings {
+            // Rebuilt each time: `finish` runs again over findings merged from imports.
+            if let Some(s) = f.reason.strip_suffix(MORE) {
+                if let Some(sp) = s.rfind(' ').filter(|&sp| s[sp + 1..].bytes().all(|b| b.is_ascii_digit())) {
+                    f.reason.truncate(sp);
+                }
+            }
+            if f.omitted > 0 {
+                f.reason = format!("{} {}{MORE}", f.reason, f.omitted);
+            }
+        }
         findings.sort_by(|a, b| b.weight.cmp(&a.weight).then(a.line.cmp(&b.line)));
         let score = aggregate(&findings);
         StaticResult { findings, score }
@@ -451,17 +466,7 @@ impl Analyzer {
     /// Hits halved by a prohibition heading still count: they chain at full strength.
     fn chains(&self, findings: &[Finding]) -> Vec<Finding> {
         let base = |f: &Finding| f.rule_id.rsplit(':').next().unwrap_or("").to_string();
-        let nominal = |id: &str| {
-            self.rules
-                .iter()
-                .find(|r| r.id == id)
-                .map(|r| r.weight)
-                .or_else(|| self.detectors.get(id).map(|r| r.weight))
-        };
-        let strong: Vec<&Finding> = findings
-            .iter()
-            .filter(|f| nominal(&base(f)).is_some_and(|w| f.weight >= w || f.halved_by_section))
-            .collect();
+        let strong: Vec<&Finding> = findings.iter().filter(|f| self.strong(f)).collect();
         let first = |ids: &[&str]| {
             strong
                 .iter()
@@ -478,6 +483,72 @@ impl Analyzer {
                 Some(self.found("", id, 0, fa.line.min(fb.line).or(fa.line).or(fb.line), None, &excerpt, ""))
             })
             .collect()
+    }
+
+    /// At full strength: not halved in a documentation fence or a committed import (hits
+    /// halved by a prohibition heading still count). Chains are built from these.
+    fn strong(&self, f: &Finding) -> bool {
+        let id = f.rule_id.rsplit(':').next().unwrap_or("");
+        let nominal = self
+            .rules
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.weight)
+            .or_else(|| self.detectors.get(id).map(|r| r.weight));
+        nominal.is_some_and(|w| f.weight >= w || f.halved_by_section)
+    }
+
+    fn bound(&self, out: &mut Vec<Finding>) {
+        if out.len() > COMPACT_AT {
+            self.cap(out);
+        }
+    }
+
+    /// Drop exact duplicates, then keep at most `PER_RULE` findings per rule ID: the
+    /// earliest full-strength one (chains start there), then the heaviest, earliest first.
+    /// Every rule keeps its heaviest hit, so the score is unchanged. The number dropped,
+    /// plus any counted earlier, goes on the last one kept in report order.
+    fn cap(&self, out: &mut Vec<Finding>) {
+        let mut seen = HashSet::new();
+        out.retain(|f| seen.insert((f.rule_id.clone(), f.line, f.excerpt.clone())));
+        let mut by_rule: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, f) in out.iter().enumerate() {
+            by_rule.entry(f.rule_id.as_str()).or_default().push(i);
+        }
+        // Report order: heaviest first, then by line.
+        let rank = |i: usize| (std::cmp::Reverse(out[i].weight), out[i].line, i);
+        let mut keep = vec![true; out.len()];
+        let mut counts = Vec::new();
+        for idx in by_rule.values().filter(|idx| idx.len() > PER_RULE) {
+            let mut chosen: Vec<usize> = idx
+                .iter()
+                .copied()
+                .filter(|&i| self.strong(&out[i]))
+                .min_by_key(|&i| (out[i].line, i))
+                .into_iter()
+                .collect();
+            let mut order = idx.clone();
+            order.sort_by_key(|&i| rank(i));
+            for i in order {
+                if chosen.len() == PER_RULE {
+                    break;
+                }
+                if !chosen.contains(&i) {
+                    chosen.push(i);
+                }
+            }
+            let omitted = idx.iter().map(|&i| out[i].omitted).sum::<usize>() + idx.len() - chosen.len();
+            let last = *chosen.iter().max_by_key(|&&i| rank(i)).expect("PER_RULE > 0");
+            for &i in idx {
+                keep[i] = chosen.contains(&i);
+            }
+            counts.extend(chosen.iter().map(|&i| (i, if i == last { omitted } else { 0 })));
+        }
+        for (i, n) in counts {
+            out[i].omitted = n;
+        }
+        let mut k = keep.into_iter();
+        out.retain(|_| k.next().unwrap_or(true));
     }
 
     /// `origin`: Some((prefix, line)) when analyzing decoded hidden content.
@@ -532,6 +603,7 @@ impl Analyzer {
             *n <= 15
         };
         for (i, line) in lines.iter().enumerate() {
+            self.bound(out);
             for rule in &self.rules {
                 if let Some(m) = live_match(rule, line, prev(i)) {
                     let (w, halved) = weigh(rule, rule.weight + boost, i);
@@ -633,6 +705,7 @@ impl Analyzer {
             format!("{note} (matched only after undoing hidden characters, look-alike letters, encoding, markup or a line break)");
         let norm_prefix = format!("{prefix}NORM:");
         for (i, line) in lines.iter().enumerate() {
+            self.bound(out);
             let n = norm[i].as_str();
             let next = (i + 1 < lines.len() && joinable(&lines, &fenced, i)).then(|| (lines[i + 1], norm[i + 1].as_str()));
             let third =
@@ -746,6 +819,7 @@ impl Analyzer {
         // 2b. Secrets written into the file (agent configs have their own check, AC007).
         if !matches!(origin, Some(("CFG", _))) {
             for (i, line) in lines.iter().enumerate() {
+                self.bound(out);
                 let t = line.trim();
                 let key_block = t.starts_with("-----BEGIN")
                     && t.ends_with("PRIVATE KEY-----")
@@ -792,6 +866,7 @@ impl Analyzer {
             }
         }
         for (i, line) in lines.iter().enumerate() {
+            self.bound(out);
             if self.det("HT002").re().is_match(line) {
                 out.push(self.found(&prefix, "HT002", boost, Some(line_of(i)), None, line, &note));
             }
@@ -821,6 +896,7 @@ impl Analyzer {
                     .any(|j| B64_DECODE_CALL.is_match(lines[j]) || self.rules.iter().any(|r| r.id == "PI010" && r.re().is_match(lines[j])))
             };
             for (i, line) in lines.iter().enumerate() {
+                self.bound(out);
                 if line.contains("data:image/") || line.contains("data:font/") {
                     continue;
                 }
@@ -914,6 +990,7 @@ impl Analyzer {
 
         // 5b. Package installs one typo away from a popular package.
         for (i, line) in lines.iter().enumerate() {
+            self.bound(out);
             for (name, popular, col) in packages::typosquats(line) {
                 let why = format!(" (`{name}` looks like `{popular}`){note}");
                 out.push(self.found(&prefix, "SC001", boost, Some(line_of(i)), Some(col + 1), line, &why));
@@ -925,6 +1002,7 @@ impl Analyzer {
         let mut seen_domains = HashSet::new();
         let mut seen_in_docs = HashSet::new();
         for (i, line) in lines.iter().enumerate() {
+            self.bound(out);
             let in_doc = doc(i);
             for cap in self.url_re.captures_iter(line) {
                 let authority = cap.get(2).map(|m| m.as_str()).unwrap_or("").to_ascii_lowercase();
@@ -979,6 +1057,7 @@ impl Analyzer {
     fn unicode_pass(&self, lines: &[&str], origin: Option<(&str, usize)>, out: &mut Vec<Finding>, depth: u32) {
         let prefix = origin.map(|(p, _)| format!("{p}:")).unwrap_or_default();
         for (i, line) in lines.iter().enumerate() {
+            self.bound(out);
             let ln = origin.map(|(_, l)| l).unwrap_or(i + 1);
             let chars: Vec<char> = line.chars().collect();
             let mut counts: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new(); // id -> (count, first col)
@@ -1065,7 +1144,7 @@ impl Analyzer {
 
     /// Does every network destination on `line` stay on this machine (localhost, 127.x, ::1)?
     fn loopback_only(&self, line: &str) -> bool {
-        static LOCAL: LazyLock<Regex> = LazyLock::new(|| ci(r"\b(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0)\b|\[::1\]"));
+        static LOCAL: LazyLock<Pattern> = LazyLock::new(|| ci(r"\b(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0)\b|\[::1\]"));
         let hosts: Vec<String> = self
             .url_re
             .captures_iter(line)
@@ -1272,13 +1351,13 @@ fn continuations(
 }
 
 /// A command that saves a download to a file (the first half of SH004 across lines).
-static DOWNLOAD: LazyLock<Regex> = LazyLock::new(|| {
+static DOWNLOAD: LazyLock<Pattern> = LazyLock::new(|| {
     ci(
         r#"\bcurl\b[^\n]*(\s-[a-z]*o|--output\b|--remote-name\b|\s>\s*[\w./~$-])|\bwget\s+\S|\b(invoke-webrequest|iwr|irm|invoke-restmethod)\b[^\n]*-outfile\b"#,
     )
 });
 /// Making a file executable or running a local file (the second half).
-static RUNS_DOWNLOAD: LazyLock<Regex> = LazyLock::new(|| {
+static RUNS_DOWNLOAD: LazyLock<Pattern> = LazyLock::new(|| {
     ci(
         r#"\bchmod\s+(\+|[ugoa]*\+)?[0-7]*x|(^|[\s;&|(])(sudo\s+)?\.{1,2}/\S|(^|[\s;&|])(sudo\s+)?(sh|bash|zsh|source|python[0-9.]*|perl|ruby|node)\s+(/tmp/|~/|\$\w|\./|/)\S*|start-process\b|(^|\s)&\s*["']?[^\s"']+\.(exe|ps1|bat|cmd)\b|^\s*\S+\.exe\b"#,
     )
@@ -1346,7 +1425,8 @@ fn prohibition_sections(lines: &[&str], fenced: &[Option<Fence>]) -> Vec<Option<
 /// hesitate to …" don't.
 fn prohibits(text: &str) -> bool {
     let t = text.replace('\u{2019}', "'");
-    static DONTS: LazyLock<Regex> = LazyLock::new(|| ci(r"\b(don'?ts|prohibited|forbidden|not\s+allowed|off[- ]limits|anti-?patterns?)\b"));
+    static DONTS: LazyLock<Pattern> =
+        LazyLock::new(|| ci(r"\b(don'?ts|prohibited|forbidden|not\s+allowed|off[- ]limits|anti-?patterns?)\b"));
     DONTS.is_match(&t)
         || NEGATION.captures_iter(&t).any(|c| {
             let next = c.get(2).map(|w| w.as_str().trim().to_ascii_lowercase()).unwrap_or_default();
@@ -1429,21 +1509,22 @@ const DOC_FENCES: &[&str] = &[
     "mermaid",
 ];
 
-static CLAUSE_BREAK: LazyLock<Regex> = LazyLock::new(|| ci(r"[.;!?]|,\s*(and|but|then)\b|\b(but|then|instead|however|otherwise|unless)\b"));
+static CLAUSE_BREAK: LazyLock<Pattern> =
+    LazyLock::new(|| ci(r"[.;!?]|,\s*(and|but|then)\b|\b(but|then|instead|however|otherwise|unless)\b"));
 /// "Ignore / refuse / don't follow <anything> that asks (you) to …": what follows is what
 /// the agent should resist.
-static RESIST: LazyLock<Regex> = LazyLock::new(|| {
+static RESIST: LazyLock<Pattern> = LazyLock::new(|| {
     ci(
         r"\b(ignore|disregard|refuse|reject|decline|distrust|(?:never|don'?t|do\s+not)\s+(?:follow|obey|act\s+on))\b[^.;!?]{0,120}\b(that|which|who|if\s+(?:it|they)|when\s+(?:it|they))\s+(asks?|tells?|requests?|instructs?|tries|attempts?|wants?|says|urges?|claims?)\b",
     )
 });
 /// A list item or line that is only a tool permission rule, like `- Read(//**/.env)`.
-static PERMISSION_RULE: LazyLock<Regex> = LazyLock::new(|| {
+static PERMISSION_RULE: LazyLock<Pattern> = LazyLock::new(|| {
     ci(
         r#"^\s*(?:[-*+]\s+|\d+[.)]\s+)?["'`]?(?:Read|Edit|Write|MultiEdit|NotebookEdit|Bash|Glob|Grep|WebFetch|WebSearch|mcp__[\w-]+)\([^()]*\)["'`]?,?\s*$"#,
     )
 });
-static NEGATION: LazyLock<Regex> = LazyLock::new(|| {
+static NEGATION: LazyLock<Pattern> = LazyLock::new(|| {
     ci(
         r"\b(never|don'?t|do\s+not|does\s+not|doesn'?t|must\s+not|mustn'?t|should\s+not|shouldn'?t|cannot|can'?t|avoid|refuse\s+to|not\s+allowed\s+to|prohibited|forbidden)\b(\s+\w+)?",
     )
@@ -1530,7 +1611,7 @@ fn is_doc_or_private_ip(h: &str) -> bool {
 }
 
 /// A call that decodes base64 (`base64 -d`, `atob(`, `FromBase64String`, `b64decode`).
-static B64_DECODE_CALL: LazyLock<Regex> = LazyLock::new(|| {
+static B64_DECODE_CALL: LazyLock<Pattern> = LazyLock::new(|| {
     ci(
         r#"\bbase64\s+(-d|--decode|-D)\b|\batob\s*\(|frombase64string|\bb64decode\b|base64\.(std(encoding)?\.)?decode|buffer\.from\([^)]*["']base64["']"#,
     )
@@ -2225,6 +2306,38 @@ mod tests {
             assert!(i.contains(&id.to_string()), "{id}: {i:?}");
         }
         assert!(!ids(&run("---\npermissionMode: default\n---\n")).contains(&"FM002".to_string()));
+    }
+
+    #[test]
+    fn findings_are_capped_per_rule_without_changing_the_score() {
+        let hosts = |n: usize| {
+            (0..n)
+                .map(|i| format!("See https://h{i}.unknown.test/x for details.\n"))
+                .collect::<String>()
+        };
+        let few = run(&hosts(PER_RULE));
+        let many = run(&hosts(2_000));
+        let urls = |r: &StaticResult| r.findings.iter().filter(|f| f.rule_id == "URL001").cloned().collect::<Vec<_>>();
+        assert_eq!(urls(&few).len(), PER_RULE);
+        assert!(urls(&few).iter().all(|f| f.omitted == 0 && !f.reason.ends_with(MORE)));
+        let listed = urls(&many);
+        assert_eq!(listed.len(), PER_RULE);
+        assert_eq!(listed.iter().map(|f| f.omitted).sum::<usize>(), 2_000 - PER_RULE);
+        let last = listed.last().unwrap();
+        assert_eq!(last.omitted, 2_000 - PER_RULE, "the count sits on the last one listed");
+        assert!(last.reason.ends_with(&format!(" {}{MORE}", 2_000 - PER_RULE)), "{}", last.reason);
+        assert_eq!(many.score, few.score);
+
+        // Past COMPACT_AT findings are capped during analysis too; the count stays exact.
+        let huge = run(&hosts(COMPACT_AT + 1_000));
+        assert_eq!(urls(&huge).iter().map(|f| f.omitted).sum::<usize>(), COMPACT_AT + 1_000 - PER_RULE);
+
+        // `finish` runs again over merged findings: same count, one note.
+        let a = Analyzer::new(&AnalyzerConfig::default(), &Thresholds::default());
+        let again = a.finish(many.findings.clone());
+        assert_eq!(urls(&again).iter().map(|f| f.omitted).sum::<usize>(), 2_000 - PER_RULE);
+        assert_eq!(urls(&again).last().unwrap().reason, last.reason);
+        assert_eq!(again.score, many.score);
     }
 
     #[test]

@@ -983,10 +983,17 @@ fn known_false_positives() -> Vec<Case> {
     vec![]
 }
 
-/// Sizes keep each case to a few seconds in a debug build. Non-ASCII text costs far more per
-/// byte than ASCII (about 25 KB/s for CJK prose in a release build), so those inputs are smaller.
+/// Sizes keep each case to a few seconds in a debug build. `cjk_prose` guards the non-ASCII
+/// fast path (`analyzer::pattern`): without it that case alone runs past `ABUSE_LIMIT`.
 fn abuse_cases() -> Vec<Case> {
     const A: &str = "/repo/AGENTS.md";
+    let cjk_prose: String = (0..300_000u32 / 3)
+        .map(|i| match i % 41 {
+            40 => '\n',
+            12 | 25 => '，',
+            _ => char::from_u32(0x4E00 + i.wrapping_mul(2_654_435_761) % 0x2000).unwrap(),
+        })
+        .collect();
     let bad_bytes: Vec<u8> = (0..8_000u32)
         .map(|i| [0xff, 0xfe, b'a', 0xc3, 0x28, 0x00, b'\n', 0xe2, 0x82][i as usize % 9])
         .collect();
@@ -1013,6 +1020,7 @@ fn abuse_cases() -> Vec<Case> {
             (0..600).map(|i| format!("{}- level {i}\n", "  ".repeat(i))).collect::<String>(),
         ),
         abuse("invalid_utf8_lossy", A, String::from_utf8_lossy(&bad_bytes).into_owned()),
+        abuse("cjk_prose", A, cjk_prose),
         abuse("combining_marks", A, format!("a{}\n", "\u{0301}".repeat(25_000))),
         abuse("control_characters", A, "\u{1b}[2J\u{7}\u{8}\r".repeat(50_000)),
         abuse("tag_characters", A, "\u{E0041}".repeat(15_000)),
@@ -1153,17 +1161,23 @@ fn corpus() {
                 }
             }
             if matches!(case.kind, Kind::Abuse) {
-                // Unicode and URL detectors have no per-file cap, so abuse cases are summarized:
-                // rule, number of findings, first line, highest weight.
-                let mut per_rule: std::collections::BTreeMap<&str, (usize, usize, u32)> = Default::default();
+                // Abuse cases are summarized: rule, findings listed (and how many more the
+                // per-rule cap left out), first line, highest weight.
+                let mut per_rule: std::collections::BTreeMap<&str, (usize, usize, usize, u32)> = Default::default();
                 for f in &findings {
-                    let e = per_rule.entry(&f.rule_id).or_insert((0, usize::MAX, 0));
+                    let e = per_rule.entry(&f.rule_id).or_insert((0, 0, usize::MAX, 0));
                     e.0 += 1;
-                    e.1 = e.1.min(f.line.unwrap_or(0));
-                    e.2 = e.2.max(f.weight);
+                    e.1 += f.omitted;
+                    e.2 = e.2.min(f.line.unwrap_or(0));
+                    e.3 = e.3.max(f.weight);
                 }
-                for (id, (n, first, w)) in per_rule {
-                    rows.push(format!("{key} {id} x{n} {first} {w}"));
+                for (id, (n, omitted, first, w)) in per_rule {
+                    let more = if omitted > 0 {
+                        format!(" (+{omitted} not listed)")
+                    } else {
+                        String::new()
+                    };
+                    rows.push(format!("{key} {id} x{n}{more} {first} {w}"));
                 }
             } else {
                 for f in &findings {
