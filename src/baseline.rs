@@ -112,6 +112,23 @@ impl Baseline {
     }
 }
 
+/// The baseline of the repository at `root`. It counts only when it is committed and
+/// unchanged since HEAD: an edited or untracked one could accept findings nobody reviewed.
+/// `Ok(None)` when there is none; `Err` (a warning to show) when it is ignored.
+pub fn committed(root: &Path) -> std::result::Result<Option<Baseline>, String> {
+    let file = root.join(FILE_NAME);
+    let Ok(bytes) = std::fs::read(&file) else { return Ok(None) };
+    if !crate::gitdiff::available() || !crate::gitdiff::same_as_head(root, FILE_NAME, &bytes) {
+        return Err(format!(
+            "{} is not committed or differs from HEAD; ignoring it (commit it to use it)",
+            file.display()
+        ));
+    }
+    Baseline::parse(&bytes)
+        .map(Some)
+        .map_err(|e| format!("{}: {e:#}; ignoring it", file.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -621,7 +621,8 @@ fn main() -> Result<()> {
             apply_actions: false,
             skip_unchanged: false,
         },
-    )?;
+    )?
+    .with_repo_baselines();
 
     let (tx, rx) = mpsc::channel();
     let reader_tx = tx.clone();

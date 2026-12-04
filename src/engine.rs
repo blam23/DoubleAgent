@@ -25,6 +25,59 @@ pub struct RunOptions {
     pub skip_unchanged: bool,
 }
 
+/// Committed baselines by repository root, for monitors that see files from many
+/// repositories over a long time. An entry is re-read when the baseline file changes, and
+/// at least every `RECHECK`, since committing it changes HEAD but not the file.
+#[derive(Default)]
+struct RepoBaselines {
+    cache: std::sync::Mutex<HashMap<PathBuf, CachedBaseline>>,
+}
+
+struct CachedBaseline {
+    /// Size and mtime of the baseline file when it was read (None: no file).
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    checked: std::time::Instant,
+    baseline: Option<std::sync::Arc<Baseline>>,
+    warning: Option<String>,
+}
+
+impl RepoBaselines {
+    const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn get(&self, root: &Path) -> Option<std::sync::Arc<Baseline>> {
+        let stamp = std::fs::metadata(root.join(crate::baseline::FILE_NAME))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cache.get(root) {
+            if c.stamp == stamp && c.checked.elapsed() < Self::RECHECK {
+                return c.baseline.clone();
+            }
+        }
+        let (baseline, warning) = match stamp {
+            None => (None, None),
+            Some(_) => match crate::baseline::committed(root) {
+                Ok(b) => (b.map(std::sync::Arc::new), None),
+                Err(w) => (None, Some(w)),
+            },
+        };
+        // Warn once per problem, not on every recheck.
+        if warning.is_some() && cache.get(root).and_then(|c| c.warning.as_ref()) != warning.as_ref() {
+            eprintln!("warning: {}", warning.as_deref().unwrap_or_default());
+        }
+        cache.insert(
+            root.to_path_buf(),
+            CachedBaseline {
+                stamp,
+                checked: std::time::Instant::now(),
+                baseline: baseline.clone(),
+                warning,
+            },
+        );
+        baseline
+    }
+}
+
 #[derive(Default)]
 pub struct Outcome {
     pub reports: Vec<Report>,
@@ -173,6 +226,8 @@ pub struct Engine<'a> {
     pub opts: RunOptions,
     /// (repository root, baseline): accepted findings are left out before scoring.
     baselines: Vec<(PathBuf, Baseline)>,
+    /// Long-running monitors: also look up the committed baseline of each file's repository.
+    repo_baselines: Option<RepoBaselines>,
     /// Write verdicts, references and the audit log to the store.
     record: bool,
     /// Append to `output.jsonl_path` and post to `output.webhook_url`.
@@ -189,6 +244,7 @@ impl<'a> Engine<'a> {
             rules: RuleSet::new(&cfg.scoring)?,
             opts,
             baselines: Vec::new(),
+            repo_baselines: None,
             record: true,
             outputs: true,
         })
@@ -197,6 +253,13 @@ impl<'a> Engine<'a> {
     /// Leave out findings these baselines accept, before scoring, actions and recording.
     pub fn with_baselines(mut self, baselines: Vec<(PathBuf, Baseline)>) -> Self {
         self.baselines = baselines;
+        self
+    }
+
+    /// Use the committed baseline of whichever repository holds each file (`watch`, the
+    /// service, the desktop app and the editor), as `scan` does for its roots.
+    pub fn with_repo_baselines(mut self) -> Self {
+        self.repo_baselines = Some(RepoBaselines::default());
         self
     }
 
@@ -216,11 +279,21 @@ impl<'a> Engine<'a> {
 
     /// Drop findings a baseline accepts and score the rest. Returns how many were dropped.
     fn accept(&self, path: &Path, stat: &mut StaticResult) -> usize {
-        let removed: usize = self
+        let mut removed: usize = self
             .baselines
             .iter()
             .map(|(root, b)| b.accept(root, path, &mut stat.findings))
             .sum();
+        if let Some(repos) = &self.repo_baselines {
+            if let Some(root) = crate::gitdiff::repo_root(path) {
+                // A root `scan` already passed a baseline for is not looked up again.
+                if !stat.findings.is_empty() && !self.baselines.iter().any(|(r, _)| *r == root) {
+                    if let Some(b) = repos.get(&root) {
+                        removed += b.accept(&root, path, &mut stat.findings);
+                    }
+                }
+            }
+        }
         if removed > 0 {
             stat.score = crate::analyzer::aggregate(&stat.findings);
         }
@@ -849,6 +922,53 @@ mod tests {
         assert_eq!(logged.lines().count(), 1, "only the recording run is logged");
         let line: Report = serde_json::from_str(logged.lines().next().unwrap()).unwrap();
         assert_eq!(line.severity, r.severity);
+    }
+
+    #[test]
+    fn monitors_use_the_committed_baseline_of_each_files_repository() {
+        if !crate::gitdiff::available() {
+            return;
+        }
+        let f = fixture();
+        let bad = f.root.join("vendor").join("AGENTS.md");
+        write(&bad, &injected());
+        let raw = f.run(std::slice::from_ref(&bad), |e| e.read_only());
+        assert!(!raw.reports[0].findings.is_empty());
+        let accepted = crate::baseline::Baseline::from_reports(&f.root, &raw.reports);
+        std::fs::write(f.root.join(crate::baseline::FILE_NAME), accepted.to_json().unwrap()).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&f.root)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
+        };
+        git(&["init", "-q"]);
+
+        // Not committed yet: it could accept findings nobody reviewed, so it is ignored.
+        let out = f.run(std::slice::from_ref(&bad), |e| e.read_only().with_repo_baselines());
+        assert_eq!(out.reports[0].findings.len(), raw.reports[0].findings.len());
+        assert_eq!(out.accepted, 0);
+
+        git(&["add", crate::baseline::FILE_NAME]);
+        git(&["commit", "-q", "-m", "baseline"]);
+        let out = f.run(std::slice::from_ref(&bad), |e| e.read_only().with_repo_baselines());
+        assert!(out.reports[0].findings.is_empty(), "{:?}", out.reports[0].findings);
+        assert_eq!(out.accepted, raw.reports[0].findings.len());
+
+        // Without the option (an engine that doesn't look baselines up) nothing is dropped.
+        let out = f.run(std::slice::from_ref(&bad), |e| e.read_only());
+        assert_eq!(out.reports[0].findings.len(), raw.reports[0].findings.len());
     }
 
     #[test]

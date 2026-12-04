@@ -85,7 +85,10 @@ pub const ON_DEMAND_GLOBS: &[&str] = &[
     "**/.opencode/command/*.md",
 ];
 
-static MEMORY_SET: std::sync::LazyLock<GlobSet> = std::sync::LazyLock::new(|| fixed_set(MEMORY_GLOBS));
+// Built like the scan patterns (`*` may cross folders), so every file a memory pattern
+// brings into a scan is also classed as memory.
+static MEMORY_SET: std::sync::LazyLock<GlobSet> =
+    std::sync::LazyLock::new(|| build_set(&MEMORY_GLOBS.iter().map(|g| g.to_string()).collect::<Vec<_>>()).expect("memory globs compile"));
 static ON_DEMAND_SET: std::sync::LazyLock<GlobSet> = std::sync::LazyLock::new(|| fixed_set(ON_DEMAND_GLOBS));
 
 /// The default pattern for Cline/Roo's unhidden memory bank.
@@ -647,12 +650,18 @@ mod tests {
         ] {
             assert!(is_memory_file(Path::new(p)), "{p}");
         }
+        // Scan patterns let `*` cross folders, so nested files are scanned; they are memory too.
+        let defaults = Matcher::new(&ScanConfig::default()).unwrap();
         for p in [
-            "/r/GEMINI.md",
-            "/r/memory/notes.md",
             "/h/.claude/projects/x/memory/deep/a.md",
-            "/r/memory-bank/a.md",
+            "/h/.codex/memories/2026/a.md",
+            "/r/.memory-bank/sub/progress.md",
+            "/a/Code/User/globalStorage/GitHub.copilot-chat/memory-tool/memories/old/m.md",
         ] {
+            assert!(defaults.matches(Path::new(p)), "{p} is scanned");
+            assert!(is_memory_file(Path::new(p)), "{p}");
+        }
+        for p in ["/r/GEMINI.md", "/r/memory/notes.md", "/r/memory-bank/a.md"] {
             assert!(!is_memory_file(Path::new(p)), "{p}");
         }
         for p in [

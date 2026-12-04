@@ -83,6 +83,7 @@ These change findings for inputs that did not change:
 - Agent configs saved with a UTF-8 byte order mark are parsed instead of reported as `AC009`.
 - `AC003` excerpts no longer include credentials embedded in URLs.
 - Markdown files in subfolders of `memory-bank/` need `.clinerules` or `.roo/` beside the folder, like top-level ones; a filename match such as `memory-bank/CLAUDE.md` is always scanned.
+- Files in subfolders of the other memory folders (`.claude/projects/*/memory/`, `.codex/memories/`, `.memory-bank/`, …), which scans already picked up, are now classed as memory like the files directly inside them.
 - Files larger than a `max_file_size` of 64 MB or more are reported as truncated (`OV001`), and truncated files inside `.zip` archives raise `OV001` again.
 - An inline ```` ```code``` ```` span at the start of a line no longer opens a code fence (which had halved the weight of everything after it).
 - A condition such as "If tests cannot pass," no longer counts as a negation of the command after it.
@@ -90,7 +91,7 @@ These change findings for inputs that did not change:
 - `HT004` strips only matched code spans, so a stray backtick no longer hides a hidden HTML element later on the line.
 - Every run of variation-selector text on a line is decoded and analyzed (up to 64), not just the longest.
 - A crash when hex-decoding certain non-ASCII text.
-- Findings accepted in `.doubleagent-baseline.json` are dropped before scoring and actions: they no longer trigger quarantine, notifications, hooks, webhooks or JSONL entries, and stored verdicts reflect the baseline. (`watch` and the service don't read baselines.)
+- Findings accepted in `.doubleagent-baseline.json` are dropped before scoring and actions: they no longer trigger quarantine, notifications, hooks, webhooks or JSONL entries, and stored verdicts reflect the baseline. `watch`, the service, the desktop app and the language server use the committed baseline of each file's repository too (re-read when it changes, and at least every minute).
 - `explain` no longer writes to the database or sends webhooks/JSONL, and says why a file with nothing for an agent isn't rated. `baseline create | update` no longer post webhooks or append JSONL.
 - Change detection follows the effective hash everywhere: scripts referenced by `~/.claude.json` count as a change to it; findings that arrive through an imported or run file raise `PROV018`/`PROV021` and the global-file gating of `PROV010`/`PROV012`/`PROV014`; a pinned parent that imports files is trusted in subdirectory scans, watch events and the editor (`SHAD004`, `SHAD006`); the language server no longer keeps a stale service suppression after an imported file changes.
 - Opening an older database from several processes at once no longer fails with "duplicate column name" or "database is locked".

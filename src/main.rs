@@ -346,18 +346,10 @@ fn worktree_baselines(roots: &[PathBuf]) -> Vec<(PathBuf, baseline::Baseline)> {
         if out.iter().any(|(p, _)| *p == root) {
             continue;
         }
-        let file = root.join(baseline::FILE_NAME);
-        let Ok(bytes) = std::fs::read(&file) else { continue };
-        if !gitdiff::available() || !gitdiff::same_as_head(&root, baseline::FILE_NAME, &bytes) {
-            eprintln!(
-                "warning: {} is not committed or differs from HEAD; ignoring it (commit it to use it)",
-                file.display()
-            );
-            continue;
-        }
-        match baseline::Baseline::parse(&bytes) {
-            Ok(b) => out.push((root, b)),
-            Err(e) => eprintln!("warning: {}: {e:#}; ignoring it", file.display()),
+        match baseline::committed(&root) {
+            Ok(Some(b)) => out.push((root, b)),
+            Ok(None) => {}
+            Err(warning) => eprintln!("warning: {warning}"),
         }
     }
     out
@@ -762,7 +754,7 @@ fn run() -> Result<i32> {
                 apply_actions: !no_actions,
                 skip_unchanged: true,
             };
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?;
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines();
             watch::run(&engine, &roots, |out, label| {
                 let shown: Vec<&model::Report> = out.reports.iter().filter(|r| !r.suppressed && r.severity >= min_severity).collect();
                 let ts = chrono::Local::now().format("%H:%M:%S");
@@ -794,7 +786,7 @@ fn run() -> Result<i32> {
                 apply_actions: !no_actions,
                 skip_unchanged: true,
             };
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?;
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines();
             watch::run(&engine, &roots, |out, label| {
                 if label != "change" || !out.reports.is_empty() {
                     eprintln!("{label}: {} files checked, {} unchanged", out.reports.len(), out.unchanged);
