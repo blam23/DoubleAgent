@@ -82,7 +82,7 @@ It produces the content score and a list of findings, each with a rule ID. The c
 
 **Policy engine.** Maps final severity to actions. Default is **report-only**. Optional actions are notify, run a hook, and quarantine (move to a holding directory with a restore command). Never delete. Allowlists are by path glob, repo remote, or **hash pin**, and a pinned file is re-reviewed automatically if its hash changes.
 
-**Interfaces.** The scanner and analysis pipeline is a shared Rust library used by the CLI and the separate `doubleagent-gui` application. The GUI uses eframe/egui and tray-icon, reads stored verdicts, and controls its live watcher. `daemon` offers headless monitoring with a read-only HTTP/JSON interface bound to `127.0.0.1:47831`; it serves no browser UI. `service files` generates a systemd user unit, launchd agent plist, or Windows logon task script for per-user startup. Outputs include native OS notifications, JSON Lines, webhooks, and SARIF for CI.
+**Interfaces.** The scanner and analysis pipeline is a shared Rust library used by the CLI and the separate `doubleagent-gui` application. The GUI uses eframe/egui (OpenGL backend) with a Fluent Design theme in `src/gui/theme.rs` and `widgets.rs`, window-vibrancy for Mica, and tray-icon; it reads stored verdicts and controls its live watcher. `daemon` offers headless monitoring with a read-only HTTP/JSON interface bound to `127.0.0.1:47831`; it serves no browser UI. `service files` generates a systemd user unit, launchd agent plist, or Windows logon task script for per-user startup. Outputs include native OS notifications, JSON Lines, webhooks, and SARIF for CI.
 
 ## 4. Scoring model
 

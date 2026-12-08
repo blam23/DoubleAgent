@@ -264,3 +264,4 @@ webhook_min_severity = "high"
 [gui]
 run_on_startup = true
 show_ui_on_startup = true
+theme = "system"

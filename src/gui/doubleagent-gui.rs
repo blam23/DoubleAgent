@@ -1,12 +1,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod icon;
+mod listing;
 mod options;
+mod theme;
 mod views;
+mod widgets;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
-use doubleagent::config::Config;
+use doubleagent::config::{Config, GuiTheme};
 use doubleagent::engine::{Engine, RunOptions};
 use doubleagent::model::{Report, Severity};
 use doubleagent::scanner::Matcher;
@@ -71,7 +74,10 @@ struct TrayHandle {
 
 struct DoubleAgentApp {
     reports: Vec<Report>,
-    selected: Option<usize>,
+    /// The verdict shown in the detail pane, by path so it survives re-sorting and updates.
+    selected: Option<PathBuf>,
+    verdict_view: listing::ListView,
+    quarantine_view: listing::ListView,
     tab: Tab,
     status: String,
     paused: bool,
@@ -95,6 +101,10 @@ struct DoubleAgentApp {
     /// Entry awaiting confirmation, and whether it is also being whitelisted.
     confirm_restore: Option<(doubleagent::store::QuarantineRow, bool)>,
     quarantine_note: Option<(bool, String)>,
+    /// Theme preference currently applied (the Settings page previews before saving).
+    applied_theme: GuiTheme,
+    /// Mica (Windows 11) or vibrancy (macOS) is behind the window, so it is painted translucent.
+    backdrop: bool,
 }
 
 impl DoubleAgentApp {
@@ -238,10 +248,26 @@ impl DoubleAgentApp {
 }
 
 impl eframe::App for DoubleAgentApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.backdrop {
+            [0.0; 4]
+        } else {
+            theme::Palette::new(visuals.dark_mode, theme::AccentShades::JADE)
+                .base
+                .to_normalized_gamma_f32()
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_events(&ctx);
         self.sync_tray();
+        // winit forgets an explicit light/dark choice: every WM_SETTINGCHANGE puts the window frame,
+        // and with it Mica, back to the system theme without an event. So reassert it each frame.
+        // macOS vibrancy follows the window by itself, and applying it again would add another view.
+        if cfg!(windows) && self.backdrop {
+            self.backdrop = theme::apply_backdrop(&*frame, ctx.theme() == egui::Theme::Dark);
+        }
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_exit && self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -394,7 +420,10 @@ fn main() -> Result<()> {
             .with_title("DoubleAgent")
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([820.0, 560.0])
+            .with_transparent(theme::BACKDROP_PLATFORM)
             .with_visible(cfg.gui.show_ui_on_startup),
+        // The OS backdrop only shows through the OpenGL surface; wgpu's is opaque on Windows.
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     let mut options = options;
@@ -414,7 +443,11 @@ fn main() -> Result<()> {
         "DoubleAgent",
         options,
         Box::new(move |cc| {
-            views::apply_theme(&cc.egui_ctx);
+            let theme_choice = cfg.gui.theme;
+            let icons = theme::install(&cc.egui_ctx, theme_choice);
+            widgets::set_fluent_icons(&cc.egui_ctx, icons);
+            let dark = cc.egui_ctx.theme() == egui::Theme::Dark;
+            let backdrop = theme::BACKDROP_PLATFORM && theme::apply_backdrop(cc, dark);
             let (event_tx, tray_events) = mpsc::channel();
             let mut status = "Starting monitor…".to_owned();
             let tray = match make_tray(event_tx, cc.egui_ctx.clone()) {
@@ -424,9 +457,11 @@ fn main() -> Result<()> {
                     None
                 }
             };
-            Ok(Box::new(DoubleAgentApp {
+            let mut app = Box::new(DoubleAgentApp {
                 reports,
                 selected: None,
+                verdict_view: listing::ListView::default(),
+                quarantine_view: listing::ListView::default(),
                 tab: Tab::Verdicts,
                 status,
                 paused: false,
@@ -447,8 +482,13 @@ fn main() -> Result<()> {
                 quarantine: Vec::new(),
                 confirm_restore: None,
                 quarantine_note: None,
-            }))
+                applied_theme: theme_choice,
+                backdrop,
+            });
+            app.refresh_quarantine();
+            Ok(app)
         }),
-    )?;
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
     Ok(())
 }

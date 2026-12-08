@@ -25,13 +25,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 dirs = "7.0.0"
-eframe = "0.37.0"
+eframe = { version = "0.37.0", features = ["glow"] }
 globset = "0.4"
 hex = "0.4"
 ignore = "0.4"
 notify = "8.2.0"
 notify-rust = "4.18.2"
 png = "0.18"
+raw-window-handle = "0.6"
 regex = "1"
 rfd = "0.17.2"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
@@ -42,6 +43,7 @@ sha2 = "0.11.1"
 toml = "1.1.8"
 tray-icon = "0.26.1"
 ureq = { version = "3.5.0", features = ["json"] }
+window-vibrancy = "0.8.1"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]

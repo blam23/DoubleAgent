@@ -27,6 +27,7 @@ Run all four before calling a change done. On Windows the build needs the MSVC t
 | `src/scanner.rs` | Directory walk, candidate matching, single-handle reads and hashing |
 | `src/policy.rs`, `src/output.rs`, `src/redact.rs` | Actions (notify, hook, quarantine), renderers, webhook redaction |
 | `src/lsp/` | `doubleagent-lsp` language server (stdio): diagnostics on editor buffers via `Engine::evaluate_buffer`; talks to a running service through `service::probe` / `fetch_reports` |
+| `src/gui/` | `doubleagent-gui` desktop app (eframe/egui, OpenGL). `theme.rs` holds the Fluent colour tokens, fonts, accent colour and Mica backdrop; `widgets.rs` the Fluent controls; `views.rs` the pages |
 | `vscode-extension/` | TypeScript VS Code client for the language server (`npm run compile`; packaging in its README) |
 | `src/store.rs` | SQLite state, file references and hash-chained audit log |
 | `src/gitdiff.rs`, `src/baseline.rs` | `scan --diff`, baselines and `git-hook install` |
