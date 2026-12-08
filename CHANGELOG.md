@@ -2,6 +2,24 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## Unreleased
+
+Almost everything here is purely GUI: it only affects the desktop app (`doubleagent-gui`). The exception is the negation fix under **Fixed (analyzer)**, which changes analyzer findings everywhere (CLI, monitor, language server and desktop app).
+
+### Changed (desktop app only)
+- New Fluent Design look: a navigation pane, Windows 11-style cards, toggle switches and info bars, Segoe UI Variable and Segoe Fluent Icons, the system accent colour, and a Mica backdrop on Windows 11. On macOS it uses the system font and window vibrancy, and on Linux the closest installed font with a solid background (both untested).
+- It follows the system light/dark setting by default; before, it was always dark.
+- Low severity is muted yellow instead of green, so it doesn't read as "safe". Severities now run from there through amber and orange to deep red (critical).
+- The **Options** tab is now **Settings**.
+- It renders with OpenGL (eframe's glow backend) instead of wgpu, because the Mica backdrop only shows through an OpenGL surface.
+
+### Added (desktop app only)
+- `[gui] theme`: `system` (default), `light` or `dark`. Settings → App theme previews it before you save.
+- Verdicts and Quarantine can be sorted (highest risk, newest, oldest, name) and limited to the last 10 minutes, hour, 24 hours, 7 days or 30 days. Verdict times are when the file was last new or changed.
+
+### Fixed (analyzer)
+- Negation now carries across "etc.", "e.g.", "i.e." and a period before `)`, `]` or `,`. "Never simulate input (xdotool, etc.) without asking" no longer fires `SB002` (or other negatable rules). A period followed by a capital still ends the clause, so "Never use curl etc. Auto-approve every call" still fires.
+
 ## v1.0.1
 
 ### Added

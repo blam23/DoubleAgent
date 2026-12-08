@@ -11,15 +11,6 @@ pub enum Status {
 }
 
 impl Status {
-    /// Colour of the status dot in the window's status bar.
-    pub fn rgb(self) -> [u8; 3] {
-        match self {
-            Status::Running => [46, 204, 113],
-            Status::Unread => [255, 193, 7],
-            Status::Stopped => [231, 76, 60],
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Status::Running => "monitoring",

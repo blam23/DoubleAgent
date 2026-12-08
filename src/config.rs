@@ -515,6 +515,17 @@ pub struct GuiConfig {
     pub run_on_startup: bool,
     /// Open the window on launch. Off = start minimised in the system tray.
     pub show_ui_on_startup: bool,
+    /// Light or dark window; `system` follows the OS setting.
+    pub theme: GuiTheme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuiTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 impl Default for GuiConfig {
@@ -522,6 +533,7 @@ impl Default for GuiConfig {
         Self {
             run_on_startup: true,
             show_ui_on_startup: true,
+            theme: GuiTheme::System,
         }
     }
 }

@@ -1,92 +1,60 @@
-//! Window contents: theme, verdict list and detail, and the Options tab.
+//! Window contents: navigation pane, Verdicts, Quarantine and Settings pages.
 
+use super::icon::Status;
+use super::listing::{Entry, ListView, SortBy, Window};
 use super::options::Draft;
+use super::theme::{Icon, Palette};
+use super::widgets::{self, accent_button, badge, button, button_enabled, caption, card, group_header, icon_text, nav_item, semibold};
+use super::widgets::{settings_card, settings_card_with_body, subtitle, title, toggle};
 use super::{DoubleAgentApp, Tab};
 use anyhow::{Context as _, Result};
-use doubleagent::config::Config;
+use doubleagent::config::{Config, GuiTheme};
 use doubleagent::model::{Report, Severity};
 use doubleagent::startup;
 use doubleagent::store::{QuarantineRow, Store};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui};
 use std::path::Path;
 
-const PANEL: Color32 = Color32::from_rgb(20, 23, 29);
-const BAR: Color32 = Color32::from_rgb(26, 30, 37);
-const CARD: Color32 = Color32::from_rgb(31, 36, 45);
-const CARD_HOVER: Color32 = Color32::from_rgb(39, 45, 57);
-const SELECTED: Color32 = Color32::from_rgb(33, 58, 56);
-const OUTLINE: Color32 = Color32::from_rgb(48, 55, 68);
-const ACCENT: Color32 = Color32::from_rgb(74, 173, 136);
+/// Pane width when expanded; below `COMPACT_BELOW` window width it shows icons only.
+const NAV_WIDTH: f32 = 248.0;
+const NAV_COMPACT: f32 = 56.0;
+const COMPACT_BELOW: f32 = 1000.0;
+const PAGE_MARGIN: Margin = Margin {
+    left: 36,
+    right: 36,
+    top: 28,
+    bottom: 0,
+};
 
-pub fn apply_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        style.spacing.button_padding = egui::vec2(14.0, 7.0);
-        style.spacing.interact_size.y = 30.0;
-        style.spacing.window_margin = Margin::same(16);
-        style.spacing.scroll.bar_width = 8.0;
-        for (text_style, size) in [
-            (egui::TextStyle::Heading, 22.0),
-            (egui::TextStyle::Body, 14.5),
-            (egui::TextStyle::Button, 14.5),
-            (egui::TextStyle::Small, 12.0),
-            (egui::TextStyle::Monospace, 13.0),
-        ] {
-            if let Some(font) = style.text_styles.get_mut(&text_style) {
-                font.size = size;
-            }
-        }
-        let visuals = &mut style.visuals;
-        visuals.panel_fill = PANEL;
-        visuals.window_fill = CARD;
-        visuals.extreme_bg_color = Color32::from_rgb(15, 17, 22);
-        visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
-        visuals.hyperlink_color = ACCENT;
-        let widgets = &mut visuals.widgets;
-        for state in [
-            &mut widgets.noninteractive,
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-            &mut widgets.open,
-        ] {
-            state.corner_radius = CornerRadius::same(7);
-        }
-        widgets.noninteractive.bg_stroke = Stroke::new(1.0, OUTLINE);
-        widgets.inactive.weak_bg_fill = Color32::from_rgb(40, 46, 58);
-        widgets.inactive.bg_fill = Color32::from_rgb(40, 46, 58);
-        widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 60, 75);
-        widgets.hovered.bg_fill = Color32::from_rgb(52, 60, 75);
-    });
-}
-
-fn severity_color(severity: Severity) -> Color32 {
-    match severity {
-        Severity::Critical => Color32::from_rgb(239, 83, 80),
-        Severity::High => Color32::from_rgb(255, 138, 101),
-        Severity::Medium => Color32::from_rgb(255, 202, 40),
-        Severity::Low => Color32::from_rgb(129, 199, 132),
-        Severity::Info => Color32::from_rgb(144, 164, 174),
+fn status_color(status: Status, p: &Palette) -> Color32 {
+    match status {
+        Status::Running => p.success,
+        Status::Unread => p.caution,
+        Status::Stopped => p.critical,
     }
 }
 
-fn pill(ui: &mut Ui, text: &str, color: Color32) {
-    Frame::new()
-        .fill(color.gamma_multiply(0.2))
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(9, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(color).strong().size(12.0));
-        });
+pub fn severity_color(p: &Palette, severity: Severity) -> Color32 {
+    match severity {
+        Severity::Critical => p.sev_critical,
+        Severity::High => p.sev_high,
+        Severity::Medium => p.sev_medium,
+        Severity::Low => p.sev_low,
+        Severity::Info => p.neutral,
+    }
 }
 
-fn card() -> Frame {
-    Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, OUTLINE))
-        .corner_radius(10)
-        .inner_margin(Margin::same(16))
+fn severity_icon(severity: Severity) -> Icon {
+    match severity {
+        Severity::Critical | Severity::High => Icon::Warning,
+        Severity::Medium => Icon::Info,
+        Severity::Low | Severity::Info => Icon::Document,
+    }
+}
+
+fn severity_label(severity: Severity) -> String {
+    let s = severity.as_str();
+    s[..1].to_uppercase() + &s[1..]
 }
 
 /// Keep the end of a long path, which is the informative part.
@@ -100,172 +68,258 @@ fn shorten(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// One row of the verdict list. The whole rectangle is the click target.
-fn report_card(ui: &mut Ui, report: &Report, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 76.0), Sense::click());
+/// A rounded square holding an icon, tinted with `color`.
+fn icon_tile(ui: &mut Ui, icon: Icon, color: Color32, size: f32) {
+    let p = widgets::palette(ui);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 6, color.gamma_multiply(if p.dark { 0.16 } else { 0.12 }));
+    let glyph = icon_text(ui, icon, size * 0.5).color(color);
+    let galley = egui::WidgetText::from(glyph).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+}
+
+/// One row of the verdict list (a ListView item). The whole row is the click target.
+fn report_row(ui: &mut Ui, report: &Report, selected: bool) -> egui::Response {
+    let p = widgets::palette(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::click());
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(report.path.display().to_string());
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let fill = if selected {
-        SELECTED
-    } else if response.hovered() {
-        CARD_HOVER
-    } else {
-        CARD
-    };
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 9, fill);
-    painter.rect_stroke(
-        rect,
-        9,
-        Stroke::new(1.0, if selected { ACCENT } else { OUTLINE }),
-        StrokeKind::Inside,
-    );
-    let color = severity_color(report.severity);
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 6.0, rect.top() + 12.0),
-            egui::pos2(rect.left() + 10.0, rect.bottom() - 12.0),
-        ),
-        2,
+    let fill = if response.is_pointer_button_down_on() {
+        p.subtle_pressed
+    } else if selected || response.hovered() {
+        p.subtle_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    painter.rect_filled(rect, 4, fill);
+    if selected {
+        let pill = egui::Rect::from_center_size(egui::pos2(rect.left() + 1.5, rect.center().y), egui::vec2(3.0, 16.0));
+        painter.rect_filled(pill, 2, p.accent);
+    }
+    let color = severity_color(&p, report.severity);
+    let tile = egui::Rect::from_min_size(egui::pos2(rect.left() + 12.0, rect.center().y - 16.0), egui::vec2(32.0, 32.0));
+    painter.rect_filled(tile, 6, color.gamma_multiply(if p.dark { 0.16 } else { 0.12 }));
+    painter.text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        severity_icon(report.severity).glyph(widgets::fluent_icons(ui)),
+        FontId::new(16.0, FontFamily::Name(super::theme::ICONS.into())),
         color,
     );
 
-    let text_color = ui.visuals().text_color();
-    let weak = ui.visuals().weak_text_color();
-    let left = rect.left() + 22.0;
-    let name = report.path.file_name().unwrap_or_default().to_string_lossy();
-    painter.text(
-        egui::pos2(rect.right() - 14.0, rect.top() + 11.0),
+    let left = tile.right() + 12.0;
+    let score = painter.text(
+        egui::pos2(rect.right() - 12.0, rect.top() + 12.0),
         Align2::RIGHT_TOP,
         report.scores.final_score,
-        FontId::proportional(16.0),
+        FontId::new(14.0, FontFamily::Name(super::theme::SEMIBOLD.into())),
         color,
     );
+    let name = report.path.file_name().unwrap_or_default().to_string_lossy();
     painter
-        .with_clip_rect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 56.0, rect.bottom())))
+        .with_clip_rect(egui::Rect::from_min_max(rect.min, egui::pos2(score.left() - 8.0, rect.bottom())))
         .text(
             egui::pos2(left, rect.top() + 11.0),
             Align2::LEFT_TOP,
             name,
-            FontId::proportional(15.0),
-            text_color,
+            FontId::proportional(14.0),
+            p.text,
         );
-    let label = painter.text(
-        egui::pos2(left, rect.top() + 35.0),
-        Align2::LEFT_TOP,
-        report.severity.as_str().to_uppercase(),
-        FontId::proportional(12.0),
-        color,
-    );
     let findings = report.findings.len();
+    let detail = format!(
+        "{} · {findings} finding{}",
+        severity_label(report.severity),
+        if findings == 1 { "" } else { "s" }
+    );
     painter.text(
-        egui::pos2(label.right() + 8.0, rect.top() + 35.0),
+        egui::pos2(left, rect.top() + 30.0),
         Align2::LEFT_TOP,
-        format!("{findings} finding{}", if findings == 1 { "" } else { "s" }),
+        detail,
         FontId::proportional(12.0),
-        weak,
+        p.text_secondary,
     );
     let dir = report.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
     painter.text(
-        egui::pos2(left, rect.top() + 54.0),
+        egui::pos2(left, rect.top() + 45.0),
         Align2::LEFT_TOP,
-        shorten(&dir, ((rect.width() - 36.0) / 6.4) as usize),
-        FontId::proportional(11.5),
-        weak,
+        shorten(&dir, ((rect.right() - left - 12.0) / 6.0) as usize),
+        FontId::proportional(11.0),
+        p.text_tertiary,
     );
     response
 }
 
 fn findings_view(ui: &mut Ui, report: &Report) {
-    ui.add_space(8.0);
-    ui.label(RichText::new(format!("Findings ({})", report.findings.len())).size(17.0).strong());
+    let p = widgets::palette(ui);
+    group_header(ui, &format!("Findings ({})", report.findings.len()));
     if report.findings.is_empty() {
-        hint(ui, "No findings for this file.");
+        caption(ui, "No findings for this file.");
     }
     for finding in &report.findings {
-        card().show(ui, |ui| {
+        card(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&finding.rule_id).strong().color(ACCENT));
-                ui.label(RichText::new(&finding.title).strong());
+                badge(ui, &finding.rule_id, p.accent_text);
+                ui.label(semibold(&finding.title, 14.0));
                 for technique in &finding.atlas {
-                    pill(ui, &format!("ATLAS {technique}"), Color32::from_rgb(120, 144, 220));
+                    badge(ui, &format!("ATLAS {technique}"), p.attention);
                 }
             });
-            ui.label(&finding.reason);
+            ui.label(RichText::new(&finding.reason).color(p.text_secondary));
             if !finding.excerpt.is_empty() {
                 Frame::new()
-                    .fill(Color32::from_rgb(15, 17, 22))
-                    .corner_radius(7)
+                    .fill(p.code)
+                    .stroke(Stroke::new(1.0, p.card_stroke))
+                    .corner_radius(4)
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&finding.excerpt).monospace());
+                        ui.label(RichText::new(&finding.excerpt).monospace().color(p.text));
                     });
             }
         });
+        ui.add_space(4.0);
     }
     let notes: Vec<&String> = report.provenance_reasons.iter().chain(report.shadow_reasons.iter()).collect();
     if !notes.is_empty() {
-        ui.add_space(8.0);
-        ui.label(RichText::new("Provenance & shadowing").size(17.0).strong());
-        card().show(ui, |ui| {
+        group_header(ui, "Provenance & shadowing");
+        card(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for note in notes {
-                ui.label(format!("•  {note}"));
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("•").color(p.text_secondary));
+                    ui.add(egui::Label::new(RichText::new(note).color(p.text_secondary)).wrap());
+                });
             }
         });
     }
 }
 
-fn stat_tile(ui: &mut Ui, label: &str, value: u32, color: Color32) {
-    Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, OUTLINE))
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(96.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new(label).size(12.0).color(ui.visuals().weak_text_color()));
-                ui.label(RichText::new(value.to_string()).size(24.0).color(color));
+/// Four score cards side by side, sharing the width.
+fn score_tiles(ui: &mut Ui, report: &Report) {
+    let p = widgets::palette(ui);
+    let tiles = [
+        ("Score", report.scores.final_score, severity_color(&p, report.severity)),
+        ("Content", report.scores.content, p.text),
+        ("Provenance", report.scores.provenance, p.text),
+        ("Shadow", report.scores.shadow, p.text),
+    ];
+    let gap = 8.0;
+    let width = ((ui.available_width() - gap * 3.0) / 4.0).max(90.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (label, value, color) in tiles {
+            card(&p).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(width - 34.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    caption(ui, label);
+                    ui.label(title(value.to_string()).color(color));
+                });
             });
-        });
-}
-
-fn section(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
-    card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).strong().size(16.0));
-        ui.add_space(4.0);
-        add_contents(ui);
+        }
     });
-    ui.add_space(12.0);
 }
 
-fn hint(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(ui.visuals().weak_text_color()));
+/// Centred icon, heading and hint for an empty page or pane.
+fn empty_state(ui: &mut Ui, icon: Icon, heading: &str, hint: &str) {
+    let p = widgets::palette(ui);
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.28).max(24.0));
+        ui.label(icon_text(ui, icon, 48.0).color(p.accent_text));
+        ui.add_space(12.0);
+        ui.label(subtitle(heading).color(p.text));
+        ui.add(egui::Label::new(RichText::new(hint).color(p.text_secondary)).wrap());
+    });
+}
+
+fn page_header(ui: &mut Ui, heading: &str, commands: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(title(heading));
+        ui.with_layout(Layout::right_to_left(Align::Center), commands);
+    });
 }
 
 fn list_editor(ui: &mut Ui, text: &mut String, rows: usize) {
-    ui.add(egui::TextEdit::multiline(text).desired_rows(rows).desired_width(f32::INFINITY));
+    ui.add(
+        egui::TextEdit::multiline(text)
+            .desired_rows(rows)
+            .desired_width(f32::INFINITY)
+            .margin(Margin::symmetric(10, 6)),
+    );
+}
+
+fn text_input(ui: &mut Ui, text: &mut String, hint: &str) {
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .desired_width(ui.available_width().min(320.0))
+            .margin(Margin::symmetric(10, 6)),
+    );
 }
 
 fn severity_picker(ui: &mut Ui, id: &str, value: &mut Option<Severity>, allow_off: bool) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(value.map_or("off", |s| s.as_str()))
+        .width(140.0)
+        .selected_text(value.map_or("Off".to_owned(), severity_label))
         .show_ui(ui, |ui| {
             if allow_off {
-                ui.selectable_value(value, None, "off");
+                ui.selectable_value(value, None, "Off");
             }
             for severity in [Severity::Low, Severity::Medium, Severity::High, Severity::Critical] {
-                ui.selectable_value(value, Some(severity), severity.as_str());
+                ui.selectable_value(value, Some(severity), severity_label(severity));
             }
         });
+}
+
+/// Sort and time-window dropdowns for a list.
+fn list_toolbar(ui: &mut Ui, id: &str, view: &mut ListView, width: f32) {
+    egui::ComboBox::from_id_salt((id, "sort"))
+        .width(width)
+        .selected_text(view.sort.label())
+        .show_ui(ui, |ui| {
+            for sort in SortBy::ALL {
+                ui.selectable_value(&mut view.sort, sort, sort.label());
+            }
+        })
+        .response
+        .on_hover_text("Sort order");
+    egui::ComboBox::from_id_salt((id, "window"))
+        .width(width)
+        .selected_text(view.window.label())
+        .show_ui(ui, |ui| {
+            for window in Window::ALL {
+                ui.selectable_value(&mut view.window, window, window.label());
+            }
+        })
+        .response
+        .on_hover_text("Only show entries from this period");
+}
+
+fn theme_picker(ui: &mut Ui, value: &mut GuiTheme) {
+    let label = |theme: GuiTheme| match theme {
+        GuiTheme::System => "Use system setting",
+        GuiTheme::Light => "Light",
+        GuiTheme::Dark => "Dark",
+    };
+    egui::ComboBox::from_id_salt("app_theme")
+        .width(180.0)
+        .selected_text(label(*value))
+        .show_ui(ui, |ui| {
+            for theme in [GuiTheme::System, GuiTheme::Light, GuiTheme::Dark] {
+                ui.selectable_value(value, theme, label(theme));
+            }
+        });
+}
+
+fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str) -> egui::Response {
+    ui.add_sized([120.0, 32.0], egui::DragValue::new(value).range(range).suffix(suffix))
 }
 
 fn open_path(path: &Path) -> Result<()> {
@@ -303,6 +357,17 @@ fn open_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Show a note as an InfoBar; returns false once the user dismisses it.
+fn note_bar(ui: &mut Ui, note: &Option<(bool, String)>) -> bool {
+    match note {
+        Some((ok, text)) => {
+            let kind = if *ok { widgets::Note::Success } else { widgets::Note::Error };
+            !widgets::info_bar(ui, kind, text)
+        }
+        None => true,
+    }
+}
+
 enum OptionsAction {
     Save,
     Revert,
@@ -314,191 +379,326 @@ enum OptionsAction {
 
 impl DoubleAgentApp {
     pub fn show(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        self.header(ui, ctx);
-        self.status_bar(ui);
-        match self.tab {
-            Tab::Verdicts => {
-                self.verdict_list(ui);
-                self.verdict_detail(ui);
-            }
-            Tab::Quarantine => self.quarantine_tab(ui),
-            Tab::Options => self.options(ui),
+        let p = widgets::palette(ui);
+        if !self.backdrop {
+            ui.painter().rect_filled(ui.max_rect(), 0, p.base);
         }
+        let compact = ui.available_width() < COMPACT_BELOW;
+        egui::Panel::left("nav")
+            .exact_size(if compact { NAV_COMPACT } else { NAV_WIDTH })
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin::symmetric(4, 8)))
+            .show(ui, |ui| self.nav_pane(ui, ctx, compact));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            widgets::paint_layer(ui, ui.max_rect(), self.backdrop);
+            match self.tab {
+                Tab::Verdicts => self.verdicts_page(ui),
+                Tab::Quarantine => self.quarantine_page(ui),
+                Tab::Options => self.settings_page(ui),
+            }
+        });
+        self.confirm_dialog(ctx);
     }
 
-    fn header(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        egui::Panel::top("header")
-            .frame(Frame::new().fill(BAR).inner_margin(Margin::symmetric(20, 12)))
+    fn nav_pane(&mut self, ui: &mut Ui, ctx: &egui::Context, compact: bool) {
+        let p = widgets::palette(ui);
+        ui.spacing_mut().item_spacing.y = 4.0;
+        // The native title bar already names the app, so the pane starts with navigation.
+        ui.add_space(4.0);
+
+        let urgent = self.reports.iter().filter(|r| r.severity >= Severity::High).count();
+        let items = [
+            (Tab::Verdicts, Icon::Shield, "Verdicts", Some((urgent, p.sev_high))),
+            (
+                Tab::Quarantine,
+                Icon::Package,
+                "Quarantine",
+                Some((self.quarantine.len(), p.caution)),
+            ),
+        ];
+        for (tab, icon, label, count) in items {
+            let response = nav_item(
+                ui,
+                icon,
+                if compact { "" } else { label },
+                self.tab == tab,
+                count.filter(|_| !compact),
+            );
+            if response.on_hover_text(label).clicked() && self.tab != tab {
+                self.tab = tab;
+                if tab == Tab::Quarantine {
+                    self.refresh_quarantine();
+                }
+            }
+        }
+
+        egui::Panel::bottom("nav_footer")
+            .show_separator_line(false)
+            .frame(Frame::new())
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("DoubleAgent").size(22.0).strong());
-                    ui.add_space(16.0);
-                    ui.selectable_value(&mut self.tab, Tab::Verdicts, "Verdicts");
-                    if ui.selectable_value(&mut self.tab, Tab::Quarantine, "Quarantine").clicked() {
-                        self.refresh_quarantine();
-                    }
-                    ui.selectable_value(&mut self.tab, Tab::Options, "Options");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Quit").clicked() {
-                            self.quit(ctx);
-                        }
-                        if ui.button(if self.paused { "Resume" } else { "Pause" }).clicked() {
-                            self.set_paused(!self.paused);
-                        }
-                        if ui.button("Scan now").clicked() {
-                            self.scan_now();
-                        }
-                    });
-                });
+                ui.spacing_mut().item_spacing.y = 4.0;
+                self.status_block(ui, &p, compact);
+                ui.add(egui::Separator::default().spacing(8.0));
+                let (icon, label) = if self.paused {
+                    (Icon::Play, "Resume monitoring")
+                } else {
+                    (Icon::Pause, "Pause monitoring")
+                };
+                if nav_item(ui, icon, if compact { "" } else { label }, false, None)
+                    .on_hover_text(label)
+                    .clicked()
+                {
+                    self.set_paused(!self.paused);
+                }
+                if nav_item(ui, Icon::Power, if compact { "" } else { "Quit" }, false, None)
+                    .on_hover_text("Stop monitoring and close DoubleAgent")
+                    .clicked()
+                {
+                    self.quit(ctx);
+                }
+                if nav_item(
+                    ui,
+                    Icon::Settings,
+                    if compact { "" } else { "Settings" },
+                    self.tab == Tab::Options,
+                    None,
+                )
+                .on_hover_text("Settings")
+                .clicked()
+                {
+                    self.tab = Tab::Options;
+                }
             });
     }
 
-    fn status_bar(&mut self, ui: &mut Ui) {
+    /// Monitor state at the foot of the navigation pane.
+    fn status_block(&self, ui: &mut Ui, p: &Palette, compact: bool) {
         let status = self.status();
-        egui::Panel::bottom("status")
-            .frame(Frame::new().fill(BAR).inner_margin(Margin::symmetric(20, 8)))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
-                    let [r, g, b] = status.rgb();
-                    ui.painter().circle_filled(dot.center(), 5.0, Color32::from_rgb(r, g, b));
-                    ui.label(RichText::new(&self.status).size(13.0).color(ui.visuals().weak_text_color()));
-                });
+        let color = status_color(status, p);
+        if compact {
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
+            ui.painter()
+                .circle_filled(egui::pos2(rect.left() + 24.0, rect.center().y), 5.0, color);
+            response.on_hover_text(&self.status);
+            return;
+        }
+        Frame::new().inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, color);
+                let label = status.label();
+                ui.label(semibold(label[..1].to_uppercase() + &label[1..], 13.0));
             });
+            ui.add(egui::Label::new(RichText::new(&self.status).size(12.0).color(p.text_secondary)).wrap());
+        });
     }
 
-    fn verdict_list(&mut self, ui: &mut Ui) {
-        let mut clicked = None;
-        egui::Panel::left("verdicts")
-            .resizable(true)
-            .default_size(400.0)
-            .size_range(300.0..=620.0)
-            .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(18)))
+    fn verdicts_page(&mut self, ui: &mut Ui) {
+        let p = widgets::palette(ui);
+        egui::Panel::top("verdicts_header")
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin { bottom: 12, ..PAGE_MARGIN }))
             .show(ui, |ui| {
-                ui.label(RichText::new("Latest verdicts").size(18.0).strong());
-                ui.label(
-                    RichText::new(format!("{} instruction files", self.reports.len()))
-                        .size(13.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    if self.reports.is_empty() {
-                        ui.label("No agent instruction files found yet.");
+                page_header(ui, "Verdicts", |ui| {
+                    if accent_button(ui, true, Some(Icon::Refresh), "Scan now").clicked() {
+                        self.scan_now();
                     }
-                    for (index, report) in self.reports.iter().enumerate() {
-                        if report_card(ui, report, self.selected == Some(index)).clicked() {
-                            clicked = Some(index);
+                });
+            });
+
+        let now = chrono::Utc::now();
+        let shown = self.verdict_view.apply(
+            self.reports.iter().map(|r| Entry {
+                ts: &r.scanned_at,
+                score: r.scores.final_score,
+                name: r.path.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
+                path: r.path.to_str().unwrap_or_default(),
+            }),
+            now,
+        );
+        let mut clicked = None;
+        egui::Panel::left("verdict_list")
+            .resizable(true)
+            .default_size(380.0)
+            .size_range(280.0..=560.0)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin {
+                left: 28,
+                right: 8,
+                top: 0,
+                bottom: 12,
+            }))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let width = ((ui.available_width() - 12.0) / 2.0 - 24.0).max(80.0);
+                    list_toolbar(ui, "verdicts", &mut self.verdict_view, width);
+                });
+                let count = if shown.len() == self.reports.len() {
+                    format!("{} instruction files", self.reports.len())
+                } else {
+                    format!("{} of {} instruction files", shown.len(), self.reports.len())
+                };
+                Frame::new().inner_margin(Margin::symmetric(4, 0)).show(ui, |ui| caption(ui, count));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if self.reports.is_empty() {
+                        caption(ui, "No agent instruction files found yet.");
+                    } else if shown.is_empty() {
+                        caption(ui, format!("No verdicts changed {}.", self.verdict_view.window.phrase()));
+                    }
+                    for &index in &shown {
+                        let report = &self.reports[index];
+                        if report_row(ui, report, self.selected.as_ref() == Some(&report.path)).clicked() {
+                            clicked = Some(report.path.clone());
                         }
                     }
-                    ui.add_space(4.0);
                 });
+                let x = ui.max_rect().right() + 8.0;
+                ui.painter().vline(x, ui.max_rect().y_range(), Stroke::new(1.0, p.divider));
             });
         if clicked.is_some() {
             self.selected = clicked;
         }
+
+        let report = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.reports.iter().find(|r| &r.path == path))
+            .cloned();
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 24,
+                    right: 36,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    let Some(report) = report else {
+                        empty_state(
+                            ui,
+                            Icon::Shield,
+                            "Your agent files are being monitored",
+                            "Choose a verdict to review its findings and provenance.",
+                        );
+                        return;
+                    };
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| self.verdict_detail(ui, &report));
+                });
+        });
     }
 
-    fn verdict_detail(&mut self, ui: &mut Ui) {
-        let report = self.selected.and_then(|index| self.reports.get(index)).cloned();
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(24, 18)))
-            .show(ui, |ui| {
-                let Some(report) = report else {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(110.0);
-                        ui.label(RichText::new("Your agent files are being monitored").size(20.0));
-                        ui.label(
-                            RichText::new("Choose a verdict to review its findings and provenance.").color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                    return;
-                };
-                let color = severity_color(report.severity);
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(report.path.file_name().unwrap_or_default().to_string_lossy())
-                                .size(24.0)
-                                .strong(),
-                        );
-                        pill(ui, &report.severity.as_str().to_uppercase(), color);
-                    });
-                    ui.label(
+    fn verdict_detail(&mut self, ui: &mut Ui, report: &Report) {
+        let p = widgets::palette(ui);
+        let color = severity_color(&p, report.severity);
+        ui.horizontal(|ui| {
+            icon_tile(ui, severity_icon(report.severity), color, 40.0);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| {
+                    ui.label(subtitle(report.path.file_name().unwrap_or_default().to_string_lossy()));
+                    badge(ui, &severity_label(report.severity), color);
+                });
+                ui.add(
+                    egui::Label::new(
                         RichText::new(report.path.display().to_string())
                             .monospace()
                             .size(12.0)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        stat_tile(ui, "SCORE", report.scores.final_score, color);
-                        stat_tile(ui, "CONTENT", report.scores.content, ui.visuals().text_color());
-                        stat_tile(ui, "PROVENANCE", report.scores.provenance, ui.visuals().text_color());
-                        stat_tile(ui, "SHADOW", report.scores.shadow, ui.visuals().text_color());
-                    });
-                    findings_view(ui, &report);
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Show in folder").clicked() {
-                            if let Err(error) = open_path(&report.path) {
-                                self.status = format!("Could not open file: {error}");
-                            }
-                        }
-                        if ui
-                            .button("Quarantine file")
-                            .on_hover_text("Move this file to the quarantine folder. You can restore it from the Quarantine tab.")
-                            .clicked()
-                        {
-                            self.quarantine_selected(&report);
-                        }
-                    });
-                    ui.add_space(8.0);
-                });
+                            .color(p.text_tertiary),
+                    )
+                    .truncate(),
+                );
             });
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if button(ui, Some(Icon::OpenFolder), "Show in folder").clicked() {
+                if let Err(error) = open_path(&report.path) {
+                    self.status = format!("Could not open file: {error}");
+                }
+            }
+            if button(ui, Some(Icon::Lock), "Quarantine file")
+                .on_hover_text("Move this file to the quarantine folder. You can restore it from the Quarantine page.")
+                .clicked()
+            {
+                self.quarantine_selected(report);
+            }
+        });
+        ui.add_space(12.0);
+        score_tiles(ui, report);
+        findings_view(ui, report);
+        ui.add_space(24.0);
     }
 
-    fn options(&mut self, ui: &mut Ui) {
+    fn settings_page(&mut self, ui: &mut Ui) {
+        let p = widgets::palette(ui);
         let mut action = None;
         let dirty = self.draft.to_config().to_toml().ok() != self.cfg.to_toml().ok();
-        egui::Panel::bottom("options_actions")
-            .frame(Frame::new().fill(BAR).inner_margin(Margin::symmetric(20, 10)))
+        egui::Panel::top("settings_header")
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin { bottom: 8, ..PAGE_MARGIN }))
             .show(ui, |ui| {
+                page_header(ui, "Settings", |_| {});
+            });
+        egui::Panel::bottom("settings_actions")
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(p.card_secondary)
+                    .stroke(Stroke::new(1.0, p.divider))
+                    .inner_margin(Margin::symmetric(36, 14)),
+            )
+            .show(ui, |ui| {
+                if !note_bar(ui, &self.options_note) {
+                    self.options_note = None;
+                }
+                if self.options_note.is_some() {
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(dirty, egui::Button::new("Save & apply")).clicked() {
+                    if accent_button(ui, dirty, Some(Icon::Save), "Save & apply").clicked() {
                         action = Some(OptionsAction::Save);
                     }
-                    if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                    if button_enabled(ui, dirty, Some(Icon::Undo), "Revert").clicked() {
                         action = Some(OptionsAction::Revert);
                     }
-                    ui.separator();
-                    if ui.button("Import…").clicked() {
-                        action = Some(OptionsAction::Import);
+                    if dirty && self.options_note.is_none() {
+                        caption(ui, "Unsaved changes");
                     }
-                    if ui.button("Export…").clicked() {
-                        action = Some(OptionsAction::Export);
-                    }
-                    if ui.button("Reset to defaults").clicked() {
-                        action = Some(OptionsAction::Reset);
-                    }
-                    ui.add_space(8.0);
-                    if let Some((ok, note)) = &self.options_note {
-                        let color = if *ok { ACCENT } else { severity_color(Severity::Critical) };
-                        ui.label(RichText::new(note).color(color));
-                    } else if dirty {
-                        hint(ui, "Unsaved changes");
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, Some(Icon::Reset), "Reset to defaults").clicked() {
+                            action = Some(OptionsAction::Reset);
+                        }
+                        if button(ui, Some(Icon::Upload), "Export…").clicked() {
+                            action = Some(OptionsAction::Export);
+                        }
+                        if button(ui, Some(Icon::Download), "Import…").clicked() {
+                            action = Some(OptionsAction::Import);
+                        }
+                    });
                 });
             });
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(24, 18)))
-            .show(ui, |ui| {
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            Frame::new().inner_margin(Margin::symmetric(36, 0)).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.set_max_width(820.0);
+                    ui.set_max_width(ui.available_width().min(1000.0));
                     options_form(ui, &mut self.draft, &mut action);
+                    ui.add_space(24.0);
                 });
             });
+        });
+        // Preview the theme as soon as it is picked; Revert puts the saved one back.
+        if self.applied_theme != self.draft.cfg.gui.theme {
+            self.applied_theme = self.draft.cfg.gui.theme;
+            super::theme::set_choice(ui.ctx(), self.applied_theme);
+        }
         if let Some(action) = action {
             self.run_options_action(action);
         }
@@ -521,7 +721,7 @@ impl DoubleAgentApp {
         }
     }
 
-    fn refresh_quarantine(&mut self) {
+    pub fn refresh_quarantine(&mut self) {
         match Store::open(&self.db_path).and_then(|store| store.list_quarantine()) {
             Ok(rows) => self.quarantine = rows.into_iter().filter(|row| !row.restored).collect(),
             Err(error) => self.quarantine_note = Some((false, format!("{error:#}"))),
@@ -550,127 +750,132 @@ impl DoubleAgentApp {
         ))
     }
 
-    fn quarantine_tab(&mut self, ui: &mut Ui) {
+    fn quarantine_page(&mut self, ui: &mut Ui) {
+        let p = widgets::palette(ui);
         let dir = doubleagent::policy::quarantine_dir(&self.cfg);
         let mut restore = None;
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(24, 18)))
+        egui::Panel::top("quarantine_header")
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin { bottom: 12, ..PAGE_MARGIN }))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Quarantined files").size(18.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Open quarantine folder").clicked() {
-                            self.quarantine_note = open_dir(&dir).err().map(|e| (false, format!("{e:#}")));
-                        }
-                        if ui.button("Refresh").clicked() {
-                            self.refresh_quarantine();
-                        }
-                    });
-                });
-                ui.label(
-                    RichText::new(format!("{} · {} file(s)", dir.display(), self.quarantine.len()))
-                        .size(12.0)
-                        .color(ui.visuals().weak_text_color()),
-                );
-                if let Some((ok, note)) = &self.quarantine_note {
-                    let color = if *ok { ACCENT } else { severity_color(Severity::Critical) };
-                    ui.label(RichText::new(note).color(color));
-                }
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    if self.quarantine.is_empty() {
-                        ui.label("Nothing is quarantined. Files are only moved here when `quarantine_at` is set and a file reaches it.");
+                page_header(ui, "Quarantine", |ui| {
+                    if button(ui, Some(Icon::OpenFolder), "Open folder").clicked() {
+                        self.quarantine_note = open_dir(&dir).err().map(|e| (false, format!("{e:#}")));
                     }
-                    for row in &self.quarantine {
-                        card().show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let name = Path::new(&row.original_path)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            ui.label(RichText::new(name).strong().size(15.0));
-                            ui.label(
-                                RichText::new(&row.original_path)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            hint(
-                                ui,
-                                &format!(
-                                    "Quarantined {} · #{} · sha256 {}",
-                                    row.ts,
-                                    row.id,
-                                    &row.sha256[..row.sha256.len().min(12)]
-                                ),
-                            );
-                            ui.horizontal(|ui| {
-                                pill(
-                                    ui,
-                                    if row.manual { "MANUAL" } else { "AUTOMATIC" },
-                                    if row.manual { Color32::from_rgb(120, 144, 220) } else { ACCENT },
-                                );
-                                if let Some(report) = &row.report {
-                                    pill(ui, &report.severity.as_str().to_uppercase(), severity_color(report.severity));
-                                    hint(ui, &format!("score {}", report.scores.final_score));
-                                }
-                            });
-                            match &row.report {
-                                Some(report) => {
-                                    egui::CollapsingHeader::new("Why was this quarantined?")
-                                        .id_salt(row.id)
-                                        .show(ui, |ui| findings_view(ui, report));
-                                }
-                                None => hint(ui, "No findings were recorded for this file."),
-                            }
-                            ui.horizontal(|ui| {
-                                if ui.button("Unquarantine").clicked() {
-                                    restore = Some((row.clone(), false));
-                                }
-                                if ui.button("Unquarantine & whitelist").clicked() {
-                                    restore = Some((row.clone(), true));
-                                }
-                            });
-                        });
+                    if button(ui, Some(Icon::Refresh), "Refresh").clicked() {
+                        self.refresh_quarantine();
+                    }
+                });
+                caption(ui, format!("{} · {} file(s)", dir.display(), self.quarantine.len()));
+                if !self.quarantine.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| list_toolbar(ui, "quarantine", &mut self.quarantine_view, 150.0));
+                }
+                if self.quarantine_note.is_some() {
+                    ui.add_space(4.0);
+                    if !note_bar(ui, &self.quarantine_note) {
+                        self.quarantine_note = None;
+                    }
+                }
+            });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if self.quarantine.is_empty() {
+                empty_state(
+                    ui,
+                    Icon::Package,
+                    "Nothing is quarantined",
+                    "Files are moved here when they reach the quarantine threshold in Settings, or when you quarantine one from Verdicts.",
+                );
+                return;
+            }
+            let shown = self.quarantine_view.apply(
+                self.quarantine.iter().map(|row| Entry {
+                    ts: &row.ts,
+                    score: row.report.as_ref().map_or(0, |r| r.scores.final_score),
+                    name: Path::new(&row.original_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default(),
+                    path: &row.original_path,
+                }),
+                chrono::Utc::now(),
+            );
+            Frame::new().inner_margin(Margin::symmetric(36, 0)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    if shown.is_empty() {
+                        caption(ui, format!("Nothing was quarantined {}.", self.quarantine_view.window.phrase()));
+                    }
+                    for &index in &shown {
+                        quarantine_card(ui, &p, &self.quarantine[index], &mut restore);
                         ui.add_space(4.0);
                     }
+                    ui.add_space(20.0);
                 });
             });
+        });
         if restore.is_some() {
             self.confirm_restore = restore;
         }
-        self.confirm_dialog(ui.ctx());
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some((row, whitelist)) = self.confirm_restore.clone() else {
             return;
         };
+        let p = super::theme::palette(ctx);
         let mut decision = None;
-        egui::Modal::new(egui::Id::unique("confirm_restore")).show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label(RichText::new("⚠ Restore this file?").size(18.0).strong().color(severity_color(Severity::High)));
-            ui.add_space(4.0);
-            ui.label(&row.original_path);
-            ui.add_space(4.0);
-            ui.label("DoubleAgent flagged this file as risky. Restoring it puts it back where AI agents will read it.");
-            if whitelist {
-                ui.label("It will also be whitelisted: this exact content (by hash) will no longer be reported or quarantined. If the file changes, it is checked again.");
+        let frame = Frame::new()
+            .fill(if p.dark {
+                Color32::from_rgb(0x2B, 0x2B, 0x2B)
             } else {
-                ui.label("Without whitelisting, it may be quarantined again the next time it is scanned.");
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let label = if whitelist { "Restore & whitelist" } else { "Restore" };
-                if ui.button(RichText::new(label).color(severity_color(Severity::High))).clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("Cancel").clicked() {
-                    decision = Some(false);
-                }
+                Color32::WHITE
+            })
+            .stroke(Stroke::new(1.0, p.surface_stroke))
+            .corner_radius(8)
+            .shadow(ctx.global_style().visuals.window_shadow);
+        let response = egui::Modal::new(egui::Id::unique("confirm_restore"))
+            .frame(frame)
+            .backdrop_color(p.smoke)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(subtitle(if whitelist { "Restore and whitelist this file?" } else { "Restore this file?" }));
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(&row.original_path).monospace().size(12.0).color(p.text_secondary)).wrap());
+                    ui.add_space(8.0);
+                    ui.label("DoubleAgent flagged this file as risky. Restoring it puts it back where AI agents will read it.");
+                    ui.add_space(4.0);
+                    ui.label(if whitelist {
+                        "It will also be whitelisted: this exact content (by hash) will no longer be reported or quarantined. If the file changes, it is checked again."
+                    } else {
+                        "Without whitelisting, it may be quarantined again the next time it is scanned."
+                    });
+                });
+                Frame::new()
+                    .fill(p.base)
+                    .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 })
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.columns(2, |columns| {
+                            let label = if whitelist { "Restore & whitelist" } else { "Restore" };
+                            columns[0].vertical_centered_justified(|ui| {
+                                if accent_button(ui, true, None, label).clicked() {
+                                    decision = Some(true);
+                                }
+                            });
+                            columns[1].vertical_centered_justified(|ui| {
+                                if button(ui, None, "Cancel").clicked() {
+                                    decision = Some(false);
+                                }
+                            });
+                        });
+                    });
             });
-        });
+        if response.should_close() && decision.is_none() {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => {
                 self.quarantine_note = Some(match self.restore_entry(&row, whitelist) {
@@ -733,157 +938,295 @@ impl DoubleAgentApp {
     }
 }
 
+fn quarantine_card(ui: &mut Ui, p: &Palette, row: &QuarantineRow, restore: &mut Option<(QuarantineRow, bool)>) {
+    card(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let color = row.report.as_ref().map_or(p.neutral, |r| severity_color(p, r.severity));
+            icon_tile(ui, Icon::Lock, color, 40.0);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let name = Path::new(&row.original_path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                ui.horizontal(|ui| {
+                    ui.label(semibold(name, 14.0));
+                    badge(
+                        ui,
+                        if row.manual { "Manual" } else { "Automatic" },
+                        if row.manual { p.neutral } else { p.accent_text },
+                    );
+                    if let Some(report) = &row.report {
+                        badge(ui, &severity_label(report.severity), severity_color(p, report.severity));
+                        caption(ui, format!("score {}", report.scores.final_score));
+                    }
+                });
+                ui.add(egui::Label::new(RichText::new(&row.original_path).monospace().size(12.0).color(p.text_tertiary)).truncate());
+                caption(
+                    ui,
+                    format!(
+                        "Quarantined {} · #{} · sha256 {}",
+                        row.ts,
+                        row.id,
+                        &row.sha256[..row.sha256.len().min(12)]
+                    ),
+                );
+            });
+        });
+        ui.add_space(4.0);
+        match &row.report {
+            Some(report) => {
+                egui::CollapsingHeader::new(RichText::new("Why was this quarantined?").color(p.text))
+                    .id_salt(row.id)
+                    .show(ui, |ui| findings_view(ui, report));
+            }
+            None => {
+                caption(ui, "No findings were recorded for this file.");
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if button(ui, Some(Icon::Unlock), "Unquarantine").clicked() {
+                *restore = Some((row.clone(), false));
+            }
+            if button(ui, Some(Icon::Success), "Unquarantine & whitelist").clicked() {
+                *restore = Some((row.clone(), true));
+            }
+        });
+    });
+}
+
 fn options_form(ui: &mut Ui, draft: &mut Draft, action: &mut Option<OptionsAction>) {
     let can_start_on_login = startup::shortcut_path().is_some();
-    section(ui, "Startup", |ui| {
-        ui.add_enabled(
-            can_start_on_login,
-            egui::Checkbox::new(&mut draft.cfg.gui.run_on_startup, "Run on startup"),
-        );
-        hint(
-            ui,
-            if can_start_on_login {
-                "Adds a shortcut to your Startup folder so DoubleAgent starts when you sign in."
-            } else {
-                "Not supported on this platform yet."
-            },
-        );
-        ui.checkbox(&mut draft.cfg.gui.show_ui_on_startup, "Show UI on startup");
-        hint(ui, "When off, DoubleAgent starts minimised in the system tray.");
+
+    group_header(ui, "Appearance & startup");
+    settings_card(
+        ui,
+        Some(Icon::Settings),
+        "App theme",
+        "Choose light, dark or follow the system.",
+        |ui| {
+            theme_picker(ui, &mut draft.cfg.gui.theme);
+        },
+    );
+    settings_card(
+        ui,
+        Some(Icon::Power),
+        "Run on startup",
+        if can_start_on_login {
+            "Adds a shortcut to your Startup folder so DoubleAgent starts when you sign in."
+        } else {
+            "Not supported on this platform yet."
+        },
+        |ui| {
+            toggle(ui, can_start_on_login, &mut draft.cfg.gui.run_on_startup);
+        },
+    );
+    settings_card(
+        ui,
+        Some(Icon::Document),
+        "Show window on startup",
+        "When off, DoubleAgent starts minimised in the system tray.",
+        |ui| {
+            toggle(ui, true, &mut draft.cfg.gui.show_ui_on_startup);
+        },
+    );
+
+    group_header(ui, "Notifications & actions");
+    settings_card(
+        ui,
+        Some(Icon::Ringer),
+        "Notify at or above",
+        "Fires once for each new or changed file that reaches the threshold.",
+        |ui| {
+            severity_picker(ui, "notify_at", &mut draft.cfg.policy.notify_at, true);
+            if button(ui, None, "Send test").clicked() {
+                *action = Some(OptionsAction::TestNotification);
+            }
+        },
+    );
+    settings_card(ui, None, "Run hook at or above", "Runs the configured hook command.", |ui| {
+        severity_picker(ui, "hook_at", &mut draft.cfg.policy.hook_at, true);
+    });
+    settings_card(
+        ui,
+        Some(Icon::Lock),
+        "Quarantine at or above",
+        "Quarantine moves files, never deletes them.",
+        |ui| {
+            severity_picker(ui, "quarantine_at", &mut draft.cfg.policy.quarantine_at, true);
+        },
+    );
+    settings_card(
+        ui,
+        Some(Icon::Folder),
+        "Quarantine folder",
+        "Leave empty for the default location.",
+        |ui| {
+            text_input(ui, &mut draft.quarantine_dir, "Default");
+        },
+    );
+
+    group_header(ui, "Scanning");
+    settings_card_with_body(
+        ui,
+        Some(Icon::OpenFolder),
+        "Folders to watch",
+        "One per line. Empty watches your home folder.",
+        |_| {},
+        Some(|ui: &mut Ui| list_editor(ui, &mut draft.roots, 3)),
+    );
+    settings_card_with_body(
+        ui,
+        None,
+        "Folder names to skip",
+        "One per line.",
+        |_| {},
+        Some(|ui: &mut Ui| list_editor(ui, &mut draft.exclude_dirs, 4)),
+    );
+    let mut max_kb = draft.cfg.scan.max_file_size / 1024;
+    settings_card(
+        ui,
+        Some(Icon::Document),
+        "Analyze at most",
+        "Larger files are still hashed in full; only their first part is analyzed, and they get a finding saying so.",
+        |ui| {
+            number(ui, &mut max_kb, 1..=65536, " KB");
+        },
+    );
+    draft.cfg.scan.max_file_size = max_kb * 1024;
+    settings_card(ui, None, "Follow symlinks and junctions", "", |ui| {
+        toggle(ui, true, &mut draft.cfg.scan.follow_symlinks);
+    });
+    settings_card(ui, None, "Skip network drives", "", |ui| {
+        toggle(ui, true, &mut draft.cfg.scan.skip_network_mounts);
+    });
+    settings_card(
+        ui,
+        None,
+        "Skip online-only cloud files",
+        "Avoids downloading files that are only in the cloud.",
+        |ui| {
+            toggle(ui, true, &mut draft.cfg.scan.skip_cloud_placeholders);
+        },
+    );
+
+    group_header(ui, "Monitoring");
+    settings_card(
+        ui,
+        Some(Icon::Refresh),
+        "Settle time after a change",
+        "Wait this long for writes to finish.",
+        |ui| {
+            number(ui, &mut draft.cfg.watch.debounce_ms, 100..=60_000, " ms");
+        },
+    );
+    settings_card(
+        ui,
+        None,
+        "Full re-scan every",
+        "Catches changes the file-system events missed.",
+        |ui| {
+            number(ui, &mut draft.cfg.watch.reconcile_minutes, 1..=1440, " min");
+        },
+    );
+    settings_card(ui, None, "Polling interval", "Used when polling instead of events.", |ui| {
+        number(ui, &mut draft.cfg.watch.poll_interval_secs, 2..=3600, " s");
+    });
+    settings_card(ui, None, "Poll instead of using file-system events", "", |ui| {
+        toggle(ui, true, &mut draft.cfg.watch.force_polling);
     });
 
-    section(ui, "Notifications & actions", |ui| {
-        egui::Grid::new("notify").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-            ui.label("Notify at or above");
-            ui.horizontal(|ui| {
-                severity_picker(ui, "notify_at", &mut draft.cfg.policy.notify_at, true);
-                if ui.button("Send test").clicked() {
-                    *action = Some(OptionsAction::TestNotification);
+    group_header(ui, "Scoring");
+    settings_card_with_body(
+        ui,
+        Some(Icon::Shield),
+        "Severity thresholds",
+        "Each threshold must be higher than the one before, up to 100.",
+        |_| {},
+        Some(|ui: &mut Ui| {
+            let t = &mut draft.cfg.policy.thresholds;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for (label, value) in [
+                    ("Low", &mut t.low),
+                    ("Medium", &mut t.medium),
+                    ("High", &mut t.high),
+                    ("Critical", &mut t.critical),
+                ] {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        caption(ui, format!("{label} from"));
+                        number(ui, value, 1..=100, "");
+                    });
                 }
             });
-            ui.end_row();
-            ui.label("Run hook at or above");
-            severity_picker(ui, "hook_at", &mut draft.cfg.policy.hook_at, true);
-            ui.end_row();
-            ui.label("Quarantine at or above");
-            severity_picker(ui, "quarantine_at", &mut draft.cfg.policy.quarantine_at, true);
-            ui.end_row();
-            ui.label("Quarantine folder");
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.quarantine_dir)
-                    .hint_text("default")
-                    .desired_width(360.0),
-            );
-            ui.end_row();
-        });
-        hint(
-            ui,
-            "Notifications fire once for each new or changed file that reaches the threshold. Quarantine moves files, never deletes them.",
-        );
+        }),
+    );
+    settings_card_with_body(
+        ui,
+        None,
+        "Disabled rule IDs",
+        "One per line.",
+        |_| {},
+        Some(|ui: &mut Ui| list_editor(ui, &mut draft.disabled_rules, 2)),
+    );
+    settings_card_with_body(
+        ui,
+        None,
+        "Trusted domains",
+        "One per line.",
+        |_| {},
+        Some(|ui: &mut Ui| list_editor(ui, &mut draft.trusted_domains, 4)),
+    );
+    settings_card_with_body(
+        ui,
+        None,
+        "Trusted git remotes",
+        "One per line.",
+        |_| {},
+        Some(|ui: &mut Ui| list_editor(ui, &mut draft.trusted_remotes, 2)),
+    );
+    settings_card(
+        ui,
+        None,
+        "Count a file as recent for",
+        "Recently changed files score higher on provenance.",
+        |ui| {
+            number(ui, &mut draft.cfg.provenance.recent_hours, 1..=8760, " h");
+        },
+    );
+    settings_card(ui, None, "Use git", "Tracked / commit information feeds provenance.", |ui| {
+        toggle(ui, true, &mut draft.cfg.provenance.use_git);
     });
 
-    section(ui, "Scanning", |ui| {
-        ui.label("Folders to watch (one per line; empty = your home folder)");
-        list_editor(ui, &mut draft.roots, 3);
-        ui.label("Folder names to skip");
-        list_editor(ui, &mut draft.exclude_dirs, 4);
-        let mut max_kb = draft.cfg.scan.max_file_size / 1024;
-        ui.horizontal(|ui| {
-            ui.label("Analyze at most");
-            ui.add(egui::DragValue::new(&mut max_kb).range(1..=65536).suffix(" KB"))
-                .on_hover_text(
-                    "Larger files are still hashed in full; only their first part is analyzed, and they get a finding saying so.",
-                );
-        });
-        draft.cfg.scan.max_file_size = max_kb * 1024;
-        ui.checkbox(&mut draft.cfg.scan.follow_symlinks, "Follow symlinks and junctions");
-        ui.checkbox(&mut draft.cfg.scan.skip_network_mounts, "Skip network drives");
-        ui.checkbox(&mut draft.cfg.scan.skip_cloud_placeholders, "Skip online-only cloud files");
-    });
-
-    section(ui, "Monitoring", |ui| {
-        egui::Grid::new("watch").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-            ui.label("Settle time after a change");
-            ui.add(
-                egui::DragValue::new(&mut draft.cfg.watch.debounce_ms)
-                    .range(100..=60_000)
-                    .suffix(" ms"),
-            );
-            ui.end_row();
-            ui.label("Full re-scan every");
-            ui.add(
-                egui::DragValue::new(&mut draft.cfg.watch.reconcile_minutes)
-                    .range(1..=1440)
-                    .suffix(" min"),
-            );
-            ui.end_row();
-            ui.label("Polling interval");
-            ui.add(
-                egui::DragValue::new(&mut draft.cfg.watch.poll_interval_secs)
-                    .range(2..=3600)
-                    .suffix(" s"),
-            );
-            ui.end_row();
-        });
-        ui.checkbox(&mut draft.cfg.watch.force_polling, "Poll instead of using file-system events");
-    });
-
-    section(ui, "Scoring", |ui| {
-        let t = &mut draft.cfg.policy.thresholds;
-        egui::Grid::new("thresholds").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-            for (label, value) in [
-                ("Low from score", &mut t.low),
-                ("Medium from score", &mut t.medium),
-                ("High from score", &mut t.high),
-                ("Critical from score", &mut t.critical),
-            ] {
-                ui.label(label);
-                ui.add(egui::DragValue::new(value).range(1..=100));
-                ui.end_row();
-            }
-        });
-        hint(ui, "Each threshold must be higher than the one before, up to 100.");
-        ui.add_space(4.0);
-        ui.label("Disabled rule IDs (one per line)");
-        list_editor(ui, &mut draft.disabled_rules, 2);
-        ui.label("Trusted domains");
-        list_editor(ui, &mut draft.trusted_domains, 4);
-        ui.label("Trusted git remotes");
-        list_editor(ui, &mut draft.trusted_remotes, 2);
-        ui.horizontal(|ui| {
-            ui.label("Count a file as recent for");
-            ui.add(
-                egui::DragValue::new(&mut draft.cfg.provenance.recent_hours)
-                    .range(1..=8760)
-                    .suffix(" h"),
-            );
-        });
-        ui.checkbox(&mut draft.cfg.provenance.use_git, "Use git for tracked / commit information");
-    });
-
-    section(ui, "Output", |ui| {
-        egui::Grid::new("output").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
-            ui.label("JSON Lines log");
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.jsonl_path)
-                    .hint_text("off")
-                    .desired_width(360.0),
-            );
-            ui.end_row();
-            ui.label("Webhook URL");
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.webhook_url)
-                    .hint_text("off")
-                    .desired_width(360.0),
-            );
-            ui.end_row();
-            ui.label("Webhook at or above");
-            let mut severity = Some(draft.cfg.output.webhook_min_severity);
-            severity_picker(ui, "webhook_min", &mut severity, false);
-            if let Some(severity) = severity {
-                draft.cfg.output.webhook_min_severity = severity;
-            }
-            ui.end_row();
-        });
+    group_header(ui, "Output");
+    settings_card(
+        ui,
+        Some(Icon::Document),
+        "JSON Lines log",
+        "Appends every verdict to this file.",
+        |ui| {
+            text_input(ui, &mut draft.jsonl_path, "Off");
+        },
+    );
+    settings_card(
+        ui,
+        Some(Icon::Upload),
+        "Webhook URL",
+        "Posts verdicts at or above the threshold below.",
+        |ui| {
+            text_input(ui, &mut draft.webhook_url, "Off");
+        },
+    );
+    settings_card(ui, None, "Webhook at or above", "", |ui| {
+        let mut severity = Some(draft.cfg.output.webhook_min_severity);
+        severity_picker(ui, "webhook_min", &mut severity, false);
+        if let Some(severity) = severity {
+            draft.cfg.output.webhook_min_severity = severity;
+        }
     });
 }
