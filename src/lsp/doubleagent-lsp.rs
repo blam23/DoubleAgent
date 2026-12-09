@@ -157,6 +157,19 @@ fn diagnostics(report: &Report, text: &str) -> Vec<Value> {
     out
 }
 
+/// Text from a scanned file or its history (reasons quote paths, remotes, decoded text) as
+/// plain Markdown: on one line, with every character Markdown gives a meaning escaped.
+fn md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in doubleagent::text::one_line(s).chars() {
+        if "\\`*_{}[]()<>#+-.!|~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<String> {
     let mut parts = Vec::new();
     if line == 0 {
@@ -172,7 +185,7 @@ fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<
             head.push_str(&format!("\n\n_{d}_"));
         }
         for note in report.provenance_reasons.iter().chain(&report.shadow_reasons) {
-            head.push_str(&format!("\n- {note}"));
+            head.push_str(&format!("\n- {}", md(note)));
         }
         if let Some(s) = service {
             head.push_str(&format!(
@@ -190,7 +203,7 @@ fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<
         } else {
             format!(" · ATLAS {}", f.atlas.join(", "))
         };
-        parts.push(format!("**{}** `{}`{atlas}\n\n{}", f.title, f.rule_id, f.reason));
+        parts.push(format!("**{}** `{}`{atlas}\n\n{}", f.title, f.rule_id, md(&f.reason)));
     }
     (!parts.is_empty()).then(|| parts.join("\n\n---\n\n"))
 }

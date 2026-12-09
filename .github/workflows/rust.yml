@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install system dependencies
       # A stalled mirror used to hold this step for 10-18 minutes: give up on a slow
       # connection and retry instead. Skip recommended packages and the man-db rebuild.
@@ -44,8 +44,21 @@ jobs:
     - name: Check formatting
       run: cargo fmt --check
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked --verbose
     - name: Clippy
       run: cargo clippy --all-targets -- -D warnings
     - name: Run tests
       run: cargo test --verbose
+
+  # Known vulnerabilities in the locked dependencies (RustSec) and in what the extension ships.
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - name: cargo audit
+      run: |
+        cargo install cargo-audit --locked
+        cargo audit
+    - name: npm audit (extension runtime dependencies)
+      working-directory: vscode-extension
+      run: npm audit --omit=dev --audit-level=high

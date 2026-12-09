@@ -65,7 +65,7 @@ doubleagent report                       # latest stored verdicts, no rescan
 doubleagent report --history .\AGENTS.md # every verdict one file has had
 doubleagent explain .\AGENTS.md          # how one file's score was reached
 doubleagent inspect .                    # everything an agent started here would load
-doubleagent launch -- claude             # check the project, then start the agent
+doubleagent launch -- claude             # check what the agent loads at start, then start it
 doubleagent mcp-tools tools.json         # rate a saved MCP tools/list reply
 doubleagent config init                  # write a config file with every default
 doubleagent config path                  # where the config, database and quarantine folder are
@@ -210,8 +210,10 @@ doubleagent allow remove 3
 ```
 
 * A **pin** hides the file only while its effective hash matches (its own content plus the files it imports or runs). Any change marks it `pin-mismatch`, adds provenance risk and brings it back for review.
-* **Path and remote rules** hide everything except **critical** results. A remote rule matches the host and whole leading path segments: `github.com/acme` matches `github.com/acme/app` but not `github.com/acme-evil` or `evil.com/github.com/acme`. The same applies to `provenance.trusted_remotes`.
+* **Path and remote rules** hide everything except **critical** results. A remote rule covers only files that are committed and unchanged in a repository whose remote matches; an untracked or edited file is still reported. The remote is read from the repository's own `.git/config`, so it says where a repository claims to come from, not where it did: a folder unpacked from an archive can name any remote. A remote rule matches the host and whole leading path segments: `github.com/acme` matches `github.com/acme/app` but not `github.com/acme-evil` or `evil.com/github.com/acme`. The same applies to `provenance.trusted_remotes`.
 * `--all` shows suppressed files.
+* `scan --read-only` changes nothing: no actions, and no verdicts recorded, JSONL lines appended or webhooks posted.
+* `launch` checks the files an agent loads when it starts: the current folder, the folders above it up to the repository root, and the agent folders. Instruction files in subfolders, which some agents load once they work there, aren't part of that check; `scan .` covers them.
 
 ## Policy (report-only by default)
 
@@ -257,7 +259,7 @@ To prepare automatic user-session startup, run `doubleagent service files [direc
 * The walker doesn't follow symlinks or junctions by default.
 * OneDrive online-only placeholders are skipped without being downloaded.
 * Network mounts (NFS, SMB, sshfs, WSL drvfs) are skipped on Linux.
-* The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries.
+* The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries. The chain has no secret key, so it shows edits made without rebuilding it, not edits by someone who can write the database and recompute every hash after them (or drop the newest entries); keep a copy of `audit show` elsewhere if you need that.
 
 Open decisions, settled as defaults that are easy to change: report-only (quarantine is opt-in) and scanning only the roots you give it (home folder by default).
 

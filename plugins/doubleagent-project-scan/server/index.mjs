@@ -83,7 +83,7 @@ async function scanDirectory(directory) {
   }
 
   const executable = await scannerPath(absolute);
-  const child = spawn(executable, ["scan", absolute, "--format", "json", "--min-severity", "info", "--no-actions"], {
+  const child = spawn(executable, ["scan", absolute, "--format", "json", "--min-severity", "info", "--read-only"], {
     cwd: PLUGIN_DIR,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -144,7 +144,7 @@ async function handle(message) {
       result: {
         tools: [{
           name: "scan_project_directory",
-          description: "Recursively scan one explicitly selected local project directory with DoubleAgent. Reads only configured agent instruction files, records reports in the local DoubleAgent database, and performs no actions. Pass the exact directory selected by the user; this cannot access ChatGPT cloud Project storage.",
+          description: "Recursively scan one explicitly selected local project directory with DoubleAgent. Reads only configured agent instruction files and changes nothing: no actions, nothing recorded or sent. Pass the exact directory selected by the user; this cannot access ChatGPT cloud Project storage.",
           inputSchema: {
             type: "object",
             properties: { directory: { type: "string", description: "Absolute path to the local project directory to scan." } },

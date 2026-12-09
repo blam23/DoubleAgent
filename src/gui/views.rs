@@ -323,12 +323,17 @@ fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::
 }
 
 fn open_path(path: &Path) -> Result<()> {
+    // One quoted argument: Explorer splits its command line at commas, and Rust only quotes
+    // arguments with spaces, so a folder named `a,b` would otherwise be read as two.
+    // Windows paths can't contain `"`.
     #[cfg(windows)]
-    std::process::Command::new("explorer")
-        .arg("/select,")
-        .arg(path)
-        .spawn()
-        .context("starting Explorer")?;
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+            .context("starting Explorer")?;
+    }
     #[cfg(target_os = "macos")]
     std::process::Command::new("open")
         .arg("-R")

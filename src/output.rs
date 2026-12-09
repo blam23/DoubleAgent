@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::model::{Report, Severity};
 use crate::redact::Redactor;
+use crate::text::{one_line, shown as shown_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
@@ -70,7 +71,7 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
         }
         shown += 1;
         let tag = format!("[{} {:>3}]", r.severity.as_str().to_uppercase(), r.scores.final_score);
-        writeln!(w, "{} {}", paint(&tag, r.severity, color), r.path.display())?;
+        writeln!(w, "{} {}", paint(&tag, r.severity, color), shown_path(&r.path))?;
         let s = &r.scores;
         writeln!(w, "    content {} · provenance {} · shadow {}", s.content, s.provenance, s.shadow)?;
         if let Some(d) = &r.disposition {
@@ -83,7 +84,15 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
             } else {
                 format!(" [{}]", f.atlas.join(", "))
             };
-            writeln!(w, "    {:>5}  {:<10} {}: {}{}", line, f.rule_id, f.title, f.excerpt, atlas)?;
+            writeln!(
+                w,
+                "    {:>5}  {:<10} {}: {}{}",
+                line,
+                f.rule_id,
+                f.title,
+                one_line(&f.excerpt),
+                atlas
+            )?;
         }
         let minor =
             r.findings.iter().filter(|f| f.weight < 10).count() + r.findings.iter().filter(|f| f.weight >= 10).count().saturating_sub(12);
@@ -104,7 +113,7 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
             )?;
         }
         for reason in r.provenance_reasons.iter().chain(r.shadow_reasons.iter()) {
-            writeln!(w, "    · {reason}")?;
+            writeln!(w, "    · {}", one_line(reason))?;
         }
         for a in &r.actions {
             writeln!(w, "    action: {a}")?;
@@ -160,7 +169,7 @@ pub fn append_jsonl(path: &Path, reports: &[Report]) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = crate::config::private_file().create(true).append(true).open(path)?;
     render_jsonl(reports, &mut f)
 }
 
@@ -278,7 +287,7 @@ pub struct Explain<'a> {
 /// text from the file and are only printed when asked for.
 pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> {
     let base = |id: &str| id.rsplit(':').next().unwrap_or("").to_string();
-    writeln!(w, "{}", r.path.display())?;
+    writeln!(w, "{}", shown_path(&r.path))?;
     writeln!(
         w,
         "Verdict: {} (final score {})",
@@ -305,9 +314,9 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
             None => "no nominal weight".into(),
         };
         writeln!(w, "  {line:>6}  {:<12} weight {:>3}  {note}", f.rule_id, f.weight)?;
-        writeln!(w, "          {} [{}]: {}", f.title, f.category, f.reason)?;
+        writeln!(w, "          {} [{}]: {}", f.title, f.category, one_line(&f.reason))?;
         if x.show_excerpts {
-            writeln!(w, "          excerpt: {}", f.excerpt)?;
+            writeln!(w, "          excerpt: {}", one_line(&f.excerpt))?;
         }
     }
     writeln!(
@@ -327,7 +336,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
     let counted = crate::analyzer::worst_file(&r.path, &r.findings);
     if counted.len() < r.findings.len() {
         let file = counted.first().and_then(|f| f.file.as_deref()).unwrap_or("SKILL.md itself");
-        writeln!(w, "  a skill counts by its worst file: {file}")?;
+        writeln!(w, "  a skill counts by its worst file: {}", one_line(file))?;
     }
     for f in &counted {
         let e = best.entry(base(&f.rule_id)).or_default();
@@ -365,7 +374,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
             writeln!(w, "  no rules matched")?;
         }
         for reason in reasons {
-            writeln!(w, "  {reason}")?;
+            writeln!(w, "  {}", one_line(reason))?;
         }
     }
 

@@ -102,8 +102,13 @@ fn enable_wal(conn: &Connection) -> Result<()> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+        // Reports quote the files they rate: a new database (and the folder made for it) is
+        // readable by this user only. SQLite gives its -wal and -shm files the same mode.
+        if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+            crate::config::create_private_dir(d).with_context(|| format!("creating {}", d.display()))?;
+        }
+        if !path.exists() {
+            let _ = crate::config::private_file().write(true).create_new(true).open(path);
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -564,18 +569,31 @@ impl Store {
 
     // ---------- audit log (hash chained) ----------
     pub fn audit(&self, action: &str, detail: &str) -> Result<()> {
-        let prev: String = self
-            .conn
-            .query_row("SELECT hash FROM audit ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
-            .optional()?
-            .unwrap_or_else(|| "0".repeat(64));
-        let ts = now();
-        let hash = chain_hash(&prev, &ts, action, detail);
-        self.conn.execute(
-            "INSERT INTO audit(ts,action,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5)",
-            params![ts, action, detail, prev, hash],
-        )?;
-        Ok(())
+        // Reading the last hash and appending must be one write transaction: the daemon and a
+        // CLI run appending at once would otherwise both chain onto the same entry.
+        let own = self.conn.is_autocommit();
+        if own {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        let append = || -> Result<()> {
+            let prev: String = self
+                .conn
+                .query_row("SELECT hash FROM audit ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| "0".repeat(64));
+            let ts = now();
+            let hash = chain_hash(&prev, &ts, action, detail);
+            self.conn.execute(
+                "INSERT INTO audit(ts,action,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5)",
+                params![ts, action, detail, prev, hash],
+            )?;
+            Ok(())
+        };
+        let result = append();
+        if own {
+            self.conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        }
+        result
     }
 
     pub fn audit_entries(&self, limit: usize) -> Result<Vec<(i64, String, String, String)>> {

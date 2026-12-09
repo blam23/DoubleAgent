@@ -171,6 +171,31 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Move `src` to `dst` without ever replacing something at `dst` (a file or link that
+/// appeared since it was checked): a hard link where the volume allows, else a copy into a
+/// newly created file.
+fn place_new(src: &Path, dst: &Path) -> Result<()> {
+    if std::fs::hard_link(src, dst).is_err() {
+        let mut from = std::fs::File::open(src)?;
+        let mut to = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .with_context(|| format!("creating {}", dst.display()))?;
+        if let Err(e) = std::io::copy(&mut from, &mut to).and_then(|_| to.sync_all()) {
+            drop(to);
+            let _ = std::fs::remove_file(dst);
+            return Err(e.into());
+        }
+        if sha256_whole_file(src)? != sha256_whole_file(dst)? {
+            let _ = std::fs::remove_file(dst);
+            bail!("copy verification failed");
+        }
+    }
+    std::fs::remove_file(src)?;
+    Ok(())
+}
+
 /// Claim a free `<stem>[-n].quarantined` name in `dir` by creating it empty. The same file
 /// found in two folders in the same second gets the same stem; creating the name with
 /// `create_new` (rather than checking it exists) means two quarantines running at once can't
@@ -202,7 +227,7 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         bail!("file changed since it was scanned; will re-evaluate on the next scan");
     }
     let dir = quarantine_dir(cfg);
-    std::fs::create_dir_all(&dir)?;
+    crate::config::create_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
     let name = path
         .file_name()
@@ -210,9 +235,24 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         .unwrap_or_else(|| "file".into());
     let stem = format!("{stamp}-{}-{name}", &expected_sha[..12]);
     let dest = reserve(&dir, &stem)?;
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     if let Err(e) = move_file(path, &dest) {
         let _ = std::fs::remove_file(&dest);
         return Err(e);
+    }
+    // The move goes by path, so a folder swapped for a link since the hash could have moved
+    // another file. Check what arrived, and put it back if it isn't what was rated. (A moved
+    // link may no longer resolve, so links are taken as they are.)
+    if !is_link && sha256_file(&dest, &cfg.scan).ok().as_deref() != Some(expected_sha) {
+        let back = place_new(&dest, path);
+        bail!(
+            "file changed while being quarantined; {}",
+            if back.is_ok() {
+                "put back"
+            } else {
+                "left in the quarantine folder"
+            }
+        );
     }
     let meta = serde_json::json!({"original_path": path, "sha256": expected_sha, "quarantined_at": crate::store::now(), "manual": manual});
     let _ = std::fs::write(dest.with_extension("json"), serde_json::to_string_pretty(&meta)?);
@@ -231,13 +271,18 @@ pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
         bail!("entry #{id} was already restored");
     }
     let orig = PathBuf::from(&row.original_path);
-    if orig.exists() {
+    let stored = Path::new(&row.stored_path);
+    // `symlink_metadata`, so a dangling link at the original path counts as something there.
+    if std::fs::symlink_metadata(&orig).is_ok() {
         bail!("{} already exists; move it aside first", orig.display());
+    }
+    if sha256_file(stored, &crate::config::ScanConfig::default()).ok().as_deref() != Some(row.sha256.as_str()) {
+        bail!("the quarantined copy {} no longer matches what was quarantined", stored.display());
     }
     if let Some(p) = orig.parent() {
         std::fs::create_dir_all(p)?;
     }
-    move_file(Path::new(&row.stored_path), &orig)?;
+    place_new(stored, &orig)?;
     let _ = std::fs::remove_file(Path::new(&row.stored_path).with_extension("json"));
     store.mark_restored(id)?;
     store.audit("restore", &format!("#{id} -> {}", orig.display()))?;
@@ -446,5 +491,42 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "as scanned\n");
         assert!(!dest.exists() && !dest.with_extension("json").exists());
         assert!(f.store.audit_verify().is_ok());
+    }
+
+    #[test]
+    fn restore_checks_the_stored_copy_and_never_replaces_anything() {
+        let f = fixture();
+        let r = report(&f, Severity::High);
+        let (id, dest) = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+
+        // Something (here a file) appeared at the original path: left alone.
+        std::fs::write(&f.file, "newer\n").unwrap();
+        assert!(restore(id, &f.store).unwrap_err().to_string().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "newer\n");
+        std::fs::remove_file(&f.file).unwrap();
+
+        // The stored copy was changed after it was quarantined: not put back.
+        std::fs::write(&dest, "tampered\n").unwrap();
+        let err = restore(id, &f.store).unwrap_err().to_string();
+        assert!(err.contains("no longer matches"), "{err}");
+        assert!(!f.file.exists());
+        std::fs::write(&dest, "as scanned\n").unwrap();
+        assert_eq!(restore(id, &f.store).unwrap(), f.file);
+        assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "as scanned\n");
+    }
+
+    #[test]
+    fn place_new_never_replaces() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        assert!(place_new(&a, &b).is_err());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+        assert!(a.exists());
+        std::fs::remove_file(&b).unwrap();
+        place_new(&a, &b).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "a");
     }
 }

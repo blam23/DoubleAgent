@@ -217,8 +217,10 @@ impl Allow {
             }
         }
         // Git never sets a download mark: such a repository was unpacked from an archive, and
-        // its `.git` can name any remote.
-        if let Some(remote) = ctx.git_remote.as_ref().filter(|_| ctx.downloaded_from.is_none()) {
+        // its `.git` can name any remote. The remote is the repository's own claim either way, so
+        // it vouches only for files as committed: a file added or edited since isn't covered.
+        let committed = ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false);
+        if let Some(remote) = ctx.git_remote.as_ref().filter(|_| ctx.downloaded_from.is_none() && committed) {
             for r in self.rules.iter().filter(|r| r.kind == "remote") {
                 if score::remote_matches(remote, &r.pattern) {
                     return Some(format!("allowed by remote rule #{}", r.id));
@@ -249,14 +251,18 @@ fn ruleset(cfg: &Config) -> String {
 const UPDATE_WINDOW_HOURS: i64 = 24;
 
 /// Was the file created before `updated`, not long ago? Creation time, since an unpacked
-/// archive keeps whatever modification times its author chose.
+/// archive keeps whatever modification times its author chose. A move within a volume keeps
+/// the creation time too, so the folder must also be unchanged since: adding, moving or
+/// renaming a file into it updates its modification time.
 fn here_before(path: &Path, updated: Option<&str>) -> bool {
     let Some(updated) = updated.and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok()) else {
         return false;
     };
+    let before = |t: std::time::SystemTime| chrono::DateTime::<chrono::Utc>::from(t) < updated;
     let recent = (chrono::Utc::now() - updated.with_timezone(&chrono::Utc)).num_hours() < UPDATE_WINDOW_HOURS;
     let created = std::fs::symlink_metadata(path).and_then(|m| m.created()).ok();
-    recent && created.is_some_and(|c| chrono::DateTime::<chrono::Utc>::from(c) < updated)
+    let folder_changed = path.parent().and_then(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok());
+    recent && created.is_some_and(before) && folder_changed.is_some_and(before)
 }
 
 /// What the store knows about a file, compared with what was just found.
@@ -1331,6 +1337,24 @@ mod tests {
         (r.findings, r.severity, r.scores.content, r.scores.final_score) = (vec![], Severity::Info, 0, 0);
         f.store.record_rating(&r, "x", 0, true).unwrap();
         f.store.set_ruleset(p, "older", false).unwrap();
+    }
+
+    #[test]
+    fn a_file_moved_in_after_an_update_is_not_here_before() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let (dir, staging) = (tmp.path().join("project"), tmp.path().join("staging"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "old\n").unwrap();
+        std::fs::write(staging.join("CLAUDE.md"), "planted\n").unwrap();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+        pause();
+        let updated = chrono::Utc::now().to_rfc3339();
+        pause();
+        assert!(here_before(&dir.join("AGENTS.md"), Some(&updated)));
+        // Created before the update, moved in after it: the folder changed, so it is new.
+        std::fs::rename(staging.join("CLAUDE.md"), dir.join("CLAUDE.md")).unwrap();
+        assert!(!here_before(&dir.join("CLAUDE.md"), Some(&updated)));
     }
 
     #[test]

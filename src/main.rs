@@ -54,6 +54,10 @@ enum Cmd {
         /// Don't run notify / hook / quarantine actions.
         #[arg(long)]
         no_actions: bool,
+        /// Change nothing: no actions, and no verdicts recorded, JSONL lines appended or
+        /// webhooks posted. Only the report is written.
+        #[arg(long)]
+        read_only: bool,
         /// List files that were skipped (unreadable, cloud placeholders, loops).
         #[arg(long, short)]
         verbose: bool,
@@ -133,7 +137,9 @@ enum Cmd {
         project_only: bool,
     },
     /// Inspect the current folder, then start a command only if nothing in the project is too risky:
-    /// `doubleagent launch -- claude`.
+    /// `doubleagent launch -- claude`. Checks what an agent loads at start (this folder, the folders
+    /// above it up to the repository root, agent folders); instruction files in subfolders, which
+    /// some agents load once they work there, are not checked: run `doubleagent scan .` for those.
     Launch {
         /// Don't start the command at or above this severity.
         #[arg(long, default_value = "high")]
@@ -413,6 +419,10 @@ fn run_baseline(cmd: BaselineCmd, engine: &Engine, matcher: &Matcher, cfg: &Conf
     let (found, _) = scanner::walk(std::slice::from_ref(&root), &cfg.scan, matcher);
     let outcome = engine.process(found)?;
     let next = baseline::Baseline::from_reports(&root, &outcome.reports);
+    // Written in place, never through a link a checkout could plant there.
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a symlink; not writing through it", file.display());
+    }
     std::fs::write(&file, next.to_json()?).with_context(|| format!("writing {}", file.display()))?;
     let files: std::collections::HashSet<&str> = next.entries.iter().map(|e| e.path.as_str()).collect();
     match old {
@@ -468,7 +478,7 @@ fn run_inspect(dir: &Path, project_only: bool, engine: &Engine, matcher: &Matche
             println!(
                 "  {:<8} {kind:<10} {}{hidden}  {}",
                 r.severity.as_str(),
-                r.path.display(),
+                doubleagent::text::shown(&r.path),
                 ids.join(" ")
             );
             if is_project && !r.suppressed {
@@ -764,6 +774,7 @@ fn run() -> Result<i32> {
             fail_on,
             all,
             no_actions,
+            read_only,
             verbose,
             diff,
             no_baseline,
@@ -819,6 +830,9 @@ fn run() -> Result<i32> {
             }
             if trust_repos {
                 engine = engine.with_trusted_repos();
+            }
+            if read_only {
+                engine = engine.read_only();
             }
             let mut outcome = engine.process(found)?;
             outcome.skipped.extend(skipped);

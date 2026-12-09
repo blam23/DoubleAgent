@@ -13,12 +13,23 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **A symlinked instruction file could put another file's lines into reports.** An `AGENTS.md` linking to `~/.git-credentials` or `.git/config` was read and its matching lines became excerpts in JSON, SARIF, the state database and webhooks. A symlink is now analyzed only when its target is inside the link's own repository (outside `.git`) or is itself named like an instruction file; otherwise it is hashed and reported as a symlink to its target, with no findings from its text.
 - Webhook redaction ran over the whole serialized payload, so a private-key header in one excerpt and a footer in a later one hid every report between them. Each string is now redacted on its own.
 - Webhooks are no longer sent over plain `http` except to this machine, and redirects aren't followed.
+- `allow remote` rules now cover only files that are committed and unchanged. The remote comes from the repository's own `.git/config`, so a folder unpacked from an archive (which carries no download mark with many tools) could name a trusted remote and have a planted file suppressed.
+- Quarantine checks what it moved: if the file that arrived isn't the one rated (a folder swapped for a link in between), it is put back. Restore checks the stored copy against its hash and never replaces anything at the original path, a dangling link included. `baseline create | update` and `git-hook install` refuse to write through a symlink.
+- File names, git authors, remotes and reasons are escaped in terminal output (`scan`, `explain`, `inspect`, `tui`): line breaks and control characters can no longer fake or hide report lines. Reasons in the language server's hovers are escaped Markdown.
+- New state databases, the quarantine folder and the JSONL log are created readable by this user only on Linux and macOS (0700 folders, 0600 files).
+- For a day after an update, a file the store hadn't seen counted as "here before" (no alerts) when its creation time was older than the update, which a move within a volume keeps. Its folder must now also be unchanged since the update.
+- Skill folders: a named pipe or device file no longer blocks the scan.
+- The desktop app's "show in Explorer" passes the path as one quoted argument, so a folder name with commas can't change what Explorer does.
+- The audit log's read-and-append is one transaction, so the daemon and a CLI run writing at once can't fork the hash chain.
+- `serde_json` 1.0.154 → 1.0.157 ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650), [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659)), `url` 2.5.8 → 2.5.9 ([RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592)), `rustix` 1.1.5 → 1.1.6 ([RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486)); yanked `serde` 1.0.229, `async-executor` 1.14.0 and `pin-project-lite` 0.2.17 updated.
+- CI: workflow actions are pinned to commit SHAs (kept current by Dependabot), builds use `--locked`, VSIX packages get build provenance attestations, and a new job runs `cargo audit` and `npm audit`.
 
 ### Fixed
 - **The desktop app no longer holds on to ~1–2 GB in the tray.** After a scan that rated many files (the first start after an update, or a reconcile after many changes), every analyzer regex kept a search cache for each of up to 16 worker threads for as long as the app ran. Each worker now uses its own copy, freed when it finishes: after a full re-rating of a home folder, memory drops from about 1 GB to about 120 MB in use (about 300 MB committed). The `watch` command benefits the same way.
 - **The VS Code extension no longer downloads every verdict every 10 seconds.** While the desktop app or daemon was running, the language server fetched the full verdict list (about 2 MB for 1,500 files) on each poll, to look up the few files open in the editor: around 11 MB a minute over localhost. It now asks only about the files it shows (about 15 KB for a typical workspace), and the service answers "unchanged", with no body, until one of their verdicts changes. Files the app pins or allows also lose their diagnostics in the editor without being edited again.
 
 ### Added
+- `scan --read-only`: changes nothing (no actions, no verdicts recorded, JSONL lines appended or webhooks posted). The Codex plugin now uses it; it used `--no-actions`, which still recorded and posted.
 - `output.webhook_secret`: signs each webhook request with `X-DoubleAgent-Timestamp` and `X-DoubleAgent-Signature: sha256=<HMAC-SHA256 of "<timestamp>.<body>">`.
 - Local service: `POST /api/reports/lookup` with `{"paths": [...]}` returns the latest verdicts for just those files (matched ignoring `\`/`/` and, on Windows, case), with an `ETag`; sending it back as `If-None-Match` gets `304 Not Modified` when nothing changed. `GET /api/reports` is unchanged. A new extension talking to an older desktop app or daemon falls back to it.
 
@@ -31,6 +42,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Findings and scores don't change, except for symlinked instruction files whose target is outside their repository and not named like an instruction file: those lose their content findings (see Security). The analyzer's fingerprint changes, so every file is rated again once after updating, with no "changed" points.
 - Update the desktop app or daemon and the VS Code extension together: each side now refuses the other's unauthenticated requests or answers, so an older one sees the service as not running.
 - A webhook URL on another machine must now be `https`.
+- The Codex plugin needs a `doubleagent` with `scan --read-only`.
 
 ## v1.1.0
 

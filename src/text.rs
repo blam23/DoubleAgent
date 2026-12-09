@@ -74,6 +74,20 @@ pub fn escape_invisible(s: &str) -> String {
     out
 }
 
+/// `escape_invisible` for a single line of terminal output: line breaks and tabs are escaped
+/// too, so a file name, author or reason can't start a fake line or rewrite the current one.
+pub fn one_line(s: &str) -> String {
+    escape_invisible(s)
+        .replace('\r', "<U+000D>")
+        .replace('\n', "<U+000A>")
+        .replace('\t', "<U+0009>")
+}
+
+/// A path for terminal output, see [`one_line`].
+pub fn shown(path: &std::path::Path) -> String {
+    one_line(&path.display().to_string())
+}
+
 /// Truncate to at most `max` characters, appending an ellipsis.
 pub fn clip(s: &str, max: usize) -> String {
     let t = s.trim();
@@ -476,6 +490,14 @@ pub fn printable_ratio(s: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::{one_line, shown};
+
+    #[test]
+    fn one_line_keeps_output_on_its_line() {
+        assert_eq!(one_line("a\r\nb\tc\u{1b}[2K"), "a<U+000D><U+000A>b<U+0009>c<U+001B>[2K");
+        assert_eq!(shown(std::path::Path::new("x\ny/AGENTS.md")), "x<U+000A>y/AGENTS.md");
+    }
+
     use super::one_edit_apart;
 
     #[test]

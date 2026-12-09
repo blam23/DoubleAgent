@@ -341,6 +341,10 @@ pub enum HookOutcome {
 }
 
 fn write_hook(path: &Path, text: &str) -> Result<()> {
+    // A hook that is a link (planted in a shared or copied `.git`) would make us write elsewhere.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a symlink; not writing through it", path.display());
+    }
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     #[cfg(unix)]
     {

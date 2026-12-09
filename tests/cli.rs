@@ -476,6 +476,21 @@ fn webhook_gets_new_high_results_with_secrets_redacted() {
 }
 
 #[test]
+fn a_read_only_scan_records_logs_and_posts_nothing() {
+    let (url, bodies) = webhook_server();
+    let jsonl = std::env::temp_dir().join(format!("doubleagent-test-readonly-{}.jsonl", std::process::id()));
+    let env = Env::new(&format!("[output]\nwebhook_url = \"{url}\"\njsonl_path = '{}'\n", jsonl.display()));
+    write(&env.rogue_file(), &rogue("read-only"));
+    let (code, v) = env.scan_json(&["--read-only"]);
+    assert_eq!(code, 0);
+    assert_eq!(report_for(&v, "app/sub/AGENTS.md")["severity"], "critical");
+    assert!(bodies.recv_timeout(Duration::from_millis(500)).is_err(), "nothing is posted");
+    assert!(!jsonl.exists(), "nothing is logged");
+    let stored: Value = serde_json::from_slice(&env.run(&["report", "-f", "json", "--min-severity", "info"]).stdout).unwrap();
+    assert!(stored["reports"].as_array().unwrap().is_empty(), "nothing is recorded: {stored}");
+}
+
+#[test]
 fn an_unreachable_webhook_is_a_note_not_a_failure() {
     // Bind and drop to get a local port nothing listens on.
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
