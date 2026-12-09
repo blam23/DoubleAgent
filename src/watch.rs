@@ -216,6 +216,7 @@ fn run_inner(
     // Initial reconcile so the store reflects the current state.
     reconcile(engine, roots, on_outcome, "initial scan")?;
 
+    let aliases = root_aliases(roots);
     let mut batcher = Batcher::new(Duration::from_millis(cfg.watch.debounce_ms.max(100)));
     batcher.set_referenced(engine.store.referenced_targets()?);
     let reconcile_every = Duration::from_secs(cfg.watch.reconcile_minutes.max(1) * 60);
@@ -249,9 +250,12 @@ fn run_inner(
             break;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(ev)) => {
+            Ok(Ok(mut ev)) => {
                 if ev.need_rescan() {
                     need_full = true;
+                }
+                for p in &mut ev.paths {
+                    *p = as_given(p, &aliases);
                 }
                 batcher.add(&ev, engine.matcher, Instant::now());
             }
@@ -326,6 +330,32 @@ fn removed(engine: &Engine, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Watched roots that resolve elsewhere, as (resolved, as given). macOS reports events under
+/// the resolved path (`/private/var/...` for a root under `/var`, or wherever a symlinked root
+/// points); scans and the store use the path as given, so events are mapped back to it.
+fn root_aliases(roots: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    roots
+        .iter()
+        .filter_map(|r| {
+            let resolved = std::fs::canonicalize(r).ok()?;
+            (resolved != *r).then(|| (resolved, r.clone()))
+        })
+        .collect()
+}
+
+/// `p` under the root as given, if it came in under a root's resolved path.
+fn as_given(p: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
+    for (resolved, given) in aliases {
+        if p.starts_with(given) {
+            break;
+        }
+        if let Ok(rest) = p.strip_prefix(resolved) {
+            return given.join(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 fn reconcile(engine: &Engine, roots: &[PathBuf], on_outcome: &mut impl FnMut(&Outcome, &str), label: &str) -> Result<()> {
     let (found, skipped) = scanner::walk(roots, &engine.cfg.scan, engine.matcher);
     let found_set: HashSet<String> = found.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -362,6 +392,32 @@ mod tests {
     use super::*;
     use crate::config::ScanConfig;
     use notify::event::{CreateKind, DataChange, RemoveKind};
+
+    #[test]
+    fn events_under_a_resolved_root_are_mapped_to_the_root_as_given() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let via = tmp.path().join("via");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&real, &via);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&real, &via);
+        if let Err(e) = made {
+            eprintln!("can't create symlinks here ({e}); skipping");
+            return;
+        }
+        let aliases = root_aliases(std::slice::from_ref(&via));
+        let resolved = std::fs::canonicalize(&via).unwrap();
+        assert_eq!(
+            as_given(&resolved.join("pkg").join("AGENTS.md"), &aliases),
+            via.join("pkg").join("AGENTS.md")
+        );
+        // Already under the root as given, or under no root: unchanged.
+        assert_eq!(as_given(&via.join("AGENTS.md"), &aliases), via.join("AGENTS.md"));
+        let elsewhere = tmp.path().join("other").join("AGENTS.md");
+        assert_eq!(as_given(&elsewhere, &aliases), elsewhere);
+    }
 
     const DEBOUNCE: Duration = Duration::from_millis(300);
 
