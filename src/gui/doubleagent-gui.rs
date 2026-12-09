@@ -319,10 +319,10 @@ fn make_tray(events: Sender<TrayEvent>, ctx: egui::Context) -> Result<TrayHandle
             tray_ctx.request_repaint();
         }
     }));
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let _ = events.send(TrayEvent::Menu(event.id));
         ctx.request_repaint();
-    }));
+    })));
 
     let icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
