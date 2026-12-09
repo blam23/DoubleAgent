@@ -981,7 +981,7 @@ impl<'a> Engine<'a> {
         }
         if let Some(url) = self.cfg.output.webhook_url.as_ref().filter(|_| self.outputs) {
             let refs: Vec<&Report> = webhook.iter().collect();
-            if let Err(e) = output::post_webhook(url, &refs) {
+            if let Err(e) = output::post_webhook(url, self.cfg.output.webhook_secret.as_deref(), &refs) {
                 out.notes.push(e.to_string());
             }
         }

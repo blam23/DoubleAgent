@@ -614,6 +614,9 @@ pub struct OutputConfig {
     /// POST reports at or above `webhook_min_severity` to this URL.
     pub webhook_url: Option<String>,
     pub webhook_min_severity: Severity,
+    /// When set, each webhook request is signed: `X-DoubleAgent-Timestamp` (Unix seconds) and
+    /// `X-DoubleAgent-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<body>">`.
+    pub webhook_secret: Option<String>,
 }
 
 impl Default for OutputConfig {
@@ -622,6 +625,7 @@ impl Default for OutputConfig {
             jsonl_path: None,
             webhook_url: None,
             webhook_min_severity: Severity::High,
+            webhook_secret: None,
         }
     }
 }
@@ -1037,6 +1041,30 @@ pub fn app_dir() -> PathBuf {
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("DoubleAgent")
+}
+
+/// Create `dir` (and its parents) for this user only: mode 0700 on Unix. On Windows the
+/// per-user profile folders this is used under already keep other users out.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Open options that create files readable by this user only (0600 on Unix).
+pub fn private_file() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
 }
 
 pub fn default_config_path() -> PathBuf {

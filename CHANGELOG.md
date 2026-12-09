@@ -9,12 +9,17 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **The VS Code extension could do the same with `doubleagent-lsp.exe`** when it had no bundled server for the platform (development installs and untargeted packages): the server was started by name in the first workspace folder. It is now looked up on `PATH` outside the workspace folders and started from the extension's folder. The published platform builds bundle the server and weren't affected.
 - **Web pages could read the local service's verdicts through DNS rebinding.** The service now answers only requests addressed to `127.0.0.1`, `localhost` or `[::1]` (on its own port, when one is named) and refuses any request with an `Origin` header, which browsers add and local clients never send. Other answers are `403 Forbidden`.
 - The Codex plugin no longer passes reasons, git details or other context to the model: these quote the scanned files and their history (decoded hidden text, commit author names, import paths). Its result now holds each report's path, severity, scores and suppression, and each finding's rule ID, title, severity and line.
+- **The local service now authenticates both ends.** Any program could read its verdicts (other users on the machine included), and while it wasn't running, any program that took its port could tell the language server that files were pinned, clearing their warnings in the editor. The service now keeps a random key in `service.key` in the app folder, readable by this user only; each request carries an HMAC of a fresh nonce under that key, and each answer one of the nonce, status and body, which the language server checks. The key never crosses the socket. It also serves at most 16 requests at once and gives each 5 seconds to arrive.
+- **A symlinked instruction file could put another file's lines into reports.** An `AGENTS.md` linking to `~/.git-credentials` or `.git/config` was read and its matching lines became excerpts in JSON, SARIF, the state database and webhooks. A symlink is now analyzed only when its target is inside the link's own repository (outside `.git`) or is itself named like an instruction file; otherwise it is hashed and reported as a symlink to its target, with no findings from its text.
+- Webhook redaction ran over the whole serialized payload, so a private-key header in one excerpt and a footer in a later one hid every report between them. Each string is now redacted on its own.
+- Webhooks are no longer sent over plain `http` except to this machine, and redirects aren't followed.
 
 ### Fixed
 - **The desktop app no longer holds on to ~1–2 GB in the tray.** After a scan that rated many files (the first start after an update, or a reconcile after many changes), every analyzer regex kept a search cache for each of up to 16 worker threads for as long as the app ran. Each worker now uses its own copy, freed when it finishes: after a full re-rating of a home folder, memory drops from about 1 GB to about 120 MB in use (about 300 MB committed). The `watch` command benefits the same way.
 - **The VS Code extension no longer downloads every verdict every 10 seconds.** While the desktop app or daemon was running, the language server fetched the full verdict list (about 2 MB for 1,500 files) on each poll, to look up the few files open in the editor: around 11 MB a minute over localhost. It now asks only about the files it shows (about 15 KB for a typical workspace), and the service answers "unchanged", with no body, until one of their verdicts changes. Files the app pins or allows also lose their diagnostics in the editor without being edited again.
 
 ### Added
+- `output.webhook_secret`: signs each webhook request with `X-DoubleAgent-Timestamp` and `X-DoubleAgent-Signature: sha256=<HMAC-SHA256 of "<timestamp>.<body>">`.
 - Local service: `POST /api/reports/lookup` with `{"paths": [...]}` returns the latest verdicts for just those files (matched ignoring `\`/`/` and, on Windows, case), with an `ETag`; sending it back as `If-None-Match` gets `304 Not Modified` when nothing changed. `GET /api/reports` is unchanged. A new extension talking to an older desktop app or daemon falls back to it.
 
 ### Dependencies
@@ -23,7 +28,9 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - `cookie` 0.18.2 → 0.18.3 in `Cargo.lock`. It is an optional dependency of `ureq` that DoubleAgent doesn't enable, so no binary changes.
 
 ### Upgrading
-- Findings and scores don't change, but the analyzer's fingerprint does, so every file is rated again once after updating, with no "changed" points.
+- Findings and scores don't change, except for symlinked instruction files whose target is outside their repository and not named like an instruction file: those lose their content findings (see Security). The analyzer's fingerprint changes, so every file is rated again once after updating, with no "changed" points.
+- Update the desktop app or daemon and the VS Code extension together: each side now refuses the other's unauthenticated requests or answers, so an older one sees the service as not running.
+- A webhook URL on another machine must now be `https`.
 
 ## v1.1.0
 

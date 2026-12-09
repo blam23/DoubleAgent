@@ -444,24 +444,52 @@ fn is_local_url(u: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
-pub fn post_webhook(url: &str, reports: &[&Report]) -> Result<()> {
+/// Redact every string in `v` on its own, so a pattern can never span two fields (or two
+/// reports) of the serialized payload.
+fn redact_strings(v: &mut Value, redactor: &Redactor) {
+    match v {
+        Value::String(s) => *s = redactor.redact(s),
+        Value::Array(items) => items.iter_mut().for_each(|i| redact_strings(i, redactor)),
+        Value::Object(map) => map.values_mut().for_each(|i| redact_strings(i, redactor)),
+        _ => {}
+    }
+}
+
+/// The webhook request body: reports with every string redacted.
+fn webhook_body(reports: &[&Report]) -> Result<String> {
+    let mut body = json!({"tool": "doubleagent", "generated_at": crate::store::now(), "reports": reports});
+    // Excerpts can contain secrets: redact before anything leaves the machine.
+    redact_strings(&mut body, &Redactor::new());
+    Ok(serde_json::to_string(&body)?)
+}
+
+pub fn post_webhook(url: &str, secret: Option<&str>, reports: &[&Report]) -> Result<()> {
     if reports.is_empty() {
         return Ok(());
     }
-    let proxy = if is_local_url(url) { None } else { ureq::Proxy::try_from_env() };
+    let local = is_local_url(url);
+    // Reports name files and quote them; only loopback may receive them unencrypted.
+    if !local && !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        anyhow::bail!("webhook: {url} is not https; reports are only sent unencrypted to this machine");
+    }
+    let proxy = if local { None } else { ureq::Proxy::try_from_env() };
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .proxy(proxy)
+        // A redirect would send the reports somewhere the config doesn't name.
+        .max_redirects(0)
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let body = json!({"tool": "doubleagent", "generated_at": crate::store::now(), "reports": reports});
-    // Excerpts can contain secrets: redact before anything leaves the machine.
-    let text = Redactor::new().redact(&serde_json::to_string(&body)?);
-    agent
-        .post(url)
-        .header("content-type", "application/json")
-        .send(text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("webhook: {e}"))?;
+    let text = webhook_body(reports)?;
+    let mut request = agent.post(url).header("content-type", "application/json");
+    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let signature = crate::hmac::hmac_hex(secret.as_bytes(), format!("{timestamp}.{text}").as_bytes());
+        request = request
+            .header("X-DoubleAgent-Timestamp", &timestamp)
+            .header("X-DoubleAgent-Signature", &format!("sha256={signature}"));
+    }
+    request.send(text.as_bytes()).map_err(|e| anyhow::anyhow!("webhook: {e}"))?;
     Ok(())
 }
 
@@ -693,5 +721,73 @@ mod tests {
         }
         assert!(v["reports"][0]["findings"][0].get("omitted").is_none());
         assert_eq!(render(Some(&json!({"hash": "abc"})))["rule_pack"]["hash"], "abc");
+    }
+
+    #[test]
+    fn webhook_redaction_stays_inside_each_field() {
+        let mut first = report("/r/a/AGENTS.md", Severity::High, vec![finding("EX013", 40, Some(1))]);
+        first.findings[0].excerpt = "-----BEGIN PRIVATE KEY-----".into();
+        let between = report("/r/b/AGENTS.md", Severity::High, vec![finding("SH001", 40, Some(2))]);
+        let mut last = report("/r/c/AGENTS.md", Severity::High, vec![finding("EX013", 40, Some(3))]);
+        last.findings[0].excerpt = "-----END PRIVATE KEY-----".into();
+        let body: Value = serde_json::from_str(&webhook_body(&[&first, &between, &last]).unwrap()).unwrap();
+        let paths: Vec<&str> = body["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["/r/a/AGENTS.md", "/r/b/AGENTS.md", "/r/c/AGENTS.md"]);
+        assert_eq!(body["reports"][1]["findings"][0]["excerpt"], "excerpt of SH001");
+    }
+
+    #[test]
+    fn webhooks_are_https_unless_local_and_signed_when_asked() {
+        let r = report("/r/AGENTS.md", Severity::High, vec![]);
+        let err = post_webhook("http://hooks.example/x", None, &[&r]).unwrap_err();
+        assert!(err.to_string().contains("not https"), "{err}");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_owned()))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .unwrap();
+                        return (head.to_owned(), body.to_owned());
+                    }
+                }
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "request ended early");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        });
+        post_webhook(&url, Some("s3cret"), &[&r]).unwrap();
+        let (head, body) = server.join().unwrap();
+        let header = |name: &str| {
+            head.lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.trim().to_owned())
+                })
+                .unwrap_or_default()
+        };
+        let timestamp = header("x-doubleagent-timestamp");
+        let expected = crate::hmac::hmac_hex(b"s3cret", format!("{timestamp}.{body}").as_bytes());
+        assert_eq!(header("x-doubleagent-signature"), format!("sha256={expected}"));
     }
 }

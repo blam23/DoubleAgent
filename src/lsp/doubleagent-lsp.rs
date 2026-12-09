@@ -440,22 +440,20 @@ impl<'a> Server<'a> {
 
     /// Ask the service only about the files shown here; an unchanged answer has no body.
     fn poll_service(&mut self) {
-        let up = service::probe(service::DEFAULT_ADDR);
+        // Read each time: the service creates the key when it first starts, which may be after us.
+        let key = service::Key::load(&service::Key::default_path());
+        let up = key.as_ref().is_some_and(|k| service::probe(service::DEFAULT_ADDR, k));
         let paths: Vec<PathBuf> = self.reports.values().map(|(r, _)| r.path.clone()).collect();
-        if !up || paths.is_empty() {
-            self.service_reports.clear();
-            self.service_asked.clear();
-            self.service_etag = None;
-        } else {
+        if let (true, false, Some(key)) = (up, paths.is_empty(), &key) {
             let asked: HashSet<String> = paths.iter().map(|p| path_key(p)).collect();
-            let reports = match service::lookup_reports(service::DEFAULT_ADDR, &paths, self.service_etag.as_deref()) {
+            let reports = match service::lookup_reports(service::DEFAULT_ADDR, key, &paths, self.service_etag.as_deref()) {
                 Ok(Lookup::Unchanged) => None,
                 Ok(Lookup::Reports { reports, etag }) => {
                     self.service_etag = etag;
                     Some(reports)
                 }
                 // An older service: the whole list, as before.
-                Ok(Lookup::Unsupported) => service::fetch_reports(service::DEFAULT_ADDR).ok(),
+                Ok(Lookup::Unsupported) => service::fetch_reports(service::DEFAULT_ADDR, key).ok(),
                 Err(_) => None,
             };
             self.service_asked = asked;
@@ -463,6 +461,10 @@ impl<'a> Server<'a> {
                 self.service_reports = reports.into_iter().map(|r| (path_key(&r.path), r)).collect();
                 self.apply_service_verdicts();
             }
+        } else {
+            self.service_reports.clear();
+            self.service_asked.clear();
+            self.service_etag = None;
         }
         if up != self.service_up {
             self.service_up = up;

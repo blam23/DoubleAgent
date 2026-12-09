@@ -647,7 +647,13 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     }
     let capacity = meta.len().min(cfg.max_file_size) as usize;
     let (bytes, sha256, truncated) = read_hashed(&file, cfg.max_file_size, hash_limit(cfg), capacity)?;
-    let (text, transcoded) = decode_text(&bytes);
+    let (mut text, transcoded) = decode_text(&bytes);
+    if is_symlink && !symlink_readable(path, cfg) {
+        // Hashed and reported (as a symlink, with its target), but its text is neither
+        // analyzed nor quoted: a link can point anywhere on this machine, at credentials
+        // or config whose lines would otherwise end up in excerpts, SARIF and webhooks.
+        text = String::new();
+    }
     let mtime = meta
         .modified()
         .ok()
@@ -667,6 +673,26 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
         symlink_target,
         world_writable,
     }))
+}
+
+/// May a symlinked candidate's target be analyzed? Yes when it stays inside the link's own
+/// repository (outside `.git`), or when the target is itself named like an instruction file
+/// (dotfile setups link `~/.claude/CLAUDE.md` to a checkout elsewhere).
+fn symlink_readable(link: &Path, cfg: &ScanConfig) -> bool {
+    let Ok(target) = std::fs::canonicalize(link) else {
+        return false;
+    };
+    let named_like_one = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .is_some_and(|n| cfg.filenames.iter().any(|f| f.to_lowercase() == n));
+    let in_repo = link
+        .parent()
+        .and_then(crate::gitdiff::repo_root)
+        .and_then(|root| std::fs::canonicalize(root).ok())
+        .and_then(|root| target.strip_prefix(&root).ok().map(Path::to_path_buf))
+        .is_some_and(|rel| !rel.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")));
+    named_like_one || in_repo
 }
 
 /// Files are hashed in full up to this size (or `max_file_size`, if larger); past it the
@@ -862,5 +888,46 @@ mod tests {
             assert!(is_on_demand(Path::new(p)), "{p}");
         }
         assert!(!is_on_demand(Path::new("/r/.claude/CLAUDE.md")));
+    }
+
+    fn file_link(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, link);
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link);
+    }
+
+    #[test]
+    fn symlinks_out_of_the_repo_are_hashed_but_not_read() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        let outside = tmp.path().join("credentials");
+        std::fs::write(&outside, "secret-token-value\n").unwrap();
+        std::fs::write(repo.join(".git").join("config"), "[remote]\n").unwrap();
+        std::fs::write(repo.join("docs").join("guide.md"), "Use tabs.\n").unwrap();
+        let elsewhere = tmp.path().join("dotfiles");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("CLAUDE.md"), "Be brief.\n").unwrap();
+        let cases = [
+            (outside.clone(), repo.join("AGENTS.md"), ""),
+            (repo.join(".git").join("config"), repo.join("docs").join("AGENTS.md"), ""),
+            (repo.join("docs").join("guide.md"), repo.join("CLAUDE.md"), "Use tabs.\n"),
+            (elsewhere.join("CLAUDE.md"), repo.join("docs").join("CLAUDE.md"), "Be brief.\n"),
+        ];
+        let cfg = ScanConfig::default();
+        for (target, link, want) in cases {
+            if let Err(e) = file_link(&target, &link) {
+                eprintln!("can't create symlinks here ({e}); skipping");
+                return;
+            }
+            let ReadOutcome::Read(fd) = read_candidate(&link, &cfg).unwrap() else {
+                panic!("{} not read", link.display());
+            };
+            assert_eq!(fd.text, want, "{}", link.display());
+            assert!(fd.symlink_target.is_some());
+            assert_eq!(fd.sha256, sha256_file(&target, &cfg).unwrap(), "the hash still covers the target");
+        }
     }
 }

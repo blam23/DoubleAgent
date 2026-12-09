@@ -1,22 +1,101 @@
 //! Local daemon HTTP/JSON IPC.
+//!
+//! Every request and answer is authenticated with a per-user key kept in the app folder
+//! (`service.key`): the client sends an HMAC over a fresh nonce and the request line, and
+//! the service answers with an HMAC over the nonce, status and body. Other users can't read
+//! the key, so they can't read verdicts, and a program that takes the port while the
+//! service is down can't pass itself off as it. The key itself never crosses the socket.
 
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::hmac::{hmac_hex, random_hex, same};
 
 pub const DEFAULT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 47831);
 
-pub fn serve(listener: TcpListener, db_path: PathBuf) -> Result<()> {
+const NONCE_HEADER: &str = "X-DoubleAgent-Nonce";
+const AUTH_HEADER: &str = "X-DoubleAgent-Auth";
+/// Requests served at once; the rest are closed unanswered.
+const MAX_CONNECTIONS: usize = 16;
+/// Time a client gets to send its whole request.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The shared secret between the service and its clients.
+#[derive(Clone)]
+pub struct Key(String);
+
+impl Key {
+    pub fn default_path() -> PathBuf {
+        crate::config::app_dir().join("service.key")
+    }
+
+    /// The key in `path`, if there is a well-formed one.
+    pub fn load(path: &Path) -> Option<Key> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let text = text.trim();
+        (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Key(text.to_owned()))
+    }
+
+    /// The key in `path`, creating it (readable by this user only) if there is none.
+    pub fn load_or_create(path: &Path) -> Result<Key> {
+        if let Some(key) = Self::load(path) {
+            return Ok(key);
+        }
+        if let Some(dir) = path.parent() {
+            crate::config::create_private_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let key = Self::random()?;
+        // A malformed file is replaced; two services starting at once agree on whichever lands.
+        let _ = std::fs::remove_file(path);
+        match crate::config::private_file().write(true).create_new(true).open(path) {
+            Ok(mut f) => f
+                .write_all(key.0.as_bytes())
+                .with_context(|| format!("writing {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+        }
+        Self::load(path).with_context(|| format!("reading {}", path.display()))
+    }
+
+    pub fn random() -> Result<Key> {
+        Ok(Key(random_hex(32)?))
+    }
+
+    fn mac(&self, message: &str) -> String {
+        hmac_hex(self.0.as_bytes(), message.as_bytes())
+    }
+
+    fn client_proof(&self, nonce: &str, request: &str) -> String {
+        self.mac(&format!("client\n{nonce}\n{request}"))
+    }
+
+    fn server_proof(&self, nonce: &str, status: u16, body: &[u8]) -> String {
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body));
+        self.mac(&format!("server\n{nonce}\n{status}\n{digest}"))
+    }
+}
+
+pub fn serve(listener: TcpListener, db_path: PathBuf, key: Key) -> Result<()> {
+    let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                let db = db_path.clone();
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                let (db, key, active) = (db_path.clone(), key.clone(), active.clone());
                 thread::spawn(move || {
-                    if let Err(e) = handle(stream, &db) {
+                    if let Err(e) = handle(stream, &db, &key) {
                         eprintln!("daemon request: {e:#}");
                     }
+                    active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(e) => eprintln!("daemon listener: {e}"),
@@ -25,17 +104,28 @@ pub fn serve(listener: TcpListener, db_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, db_path: &Path) -> Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
-    let mut request = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 512];
-    while request.len() < 8192 && !request.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = stream.read(&mut chunk)?;
+/// Read from `stream` into `buf` until `done(buf)` or `limit` bytes, within `deadline`.
+fn read_until(stream: &mut TcpStream, buf: &mut Vec<u8>, limit: usize, deadline: Instant, done: impl Fn(&[u8]) -> bool) -> Result<()> {
+    let mut chunk = [0u8; 4096];
+    while buf.len() < limit && !done(buf) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), "request not received in time");
+        stream.set_read_timeout(Some(left))?;
+        let n = stream.read(&mut chunk[..(limit - buf.len()).min(4096)])?;
         if n == 0 {
             break;
         }
-        request.extend_from_slice(&chunk[..n]);
+        buf.extend_from_slice(&chunk[..n]);
     }
+    Ok(())
+}
+
+fn handle(mut stream: TcpStream, db_path: &Path, key: &Key) -> Result<()> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let mut request = Vec::with_capacity(1024);
+    read_until(&mut stream, &mut request, 8192, deadline, |r| {
+        r.windows(4).any(|w| w == b"\r\n\r\n")
+    })?;
     let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").map_or(request.len(), |i| i + 4);
     let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
     let route = head.lines().next().unwrap_or("");
@@ -52,22 +142,31 @@ fn handle(mut stream: TcpStream, db_path: &Path) -> Result<()> {
     // which local clients (the language server, the desktop app) never send.
     let port = stream.local_addr()?.port();
     let local_client = header("host").is_some_and(|h| loopback_host(&h, port)) && header("origin").is_none();
+    let nonce = header(NONCE_HEADER).filter(|n| (16..=128).contains(&n.len()));
+    let request_line = route.rsplit_once(' ').map_or(route, |(line, _version)| line);
+    let authorized = match (&nonce, header(AUTH_HEADER)) {
+        (Some(nonce), Some(proof)) => same(&key.client_proof(nonce, request_line), &proof),
+        _ => false,
+    };
     let (status, content_type, body) = if !local_client {
-        ("403 Forbidden", "text/plain; charset=utf-8", "forbidden".to_owned())
+        (403, "text/plain; charset=utf-8", "forbidden".to_owned())
+    } else if !authorized {
+        (401, "text/plain; charset=utf-8", "unauthorized".to_owned())
     } else {
         match route {
-            "GET /health HTTP/1.1" | "GET /health HTTP/1.0" => ("200 OK", "application/json", "{\"status\":\"ok\"}".to_owned()),
+            "GET /health HTTP/1.1" | "GET /health HTTP/1.0" => (200, "application/json", "{\"status\":\"ok\"}".to_owned()),
             "GET /api/reports HTTP/1.1" | "GET /api/reports HTTP/1.0" => {
                 let store = crate::store::Store::open(db_path)?;
                 let reports = store.latest_reports(crate::model::Severity::Info)?;
-                ("200 OK", "application/json", serde_json::to_string(&reports)?)
+                (200, "application/json", serde_json::to_string(&reports)?)
             }
             "POST /api/reports/lookup HTTP/1.1" | "POST /api/reports/lookup HTTP/1.0" => {
                 let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
                 anyhow::ensure!(length <= MAX_LOOKUP_BODY, "lookup request too large ({length} bytes)");
+                // Grown as the body arrives, not allocated from what the client claims.
                 let mut body = request[header_end..].to_vec();
-                body.resize(length.max(body.len()), 0);
-                stream.read_exact(&mut body[request.len() - header_end..])?;
+                read_until(&mut stream, &mut body, length, deadline, |_| false)?;
+                anyhow::ensure!(body.len() >= length, "lookup request ended early");
                 body.truncate(length);
                 let lookup: LookupRequest = serde_json::from_slice(&body).context("reading the lookup request")?;
                 let wanted: std::collections::HashSet<String> = lookup.paths.iter().map(|p| path_key(p)).collect();
@@ -81,16 +180,27 @@ fn handle(mut stream: TcpStream, db_path: &Path) -> Result<()> {
                 let unchanged = header("if-none-match").is_some_and(|v| v == tag);
                 etag = Some(tag);
                 if unchanged {
-                    ("304 Not Modified", "application/json", String::new())
+                    (304, "application/json", String::new())
                 } else {
-                    ("200 OK", "application/json", json)
+                    (200, "application/json", json)
                 }
             }
-            _ => ("404 Not Found", "text/plain; charset=utf-8", "not found".to_owned()),
+            _ => (404, "text/plain; charset=utf-8", "not found".to_owned()),
         }
     };
+    let reason = match status {
+        200 => "OK",
+        304 => "Not Modified",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        _ => "Not Found",
+    };
     let etag = etag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{etag}Connection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}", body.len())?;
+    let proof = nonce
+        .filter(|_| local_client)
+        .map(|n| format!("{AUTH_HEADER}: {}\r\n", key.server_proof(&n, status, body.as_bytes())))
+        .unwrap_or_default();
+    write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{etag}{proof}Connection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}", body.len())?;
     Ok(())
 }
 
@@ -124,35 +234,77 @@ pub fn path_key(path: &Path) -> String {
 }
 
 pub fn start(db_path: PathBuf) -> Result<SocketAddr> {
+    let key = Key::load_or_create(&Key::default_path())?;
     let listener = TcpListener::bind(DEFAULT_ADDR).with_context(|| format!("binding local daemon at {DEFAULT_ADDR}"))?;
     let addr = listener.local_addr()?;
     thread::Builder::new().name("doubleagent-ipc".into()).spawn(move || {
-        if let Err(e) = serve(listener, db_path) {
+        if let Err(e) = serve(listener, db_path, key) {
             eprintln!("daemon server: {e:#}");
         }
     })?;
     Ok(addr)
 }
 
-/// Client side: is a DoubleAgent service (daemon or desktop app) listening at `addr`?
-pub fn probe(addr: SocketAddr) -> bool {
-    agent()
-        .get(format!("http://{addr}/health"))
-        .call()
-        .ok()
-        .and_then(|mut response| response.body_mut().read_to_string().ok())
-        .is_some_and(|body| body.contains("\"status\":\"ok\""))
+/// An authenticated answer from the service.
+struct Answer {
+    status: u16,
+    etag: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Send one request and check that the answer comes from a holder of `key`.
+fn call(addr: SocketAddr, key: &Key, method: &str, path: &str, json: Option<&[u8]>, etag: Option<&str>) -> Result<Answer> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(1500)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let nonce = random_hex(16)?;
+    let proof = key.client_proof(&nonce, &format!("{method} {path}"));
+    let url = format!("http://{addr}{path}");
+    let mut response = match json {
+        Some(body) => {
+            let mut request = agent
+                .post(url)
+                .header(NONCE_HEADER, &nonce)
+                .header(AUTH_HEADER, &proof)
+                .header("Content-Type", "application/json");
+            if let Some(etag) = etag {
+                request = request.header("If-None-Match", etag);
+            }
+            request.send(body)
+        }
+        None => agent.get(url).header(NONCE_HEADER, &nonce).header(AUTH_HEADER, &proof).call(),
+    }
+    .context("asking the DoubleAgent service")?;
+    let status = response.status().as_u16();
+    let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let (etag, their_proof) = (header("etag"), header(AUTH_HEADER));
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(256 << 20)
+        .read_to_vec()
+        .context("reading the service's answer")?;
+    anyhow::ensure!(
+        their_proof.is_some_and(|p| same(&key.server_proof(&nonce, status, &body), &p)),
+        "the program at {addr} is not this user's DoubleAgent service"
+    );
+    Ok(Answer { status, etag, body })
+}
+
+/// Client side: is this user's DoubleAgent service (daemon or desktop app) listening at `addr`?
+pub fn probe(addr: SocketAddr, key: &Key) -> bool {
+    call(addr, key, "GET", "/health", None, None)
+        .is_ok_and(|a| a.status == 200 && String::from_utf8_lossy(&a.body).contains("\"status\":\"ok\""))
 }
 
 /// Latest verdicts held by a running service.
-pub fn fetch_reports(addr: SocketAddr) -> Result<Vec<crate::model::Report>> {
-    agent()
-        .get(format!("http://{addr}/api/reports"))
-        .call()
-        .context("asking the DoubleAgent service for reports")?
-        .body_mut()
-        .read_json()
-        .context("reading the service's reports")
+pub fn fetch_reports(addr: SocketAddr, key: &Key) -> Result<Vec<crate::model::Report>> {
+    let answer = call(addr, key, "GET", "/api/reports", None, None)?;
+    anyhow::ensure!(answer.status == 200, "the DoubleAgent service answered {}", answer.status);
+    serde_json::from_slice(&answer.body).context("reading the service's reports")
 }
 
 /// The answer to [`lookup_reports`].
@@ -169,36 +321,18 @@ pub enum Lookup {
 
 /// Latest verdicts for just these files. With the ETag of the previous answer, a service
 /// whose answer is the same replies with no body.
-pub fn lookup_reports(addr: SocketAddr, paths: &[PathBuf], etag: Option<&str>) -> Result<Lookup> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_millis(1500)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut request = agent.post(format!("http://{addr}/api/reports/lookup"));
-    if let Some(etag) = etag {
-        request = request.header("If-None-Match", etag);
-    }
-    let mut response = request
-        .send_json(LookupRequest { paths: paths.to_vec() })
-        .context("asking the DoubleAgent service for reports")?;
-    match response.status().as_u16() {
+pub fn lookup_reports(addr: SocketAddr, key: &Key, paths: &[PathBuf], etag: Option<&str>) -> Result<Lookup> {
+    let request = serde_json::to_vec(&LookupRequest { paths: paths.to_vec() })?;
+    let answer = call(addr, key, "POST", "/api/reports/lookup", Some(&request), etag)?;
+    match answer.status {
         304 => Ok(Lookup::Unchanged),
         404 => Ok(Lookup::Unsupported),
-        200 => {
-            let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            let reports = response.body_mut().read_json().context("reading the service's reports")?;
-            Ok(Lookup::Reports { reports, etag })
-        }
+        200 => Ok(Lookup::Reports {
+            reports: serde_json::from_slice(&answer.body).context("reading the service's reports")?,
+            etag: answer.etag,
+        }),
         status => anyhow::bail!("the DoubleAgent service answered {status}"),
     }
-}
-
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_millis(1500)))
-        .build()
-        .into()
 }
 
 pub fn write_service_files(directory: &Path, executable: &Path) -> Result<Vec<PathBuf>> {
@@ -234,6 +368,12 @@ mod tests {
     use super::*;
     use std::net::TcpStream;
 
+    /// The authentication headers a client sends for `request` ("GET /health").
+    fn signed(key: &Key, request: &str) -> String {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        format!("{NONCE_HEADER}: {nonce}\r\n{AUTH_HEADER}: {}\r\n", key.client_proof(nonce, request))
+    }
+
     #[test]
     fn local_ipc_serves_health_and_reports_without_html() {
         let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
@@ -242,15 +382,18 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let db_for_server = db.clone();
+        let key = Key::random().unwrap();
+        let server_key = key.clone();
         let server = thread::spawn(move || {
             for _ in 0..3 {
                 let (stream, _) = listener.accept().unwrap();
-                handle(stream, &db_for_server).unwrap();
+                handle(stream, &db_for_server, &server_key).unwrap();
             }
         });
         for (path, expected) in [("/health", "{\"status\":\"ok\"}"), ("/api/reports", "[]"), ("/", "404 Not Found")] {
             let mut stream = TcpStream::connect(addr).unwrap();
-            write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let auth = signed(&key, &format!("GET {path}"));
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}\r\n").unwrap();
             let mut response = Vec::new();
             let mut chunk = [0u8; 1024];
             loop {
@@ -280,17 +423,24 @@ mod tests {
         crate::store::Store::open(&db).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
+        let key = Key::random().unwrap();
+        let auth = signed(&key, "GET /api/reports");
+        let wrong = signed(&Key::random().unwrap(), "GET /api/reports");
         let requests = [
-            format!("Host: 127.0.0.1:{}\r\n", addr.port()),
-            "Host: rebound.example:47831\r\n".to_owned(),
-            "Host: localhost\r\nOrigin: http://localhost:3000\r\n".to_owned(),
-            String::new(),
+            format!("Host: 127.0.0.1:{}\r\n{auth}", addr.port()),
+            format!("Host: rebound.example:47831\r\n{auth}"),
+            format!("Host: localhost\r\nOrigin: http://localhost:3000\r\n{auth}"),
+            auth.clone(),
+            "Host: localhost\r\n".to_owned(),
+            format!("Host: localhost\r\n{wrong}"),
+            // A proof for another request doesn't carry over.
+            format!("Host: localhost\r\n{}", signed(&key, "GET /health")),
         ];
         let n = requests.len();
         let server = thread::spawn(move || {
             for _ in 0..n {
                 let (stream, _) = listener.accept().unwrap();
-                handle(stream, &db).unwrap();
+                handle(stream, &db, &key).unwrap();
             }
         });
         let mut statuses = Vec::new();
@@ -308,7 +458,10 @@ mod tests {
                 "HTTP/1.1 200 OK",
                 "HTTP/1.1 403 Forbidden",
                 "HTTP/1.1 403 Forbidden",
-                "HTTP/1.1 403 Forbidden"
+                "HTTP/1.1 403 Forbidden",
+                "HTTP/1.1 401 Unauthorized",
+                "HTTP/1.1 401 Unauthorized",
+                "HTTP/1.1 401 Unauthorized"
             ]
         );
     }
@@ -353,22 +506,24 @@ mod tests {
         store.record_report(&report(&other), "id2", 5).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
+        let key = Key::random().unwrap();
+        let server_key = key.clone();
         thread::spawn(move || {
-            let _ = serve(listener, db);
+            let _ = serve(listener, db, server_key);
         });
 
         // Editors may spell the path with other separators (and, on Windows, other case).
         let asked = wanted.to_string_lossy().replace('\\', "/");
         let asked = PathBuf::from(if cfg!(windows) { asked.to_uppercase() } else { asked });
         let missing = temp.path().join("nowhere").join("AGENTS.md");
-        let Lookup::Reports { reports, etag } = lookup_reports(addr, &[asked.clone(), missing], None).unwrap() else {
+        let Lookup::Reports { reports, etag } = lookup_reports(addr, &key, &[asked.clone(), missing], None).unwrap() else {
             panic!("expected reports");
         };
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].path, wanted);
         let etag = etag.expect("an ETag");
         assert!(matches!(
-            lookup_reports(addr, std::slice::from_ref(&asked), Some(&etag)).unwrap(),
+            lookup_reports(addr, &key, std::slice::from_ref(&asked), Some(&etag)).unwrap(),
             Lookup::Unchanged
         ));
 
@@ -376,7 +531,7 @@ mod tests {
         let mut newer = report(&wanted);
         newer.sha256 = "bb22".into();
         store.record_report(&newer, "id1", 6).unwrap();
-        let Lookup::Reports { reports, etag: next } = lookup_reports(addr, &[asked], Some(&etag)).unwrap() else {
+        let Lookup::Reports { reports, etag: next } = lookup_reports(addr, &key, &[asked], Some(&etag)).unwrap() else {
             panic!("expected new reports");
         };
         assert_eq!(reports[0].sha256, "bb22");
@@ -406,21 +561,45 @@ mod tests {
     }
 
     #[test]
+    fn the_key_is_created_once_and_reused() {
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let path = temp.path().join("app").join("service.key");
+        assert!(Key::load(&path).is_none());
+        let first = Key::load_or_create(&path).unwrap();
+        assert_eq!(Key::load_or_create(&path).unwrap().0, first.0);
+        std::fs::write(&path, "not a key").unwrap();
+        assert_ne!(Key::load_or_create(&path).unwrap().0, first.0, "a malformed key is replaced");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
     fn client_detects_and_reads_a_running_service() {
         let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let db = temp.path().join("state.db");
         crate::store::Store::open(&db).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
+        let key = Key::random().unwrap();
+        let server_key = key.clone();
         thread::spawn(move || {
-            let _ = serve(listener, db);
+            let _ = serve(listener, db, server_key);
         });
-        assert!(probe(addr));
-        assert!(fetch_reports(addr).unwrap().is_empty());
+        assert!(probe(addr, &key));
+        assert!(fetch_reports(addr, &key).unwrap().is_empty());
+
+        // A program holding the port without this user's key is not taken for the service.
+        let impostor = Key::random().unwrap();
+        assert!(!probe(addr, &impostor));
+        let err = fetch_reports(addr, &impostor).unwrap_err();
+        assert!(format!("{err:#}").contains("not this user's DoubleAgent service"), "{err:#}");
 
         let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let closed_addr = closed.local_addr().unwrap();
         drop(closed);
-        assert!(!probe(closed_addr));
+        assert!(!probe(closed_addr, &key));
     }
 }
