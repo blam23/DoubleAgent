@@ -75,7 +75,12 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
         let s = &r.scores;
         writeln!(w, "    content {} · provenance {} · shadow {}", s.content, s.provenance, s.shadow)?;
         if let Some(d) = &r.disposition {
-            writeln!(w, "    disposition: {d}{}", if r.suppressed { " (suppressed)" } else { "" })?;
+            writeln!(
+                w,
+                "    disposition: {}{}",
+                one_line(d),
+                if r.suppressed { " (suppressed)" } else { "" }
+            )?;
         }
         for f in r.findings.iter().filter(|f| f.weight >= 10).take(12) {
             let line = f.line.map(|l| format!("L{l}")).unwrap_or_else(|| "  -".into());
@@ -116,7 +121,7 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
             writeln!(w, "    · {}", one_line(reason))?;
         }
         for a in &r.actions {
-            writeln!(w, "    action: {a}")?;
+            writeln!(w, "    action: {}", one_line(a))?;
         }
         writeln!(w)?;
     }
@@ -295,7 +300,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
         r.scores.final_score
     )?;
     if let Some(d) = &r.disposition {
-        writeln!(w, "Disposition: {d}{}", if r.suppressed { " (suppressed)" } else { "" })?;
+        writeln!(w, "Disposition: {}{}", one_line(d), if r.suppressed { " (suppressed)" } else { "" })?;
     }
 
     writeln!(w, "\nFindings ({})", r.findings.len())?;
@@ -498,7 +503,12 @@ pub fn post_webhook(url: &str, secret: Option<&str>, reports: &[&Report]) -> Res
             .header("X-DoubleAgent-Timestamp", &timestamp)
             .header("X-DoubleAgent-Signature", &format!("sha256={signature}"));
     }
-    request.send(text.as_bytes()).map_err(|e| anyhow::anyhow!("webhook: {e}"))?;
+    let response = request.send(text.as_bytes()).map_err(|e| anyhow::anyhow!("webhook: {e}"))?;
+    // With redirects off, ureq hands back the 3xx itself: the reports didn't arrive anywhere.
+    let status = response.status();
+    if status.is_redirection() {
+        anyhow::bail!("webhook: {url} answered {status} (a redirect, not followed); nothing was delivered");
+    }
     Ok(())
 }
 
@@ -531,16 +541,34 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = hook.accept().unwrap();
             stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-            let mut buf = [0u8; 65536];
-            let _ = stream.read(&mut buf);
+            // The whole request first: answering early resets the connection mid-send.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_owned()))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "request ended early");
+                buf.extend_from_slice(&chunk[..n]);
+            }
             let reply =
                 format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
             stream.write_all(reply.as_bytes()).unwrap();
         });
         let r = report("/r/AGENTS.md", Severity::High, vec![]);
-        let _ = post_webhook(&url, None, &[&r]);
+        let err = post_webhook(&url, None, &[&r]).expect_err("a redirect is a failed delivery");
+        assert!(err.to_string().contains("redirect"), "{err}");
         server.join().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // post_webhook has returned, so a followed redirect would already have connected.
         assert!(target.accept().is_err(), "the redirect target was contacted");
     }
 

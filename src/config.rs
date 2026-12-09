@@ -47,6 +47,9 @@ pub struct ScanConfig {
     pub threads: usize,
     /// `scan` also looks inside .zip files for instruction files (read in memory, never extracted).
     pub archives: bool,
+    /// Copy of `provenance.use_git` (not a setting): whether reads may ask git about a file.
+    #[serde(skip)]
+    pub use_git: bool,
 }
 
 impl Default for ScanConfig {
@@ -282,6 +285,7 @@ impl Default for ScanConfig {
             skip_cloud_placeholders: true,
             threads: 0,
             archives: false,
+            use_git: true,
         }
     }
 }
@@ -1048,16 +1052,15 @@ pub fn app_dir() -> PathBuf {
 /// chose (a quarantine folder in their documents). On Windows the per-user profile folders
 /// this is used under already keep other users out.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.as_os_str().is_empty() && !d.exists()).collect();
-    std::fs::create_dir_all(dir)?;
+    // Created with mode 0700 from the start (no moment with the umask's default); folders
+    // that already exist are left as they are.
     #[cfg(unix)]
-    for d in missing {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
     }
     #[cfg(not(unix))]
-    let _ = missing;
-    Ok(())
+    std::fs::create_dir_all(dir)
 }
 
 /// Open options that create files readable by this user only (0600 on Unix).
@@ -1128,7 +1131,8 @@ impl Config {
         let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
         let mut table: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
         drop_legacy_defaults(&mut table);
-        let cfg: Config = table.try_into().with_context(|| format!("parsing {}", p.display()))?;
+        let mut cfg: Config = table.try_into().with_context(|| format!("parsing {}", p.display()))?;
+        cfg.scan.use_git = cfg.provenance.use_git;
         cfg.validate()?;
         for w in cfg.warnings() {
             eprintln!("warning: {}: {w}", p.display());

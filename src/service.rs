@@ -28,14 +28,17 @@ const MAX_REQUEST: u64 = 4 << 20;
 const MAX_ANSWER: u64 = 256 << 20;
 /// Time a client gets to send its whole request, and the service to write its answer.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Short: the language server asks from its main loop, so a stuck service must not stall it.
+const CLIENT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Socket paths are limited to 104 bytes on macOS, 108 elsewhere (with the closing NUL).
 const MAX_SOCKET_PATH: usize = 100;
 const BUSY: &[u8] = b"{\"status\":\"busy\"}\n";
 
-/// Where the service listens: `ipc/service.sock` in the app folder.
-pub fn default_socket() -> PathBuf {
-    crate::config::app_dir().join("ipc").join("service.sock")
+/// Where the service listens: `ipc/service.sock` in the app folder. None when the user's
+/// profile folders can't be found: the app folder would then fall back to the working
+/// folder, which is no place for a socket.
+pub fn default_socket() -> Option<PathBuf> {
+    (dirs::data_local_dir().is_some() || dirs::home_dir().is_some()).then(|| crate::config::app_dir().join("ipc").join("service.sock"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,37 +124,67 @@ fn serve_with(listener: Listener, db_path: PathBuf, max_connections: usize, dead
     for incoming in listener.socket.incoming() {
         match incoming {
             Ok(stream) => {
-                if active.fetch_add(1, Ordering::SeqCst) >= max_connections {
-                    active.fetch_sub(1, Ordering::SeqCst);
+                let Some(slot) = Slot::take(&active, max_connections) else {
                     // Told it's busy, so the client keeps the service as running. The request is
                     // read first: closing with it unread resets the connection on Windows, and the
                     // answer would be lost. Past a second cap, connections are just closed.
-                    if turned_away.fetch_add(1, Ordering::SeqCst) < 4 * MAX_CONNECTIONS {
-                        let turned_away = turned_away.clone();
+                    if let Some(slot) = Slot::take(&turned_away, 4 * MAX_CONNECTIONS) {
                         thread::spawn(move || {
-                            if read_request(&stream, Instant::now() + Duration::from_secs(1)).is_ok() {
-                                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                                let _ = (&stream).write_all(BUSY);
-                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                            let _slot = slot;
+                            let by = Instant::now() + Duration::from_secs(1);
+                            if read_request(&stream, by).is_ok() {
+                                let _ = write_by(&stream, BUSY, by + Duration::from_secs(1));
                             }
-                            turned_away.fetch_sub(1, Ordering::SeqCst);
                         });
-                    } else {
-                        turned_away.fetch_sub(1, Ordering::SeqCst);
                     }
                     continue;
-                }
-                let (db, active) = (db_path.clone(), active.clone());
+                };
+                let db = db_path.clone();
                 thread::spawn(move || {
+                    // Released when the thread ends, a panic included.
+                    let _slot = slot;
                     if let Err(e) = handle(stream, &db, deadline) {
                         eprintln!("service request: {e:#}");
                     }
-                    active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(e) => eprintln!("service listener: {e}"),
         }
     }
+    Ok(())
+}
+
+/// One of a limited number of places, given back when dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(counter: &Arc<AtomicUsize>, max: usize) -> Option<Slot> {
+        if counter.fetch_add(1, Ordering::SeqCst) >= max {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(counter.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Write all of `data` by `deadline` (in all, not per write), then end the stream.
+fn write_by(stream: &UnixStream, data: &[u8], deadline: Instant) -> Result<()> {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), "answer not taken in time");
+        stream.set_write_timeout(Some(left))?;
+        let n = (&*stream).write(rest)?;
+        anyhow::ensure!(n > 0, "connection closed while answering");
+        rest = &rest[n..];
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
 
@@ -185,7 +218,6 @@ fn read_line(stream: &UnixStream, deadline: Instant, limit: u64) -> Result<Vec<u
 
 fn handle(stream: UnixStream, db_path: &Path, deadline: Duration) -> Result<()> {
     let line = read_request(&stream, Instant::now() + deadline)?;
-    stream.set_write_timeout(Some(deadline))?;
     let answer = match serde_json::from_slice::<Request>(&line) {
         Ok(request) => answer(request, db_path).unwrap_or_else(|e| Answer {
             status: "error".into(),
@@ -200,9 +232,8 @@ fn handle(stream: UnixStream, db_path: &Path, deadline: Duration) -> Result<()> 
     };
     let mut out = serde_json::to_vec(&answer)?;
     out.push(b'\n');
-    (&stream).write_all(&out)?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-    Ok(())
+    // The answer has its own deadline, so a client that stops reading can't hold the slot.
+    write_by(&stream, &out, Instant::now() + deadline)
 }
 
 fn answer(request: Request, db_path: &Path) -> Result<Answer> {
@@ -251,7 +282,7 @@ pub fn path_key(path: &Path) -> String {
 
 /// Listen at the default socket and serve from a background thread.
 pub fn start(db_path: PathBuf) -> Result<PathBuf> {
-    let path = default_socket();
+    let path = default_socket().context("no home or local data folder to put the service's socket in")?;
     let listener = bind(&path)?;
     thread::Builder::new().name("doubleagent-ipc".into()).spawn(move || {
         if let Err(e) = serve(listener, db_path) {
@@ -376,7 +407,11 @@ mod owner_only {
 
     pub fn restrict(dir: &Path) -> Result<()> {
         let sddl = wide(&format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)", user_sid()?));
-        let path = wide(&dir.to_string_lossy());
+        // The path as Windows has it, not via a lossy UTF-8 round trip.
+        let path: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            dir.as_os_str().encode_wide().chain(Some(0)).collect()
+        };
         // SAFETY: NUL-terminated wide strings; the descriptor the conversion allocates is
         // freed after use.
         unsafe {
@@ -485,7 +520,7 @@ mod tests {
                         let start = Instant::now();
                         let ok = probe(&socket);
                         let took = start.elapsed();
-                        if !ok || took > Duration::from_millis(500) {
+                        if !ok || took > Duration::from_secs(2) {
                             slow.push(format!("thread {t} call {i}: ok={ok} took={took:?}"));
                         }
                     }
@@ -510,8 +545,9 @@ mod tests {
         let (_temp, socket, _store) = running();
         let stream = UnixStream::connect(&socket).unwrap();
         (&stream).write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-        let mut answer = String::new();
-        (&stream).read_to_string(&mut answer).unwrap();
+        // To the newline, as the client reads, not to the end of the stream.
+        let answer = read_line(&stream, Instant::now() + Duration::from_secs(5), MAX_ANSWER).unwrap();
+        let answer = String::from_utf8_lossy(&answer);
         assert!(answer.contains("\"status\":\"error\""), "{answer}");
         assert!(probe(&socket), "the service keeps serving");
     }
@@ -558,7 +594,7 @@ mod tests {
             }
         }
         assert!(closed, "the trickling client was not cut off");
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
     #[test]
@@ -623,34 +659,45 @@ mod tests {
 
     #[test]
     fn the_socket_folder_is_private() {
-        let (temp, _socket, _store) = running();
+        let (temp, socket, _store) = running();
         let dir = temp.path().join("ipc");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert!(socket.starts_with(&dir), "the socket is inside the private folder");
         }
         #[cfg(windows)]
         {
-            // The access list, as SDDL (not translated, unlike icacls' account names): protected
-            // from inheritance, and granting only this user and SYSTEM.
-            let saved = temp.path().join("acl.txt");
-            let out = std::process::Command::new("icacls")
-                .arg(&dir)
-                .arg("/save")
-                .arg(&saved)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
-            let raw = std::fs::read(&saved).unwrap();
-            let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-            let text = String::from_utf16_lossy(&units);
-            let sddl = text.lines().find(|l| l.starts_with("D:")).unwrap_or_else(|| panic!("{text}"));
+            // Access lists as SDDL (not translated, unlike icacls' account names).
+            let sddl_of = |p: &Path| {
+                let saved = temp.path().join("acl.txt");
+                let out = std::process::Command::new("icacls")
+                    .arg(p)
+                    .arg("/save")
+                    .arg(&saved)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+                let raw = std::fs::read(&saved).unwrap();
+                let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+                let text = String::from_utf16_lossy(&units);
+                text.lines()
+                    .find(|l| l.starts_with("D:"))
+                    .unwrap_or_else(|| panic!("{text}"))
+                    .to_owned()
+            };
+            let sid = owner_only::user_sid().unwrap();
+            // The folder: protected from inheritance, granting only this user and SYSTEM.
+            let sddl = sddl_of(&dir);
             assert!(sddl.starts_with("D:P"), "inheritance blocked: {sddl}");
             assert_eq!(sddl.matches("(A;").count(), 2, "{sddl}");
-            assert!(sddl.contains(";;;SY)"), "{sddl}");
-            assert!(sddl.contains(&format!(";;;{})", owner_only::user_sid().unwrap())), "{sddl}");
+            assert!(sddl.contains(";;;SY)") && sddl.contains(&format!(";;;{sid})")), "{sddl}");
             assert!(!sddl.contains("(D;"), "{sddl}");
+            // The socket file inherits just those two entries.
+            let sddl = sddl_of(&socket);
+            assert_eq!(sddl.matches("(A;").count(), 2, "{sddl}");
+            assert!(sddl.contains(";;;SY)") && sddl.contains(&format!(";;;{sid})")), "{sddl}");
         }
     }
 

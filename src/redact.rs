@@ -16,6 +16,12 @@ impl Redactor {
                     "private-key",
                     r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
                 ),
+                // Each string is redacted on its own, and an excerpt is one line: a key's header,
+                // its body and its footer arrive in separate strings. Redaction only: detection
+                // (`find_secret`) leaves these out, so findings don't change.
+                r("private-key-part", r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*"),
+                r("private-key-part", r"(?s).*-----END [A-Z ]*PRIVATE KEY-----"),
+                r("private-key-part", r"^\s*[A-Za-z0-9+/]{60,}={0,2}\s*$"),
                 r("aws-key", r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"),
                 r(
                     "github-token",
@@ -54,7 +60,7 @@ impl Redactor {
     /// variable references and sample JWTs (common in docs) don't count.
     pub fn find_secret(&self, line: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
         for (kind, re) in &self.rules {
-            if *kind == "jwt" {
+            if *kind == "jwt" || *kind == "private-key-part" {
                 continue;
             }
             for c in re.captures_iter(line) {
@@ -135,6 +141,19 @@ mod tests {
         assert!(!s.contains("AKIAABCDEFGHIJKLMNOP"));
         assert!(!s.contains("supersecretvalue123"));
         assert!(!s.contains("p4ss"));
+    }
+
+    #[test]
+    fn redacts_a_private_key_split_across_excerpts() {
+        let r = Redactor::new();
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        for part in ["-----BEGIN PRIVATE KEY----- MIIEvQ", body, "abc==-----END RSA PRIVATE KEY-----"] {
+            let out = r.redact(part);
+            assert!(out.starts_with("[REDACTED:private-key"), "{part} -> {out}");
+        }
+        // Detection is unchanged: a lone body line isn't reported as a written-out key.
+        assert_eq!(r.find_secret(body), None);
+        assert_eq!(r.redact("short line"), "short line");
     }
 
     #[test]

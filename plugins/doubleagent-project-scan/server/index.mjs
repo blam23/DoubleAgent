@@ -33,7 +33,8 @@ function project(scan) {
 
 function isInside(child, parent) {
   const rel = path.relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  // `..` as a whole segment: a folder named `..bin` inside `parent` is still inside.
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 // The scanner as an absolute path. On Windows a bare name passed to spawn is looked up in the
@@ -120,11 +121,14 @@ async function scanDirectory(directory) {
 
   if (timedOut) throw new Error("DoubleAgent scan exceeded the 10 minute limit");
   if (stdout.length > MAX_OUTPUT) throw new Error("DoubleAgent output exceeded the 32 MiB safety limit");
-  if (code !== 0) throw new Error(stderr.trim() || `DoubleAgent exited with code ${code}`);
+  // The scanner's own messages can name scanned paths and quote files, so they go to this
+  // server's log (stderr), not into the tool result the model reads.
+  if (stderr.trim()) process.stderr.write(`doubleagent: ${stderr.trim()}\n`);
+  if (code !== 0) throw new Error(`DoubleAgent exited with code ${code}; its messages are in the plugin's log`);
   try {
     return JSON.stringify(project(JSON.parse(stdout)), null, 2);
   } catch {
-    throw new Error(`DoubleAgent returned invalid JSON. ${stderr.trim()}`.trim());
+    throw new Error("DoubleAgent returned invalid JSON; its messages are in the plugin's log");
   }
 }
 

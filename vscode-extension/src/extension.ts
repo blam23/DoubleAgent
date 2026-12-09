@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
@@ -44,7 +45,8 @@ let tree: FindingsProvider;
 
 function isInside(child: string, parent: string): boolean {
   const rel = path.relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  // `..` as a whole segment: a folder named `..bin` inside `parent` is still inside.
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 /**
@@ -53,15 +55,28 @@ function isInside(child: string, parent: string): boolean {
  * point into whatever folder is open, so a workspace could supply its own server.
  */
 function onPath(exe: string): string | undefined {
-  const workspaces = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  const real = (p: string): string => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  // A workspace that holds the home folder (`~` opened as a folder) is where servers are
+  // installed (~/.cargo/bin), so it doesn't rule them out; any other workspace does.
+  const home = real(os.homedir());
+  const workspaces = (vscode.workspace.workspaceFolders ?? []).map((f) => real(f.uri.fsPath)).filter((w) => !isInside(home, w));
   for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
     // Windows allows quoted entries ("C:\Program Files\x").
     const dir = entry.trim().replace(/^"(.*)"$/, '$1');
     if (!dir || !path.isAbsolute(dir)) continue;
     const candidate = path.join(dir, exe);
-    if (workspaces.some((w) => isInside(candidate, w))) continue;
     try {
-      if (fs.statSync(candidate).isFile()) return candidate;
+      if (!fs.statSync(candidate).isFile()) continue;
+      // Resolved, so a link elsewhere on PATH can't point into a workspace.
+      const resolved = real(candidate);
+      if (workspaces.some((w) => isInside(resolved, w))) continue;
+      return resolved;
     } catch {
       // not in this folder
     }

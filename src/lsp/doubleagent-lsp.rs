@@ -454,11 +454,11 @@ impl<'a> Server<'a> {
     /// Ask the service only about the files shown here; an unchanged answer has no body.
     fn poll_service(&mut self) {
         let socket = service::default_socket();
-        let up = service::probe(&socket);
+        let up = socket.as_deref().is_some_and(service::probe);
         let paths: Vec<PathBuf> = self.reports.values().map(|(r, _)| r.path.clone()).collect();
-        if up && !paths.is_empty() {
+        if let (true, false, Some(socket)) = (up, paths.is_empty(), socket.as_deref()) {
             let asked: HashSet<String> = paths.iter().map(|p| path_key(p)).collect();
-            let reports = match service::lookup_reports(&socket, &paths, self.service_etag.as_deref()) {
+            let reports = match service::lookup_reports(socket, &paths, self.service_etag.as_deref()) {
                 Ok(Lookup::Unchanged) => None,
                 Ok(Lookup::Reports { reports, etag }) => {
                     self.service_etag = etag;

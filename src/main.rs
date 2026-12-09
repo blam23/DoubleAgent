@@ -3,7 +3,7 @@
 use anyhow::{bail, Context as _, Result};
 use clap::{Parser, Subcommand};
 use doubleagent::{
-    analyzer, atlas, baseline, config, engine, gitdiff, inspect, model, output, policy, scanner, score, service, store, tui, watch,
+    analyzer, atlas, baseline, config, engine, gitdiff, inspect, model, output, policy, scanner, score, service, store, text, tui, watch,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -486,7 +486,7 @@ fn run_inspect(dir: &Path, project_only: bool, engine: &Engine, matcher: &Matche
             }
         }
         for s in &outcome.skipped {
-            println!("  skipped  {} ({})", s.path.display(), s.reason);
+            println!("  skipped  {} ({})", text::shown(&s.path), text::one_line(&s.reason));
         }
         if hushed > 0 {
             println!("  ({hushed} more below medium)");
@@ -845,7 +845,7 @@ fn run() -> Result<i32> {
             }
             if verbose {
                 for s in &outcome.skipped {
-                    eprintln!("skipped: {} ({})", s.path.display(), s.reason);
+                    eprintln!("skipped: {} ({})", text::shown(&s.path), text::one_line(&s.reason));
                 }
             }
             let summary = output::summarize(&outcome.reports, outcome.skipped.len());
@@ -968,8 +968,11 @@ fn run() -> Result<i32> {
         }
         Cmd::Daemon { paths, no_actions } => {
             let roots = resolve_roots(paths, &cfg)?;
-            let socket = service::start(db_path.clone())?;
-            eprintln!("Read-only local service listening at {}", socket.display());
+            // The service is for editors; monitoring goes on without it.
+            match service::start(db_path.clone()) {
+                Ok(socket) => eprintln!("Read-only local service listening at {}", socket.display()),
+                Err(e) => eprintln!("warning: local service not started, monitoring anyway: {e:#}"),
+            }
             let opts = RunOptions {
                 apply_actions: !no_actions,
                 skip_unchanged: true,
@@ -1125,7 +1128,7 @@ fn run() -> Result<i32> {
             match cmd {
                 AuditCmd::Show { limit } => {
                     for (id, ts, action, detail) in store.audit_entries(limit)? {
-                        println!("{id:>6} {ts} {action:<12} {detail}");
+                        println!("{id:>6} {ts} {action:<12} {}", text::one_line(&detail));
                     }
                 }
                 AuditCmd::Verify => {

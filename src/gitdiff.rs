@@ -394,6 +394,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hook_that_is_a_symlink_is_not_written_through() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let dir = tmp.path().join("hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let elsewhere = tmp.path().join("elsewhere.sh");
+        std::fs::write(&elsewhere, "#!/bin/sh\necho mine\n").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&elsewhere, dir.join("pre-commit"));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&elsewhere, dir.join("pre-commit"));
+        if let Err(e) = made {
+            eprintln!("can't create symlinks here ({e}); skipping");
+            return;
+        }
+        // pre-commit is a link to a file that isn't ours: we write next to it, never through it.
+        let _ = install_hooks(&dir, Path::new("/opt/doubleagent"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "#!/bin/sh\necho mine\n");
+        assert!(write_hook(&dir.join("pre-commit"), "x")
+            .unwrap_err()
+            .to_string()
+            .contains("symlink"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "#!/bin/sh\necho mine\n");
+    }
+
+    #[test]
     fn hooks_never_clobber() {
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let dir = tmp.path().join("hooks");

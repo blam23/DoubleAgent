@@ -222,7 +222,7 @@ fn reserve(dir: &Path, stem: &str) -> Result<PathBuf> {
         } else {
             dir.join(format!("{stem}-{n}.quarantined"))
         };
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+        match crate::config::private_file().write(true).create_new(true).open(&dest) {
             Ok(_) => return Ok(dest),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
@@ -262,24 +262,70 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         return Err(e);
     }
     // The move goes by path, so a folder swapped for a link since the hash could have moved
-    // another file. Check what arrived, and put it back if it isn't what was rated. (A moved
+    // another file. Check what arrived. Something else is kept here and recorded under its
+    // own hash, not copied back: it may be a file from elsewhere the swap pointed at. (A moved
     // link may no longer resolve, so links are taken as they are.)
-    if !is_link && sha256_file(&dest, &cfg.scan).ok().as_deref() != Some(expected_sha) {
-        let back = place_new(&dest, path);
-        bail!(
-            "file changed while being quarantined; {}",
-            if back.is_ok() {
-                "put back"
-            } else {
-                "left in the quarantine folder"
-            }
-        );
-    }
-    let meta = serde_json::json!({"original_path": path, "sha256": expected_sha, "quarantined_at": crate::store::now(), "manual": manual});
-    let _ = std::fs::write(dest.with_extension("json"), serde_json::to_string_pretty(&meta)?);
-    let id = store.add_quarantine(path, &dest, expected_sha, manual, Some(report))?;
+    let arrived = if is_link { None } else { sha256_file(&dest, &cfg.scan).ok() };
+    let changed = arrived.as_deref().is_some_and(|h| h != expected_sha);
+    let sha = if changed {
+        arrived.as_deref().unwrap_or(expected_sha)
+    } else {
+        expected_sha
+    };
+    let meta = serde_json::json!({"original_path": path, "sha256": sha, "quarantined_at": crate::store::now(), "manual": manual});
+    let _ = write_private(&dest.with_extension("json"), serde_json::to_string_pretty(&meta)?.as_bytes());
+    let id = store.add_quarantine(path, &dest, sha, manual, Some(report))?;
     store.audit("quarantine", &format!("#{id} {} -> {}", path.display(), dest.display()))?;
+    if changed {
+        store.audit(
+            "quarantine",
+            &format!("#{id} held content other than what was rated; kept for review"),
+        )?;
+        bail!("file changed while being quarantined; what was moved is kept as #{id} for review");
+    }
     Ok((id, dest))
+}
+
+/// Put a quarantined link back as the same link. Creating a link fails if anything is at
+/// `orig`, so nothing that appeared there since the check is replaced. Where Windows won't let
+/// this user create links (no Developer Mode), the link is moved back instead, after checking
+/// the path is still free.
+fn restore_link(stored: &Path, orig: &Path) -> Result<()> {
+    let to = std::fs::read_link(stored).with_context(|| format!("reading the link {}", stored.display()))?;
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&to, orig);
+    #[cfg(windows)]
+    let made = {
+        use std::os::windows::fs::FileTypeExt;
+        let is_dir = std::fs::symlink_metadata(stored).is_ok_and(|m| m.file_type().is_symlink_dir());
+        if is_dir {
+            std::os::windows::fs::symlink_dir(&to, orig)
+        } else {
+            std::os::windows::fs::symlink_file(&to, orig)
+        }
+    };
+    match made {
+        Ok(()) => std::fs::remove_file(stored).with_context(|| format!("removing {}", stored.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("{} already exists; move it aside first", orig.display()),
+        Err(_) => {
+            if std::fs::symlink_metadata(orig).is_ok() {
+                bail!("{} already exists; move it aside first", orig.display());
+            }
+            std::fs::rename(stored, orig).with_context(|| format!("moving the link back to {}", orig.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write a new file readable by this user only (0600 on Unix).
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    crate::config::private_file()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?
+        .write_all(data)
 }
 
 pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
@@ -307,7 +353,7 @@ pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
         std::fs::create_dir_all(p)?;
     }
     if is_link {
-        std::fs::rename(stored, &orig).with_context(|| format!("moving the link back to {}", orig.display()))?;
+        restore_link(stored, &orig)?;
     } else {
         place_new(stored, &orig)?;
     }

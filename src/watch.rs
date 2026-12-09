@@ -322,7 +322,7 @@ fn apply(engine: &Engine, batch: Batch, on_outcome: &mut impl FnMut(&Outcome, &s
 fn removed(engine: &Engine, path: &str) -> Result<()> {
     engine.store.mark_missing(path)?;
     engine.store.audit("removed", path)?;
-    eprintln!("removed: {path}");
+    eprintln!("removed: {}", crate::text::one_line(path));
     Ok(())
 }
 

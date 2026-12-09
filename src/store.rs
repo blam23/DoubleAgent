@@ -591,7 +591,13 @@ impl Store {
         };
         let result = append();
         if own {
-            self.conn.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+            if result.is_ok() {
+                self.conn.execute_batch("COMMIT")?;
+            } else {
+                // SQLite may have rolled back already (disk full, I/O error); the append's own
+                // error is the one worth reporting.
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
         }
         result
     }
@@ -678,6 +684,44 @@ mod tests {
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let store = Store::open(&tmp.path().join("state.db")).unwrap();
         (tmp, store)
+    }
+
+    #[test]
+    fn concurrent_writers_keep_the_audit_chain_whole() {
+        let (tmp, store) = temp_store();
+        store.audit("start", "x").unwrap();
+        let db = tmp.path().join("state.db");
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&db).unwrap();
+                    for i in 0..25 {
+                        store.audit("test", &format!("writer {w} entry {i}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(store.audit_verify().unwrap(), 101);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_and_its_folder_are_private_and_existing_folders_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let existing = tmp.path().join("mine");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = existing.join("new").join("state.db");
+        Store::open(&db).unwrap();
+        assert_eq!(mode(&db), 0o600);
+        assert_eq!(mode(db.parent().unwrap()), 0o700);
+        assert_eq!(mode(&existing), 0o755, "a folder that was already there keeps its mode");
     }
 
     #[test]

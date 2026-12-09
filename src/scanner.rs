@@ -482,6 +482,9 @@ pub struct FileData {
     pub file_id: String,
     pub symlink_target: Option<PathBuf>,
     pub world_writable: bool,
+    /// Its lines may be quoted in reports. False for a symlink whose target isn't known to be
+    /// an instruction file: it is still analyzed, but findings carry no excerpt.
+    pub quotable: bool,
 }
 
 pub enum ReadOutcome {
@@ -547,6 +550,8 @@ pub fn buffer_file_data(path: &Path, text: &str, cfg: &ScanConfig) -> FileData {
         file_id,
         symlink_target,
         world_writable,
+        // The editor's own buffer: quoting it shows the user what they are looking at.
+        quotable: true,
     }
 }
 
@@ -636,9 +641,12 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
         } else {
             return Ok(ReadOutcome::Skip("dangling symlink".into()));
         }
+    } else if !lmeta.is_file() {
+        // Before the open: opening a named pipe or device would block.
+        return Ok(ReadOutcome::Skip("not a regular file".into()));
     }
     // Decided before the open, and checked against what the open reached (below).
-    let readable_target = if is_symlink { symlink_readable(path, cfg) } else { None };
+    let quotable_target = if is_symlink { symlink_quotable(path, cfg) } else { None };
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => return Ok(ReadOutcome::Skip(format!("open failed: {e}"))),
@@ -649,14 +657,12 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     }
     let capacity = meta.len().min(cfg.max_file_size) as usize;
     let (bytes, sha256, truncated) = read_hashed(&file, cfg.max_file_size, hash_limit(cfg), capacity)?;
-    let (mut text, transcoded) = decode_text(&bytes);
-    let same_file = |t: &Path| std::fs::metadata(t).is_ok_and(|m| m.len() == meta.len() && file_identity(&m).0 == file_identity(&meta).0);
-    if is_symlink && !readable_target.as_deref().is_some_and(same_file) {
-        // Hashed and reported (as a symlink, with its target), but its text is neither
-        // analyzed nor quoted: a link can point anywhere on this machine, at credentials
-        // or config whose lines would otherwise end up in excerpts, SARIF and webhooks.
-        text = String::new();
-    }
+    let (text, transcoded) = decode_text(&bytes);
+    // A symlink's target is always analyzed (an agent follows the link and loads it), but its
+    // lines are quoted only when the target is known to be an instruction file: a link can
+    // point anywhere on this machine, at credentials whose lines would otherwise end up in
+    // excerpts, SARIF and webhooks.
+    let quotable = !is_symlink || quotable_target.as_deref().is_some_and(|t| same_file(&file, t));
     let mtime = meta
         .modified()
         .ok()
@@ -675,24 +681,56 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
         file_id,
         symlink_target,
         world_writable,
+        quotable,
     }))
 }
 
-/// The target of a symlinked candidate, if it may be analyzed: when the target is itself
-/// named like an instruction file (dotfile setups link `~/.claude/CLAUDE.md` to a checkout
-/// elsewhere), or when the link is committed to a repository and points inside it (outside
-/// `.git`). The link must be tracked, not just below some `.git`: a home folder kept in git
-/// would otherwise vouch for a link in an unpacked download pointing at `~/.git-credentials`.
-fn symlink_readable(link: &Path, cfg: &ScanConfig) -> Option<PathBuf> {
-    let target = std::fs::canonicalize(link).ok()?;
-    let named_like_one = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .is_some_and(|n| cfg.filenames.iter().any(|f| f.to_lowercase() == n));
-    (named_like_one || committed_link_into_repo(link, &target)).then_some(target)
+/// Do `file` (an open handle) and the file at `target` name the same file? By device and
+/// inode on Unix, by volume serial number and file index on Windows.
+#[cfg(unix)]
+fn same_file(file: &std::fs::File, target: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(target)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+#[cfg(windows)]
+fn same_file(file: &std::fs::File, target: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    fn key(f: &std::fs::File) -> Option<(u32, u32, u32)> {
+        // SAFETY: a valid open handle and an out-parameter of the right type.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) };
+        (ok != 0).then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    }
+    let Ok(other) = std::fs::File::open(target) else {
+        return false;
+    };
+    key(file).is_some_and(|k| key(&other) == Some(k))
+}
+#[cfg(not(any(unix, windows)))]
+fn same_file(_file: &std::fs::File, _target: &Path) -> bool {
+    false
 }
 
-fn committed_link_into_repo(link: &Path, target: &Path) -> bool {
+/// The target of a symlinked candidate, if its lines may be quoted: when the link is in its
+/// repository's index and points inside that repository (outside `.git`), or when the target
+/// is a Markdown file of the link's own name (dotfile setups link `~/.claude/CLAUDE.md` to a
+/// checkout elsewhere). Only Markdown: `.env`, `.claude.json` and `package.json` are
+/// candidates too, and a link of that name can point at secrets. The link must be indexed,
+/// not just below some `.git`: a home folder kept in git would otherwise vouch for a link in
+/// an unpacked download pointing at `~/.git-credentials`.
+fn symlink_quotable(link: &Path, cfg: &ScanConfig) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(link).ok()?;
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let same_markdown_name =
+        lower(&target).is_some_and(|n| (n.ends_with(".md") || n.ends_with(".mdc")) && lower(link).as_deref() == Some(n.as_str()));
+    (same_markdown_name || (cfg.use_git && indexed_link_into_repo(link, &target))).then_some(target)
+}
+
+fn indexed_link_into_repo(link: &Path, target: &Path) -> bool {
     let Some(root) = link.parent().and_then(crate::gitdiff::repo_root) else {
         return false;
     };
@@ -918,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn symlinks_are_read_only_into_their_own_repo_or_to_instruction_files() {
+    fn symlinks_are_always_read_but_quoted_only_into_their_repo_or_to_their_own_name() {
         if !crate::gitdiff::available() {
             eprintln!("git not on PATH; skipping");
             return;
@@ -929,7 +967,8 @@ mod tests {
         std::fs::create_dir_all(home.join("downloads").join("x")).unwrap();
         git(&home, &["init", "-q"]);
         std::fs::write(home.join(".git-credentials"), "secret-token-value\n").unwrap();
-        // A project with committed links.
+        std::fs::write(home.join(".env"), "API_KEY=secret-token-value\n").unwrap();
+        // A project with links in its index.
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join("docs")).unwrap();
         std::fs::create_dir_all(repo.join("notes")).unwrap();
@@ -940,41 +979,79 @@ mod tests {
         let elsewhere = tmp.path().join("dotfiles");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("CLAUDE.md"), "Be brief.\n").unwrap();
+        std::fs::write(elsewhere.join("AGENTS.md"), "Be kind.\n").unwrap();
 
-        // (target, link, commit the link?, text expected)
+        // (target, link, add the link to the index?, may its lines be quoted?)
         let cases = [
             (
                 home.join(".git-credentials"),
                 home.join("downloads").join("x").join("AGENTS.md"),
                 false,
-                "",
-            ),
-            (outside.clone(), repo.join("AGENTS.md"), true, ""),
-            (repo.join(".git").join("config"), repo.join("docs").join("AGENTS.md"), true, ""),
-            (repo.join("docs").join("guide.md"), repo.join("CLAUDE.md"), true, "Use tabs.\n"),
-            (repo.join("docs").join("guide.md"), repo.join("notes").join("AGENTS.md"), false, ""),
-            (
-                elsewhere.join("CLAUDE.md"),
-                repo.join("docs").join("CLAUDE.md"),
                 false,
-                "Be brief.\n",
             ),
+            (home.join(".env"), home.join("downloads").join("x").join("CLAUDE.md"), false, false),
+            // Same name, but `.env` isn't Markdown: a link of a candidate's name can point at secrets.
+            (home.join(".env"), repo.join("notes").join(".env"), false, false),
+            (outside.clone(), repo.join("AGENTS.md"), true, false),
+            (repo.join(".git").join("config"), repo.join("docs").join("AGENTS.md"), true, false),
+            (repo.join("docs").join("guide.md"), repo.join("CLAUDE.md"), true, true),
+            (
+                repo.join("docs").join("guide.md"),
+                repo.join("notes").join("AGENTS.md"),
+                false,
+                false,
+            ),
+            (elsewhere.join("CLAUDE.md"), repo.join("docs").join("CLAUDE.md"), false, true),
+            (elsewhere.join("AGENTS.md"), repo.join("notes").join("CLAUDE.md"), false, false),
         ];
         let cfg = ScanConfig::default();
-        for (target, link, commit, want) in cases {
+        for (target, link, index, quotable) in cases {
             if let Err(e) = file_link(&target, &link) {
                 eprintln!("can't create symlinks here ({e}); skipping");
                 return;
             }
-            if commit {
+            if index {
                 git(&repo, &["add", "--", link.strip_prefix(&repo).unwrap().to_str().unwrap()]);
             }
             let ReadOutcome::Read(fd) = read_candidate(&link, &cfg).unwrap() else {
                 panic!("{} not read", link.display());
             };
-            assert_eq!(fd.text, want, "{}", link.display());
+            assert_eq!(
+                fd.text,
+                std::fs::read_to_string(&target).unwrap(),
+                "always analyzed: {}",
+                link.display()
+            );
+            assert_eq!(fd.quotable, quotable, "{}", link.display());
             assert!(fd.symlink_target.is_some());
-            assert_eq!(fd.sha256, sha256_file(&target, &cfg).unwrap(), "the hash still covers the target");
+            assert_eq!(fd.sha256, sha256_file(&target, &cfg).unwrap());
+        }
+        // Without git, nothing vouches for a link into its repository.
+        let no_git = ScanConfig {
+            use_git: false,
+            ..ScanConfig::default()
+        };
+        let ReadOutcome::Read(fd) = read_candidate(&repo.join("CLAUDE.md"), &no_git).unwrap() else {
+            panic!("not read");
+        };
+        assert!(!fd.quotable);
+    }
+
+    #[test]
+    fn a_named_pipe_candidate_is_skipped_not_opened() {
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+            let fifo = tmp.path().join("AGENTS.md");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("mkfifo unavailable; skipping");
+                return;
+            }
+            assert!(matches!(
+                read_candidate(&fifo, &ScanConfig::default()).unwrap(),
+                ReadOutcome::Skip(_)
+            ));
         }
     }
 }

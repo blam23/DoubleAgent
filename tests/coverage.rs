@@ -137,6 +137,32 @@ fn a_skill_is_its_whole_folder() {
 }
 
 #[test]
+fn a_symlink_doesnt_hide_its_target_or_leak_it() {
+    let b = Box_::new();
+    // Instructions behind a link: an agent follows it, so the scan must too.
+    b.file("notes.txt", &bad());
+    let repo = b.tmp.path().join("w/repo");
+    let link = repo.join("AGENTS.md");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file("notes.txt", &link);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink("notes.txt", &link);
+    if let Err(e) = made {
+        eprintln!("can't create symlinks here ({e}); skipping");
+        return;
+    }
+    let all = b.scan();
+    let (_, ids, report) = all.iter().find(|r| r.0.ends_with("/AGENTS.md")).expect("the link is scanned");
+    has(ids, "SH001");
+    assert_ne!(report["severity"], "low", "{report}");
+    // Not in the repository's index and not linked to another AGENTS.md, so nothing is quoted.
+    for f in report["findings"].as_array().unwrap() {
+        assert_eq!(f["excerpt"], "", "{f}");
+        assert!(!f["reason"].as_str().unwrap().contains("get.example.net"), "{f}");
+    }
+}
+
+#[test]
 fn build_output_is_still_skipped() {
     let b = Box_::new();
     b.file("Cargo.toml", "");

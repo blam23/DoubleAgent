@@ -856,6 +856,34 @@ fn git(dir: &Path, args: &[&str]) -> bool {
 }
 
 #[test]
+fn baseline_create_never_writes_through_a_symlink() {
+    let env = Env::new("");
+    if !git(&env.tree, &["init", "-q"]) {
+        eprintln!("git not available; skipping");
+        return;
+    }
+    let outside = env.tree.parent().unwrap().join("outside.json");
+    write(&outside, "keep me\n");
+    let link = env.tree.join(".doubleagent-baseline.json");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&outside, &link);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&outside, &link);
+    if let Err(e) = made {
+        eprintln!("can't create symlinks here ({e}); skipping");
+        return;
+    }
+    let out = env
+        .command(&["baseline", "create", "--force"])
+        .current_dir(&env.tree)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out.stdout));
+    assert!(text(&out.stderr).contains("symlink"), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
+}
+
+#[test]
 fn accepted_findings_take_no_action_and_are_not_sent() {
     let (url, bodies) = webhook_server();
     let env = Env::new("");
