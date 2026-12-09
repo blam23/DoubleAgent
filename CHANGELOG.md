@@ -11,6 +11,11 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 ### Added
 - Local service: `POST /api/reports/lookup` with `{"paths": [...]}` returns the latest verdicts for just those files (matched ignoring `\`/`/` and, on Windows, case), with an `ETag`; sending it back as `If-None-Match` gets `304 Not Modified` when nothing changed. `GET /api/reports` is unchanged. A new extension talking to an older desktop app or daemon falls back to it.
 
+### Dependencies
+- `tray-icon` 0.26.1 → 0.28.0 (desktop app), which moves `glib` 0.18.5 → 0.22.11 and fixes [GHSA-wrw7-89jp-8q8g](https://github.com/advisories/GHSA-wrw7-89jp-8q8g). `glib` is only built on Linux and BSD, for the tray icon.
+- VS Code extension packaging: `minimatch` under `@vscode/vsce` is overridden to `^11.0.8` ([GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)), and `@azure/msal-node` 6.0.1 → 7.2.4 (through `@azure/identity` 4.14.0 → 4.14.1). Both are build tools only and not part of the published extension; the `minimatch` 5.x the extension ships (through `vscode-languageclient`) is unchanged.
+- `cookie` 0.18.2 → 0.18.3 in `Cargo.lock`. It is an optional dependency of `ureq` that DoubleAgent doesn't enable, so no binary changes.
+
 ### Upgrading
 - Findings and scores don't change, but the analyzer's fingerprint does, so every file is rated again once after updating, with no "changed" points.
 
