@@ -29,12 +29,16 @@ pub struct FileRow {
     pub last_severity: Option<String>,
     /// Fingerprint of the baseline entries applied when it was last rated ("" for none).
     pub baseline_key: String,
+    /// The scanner that made the verdict (`Engine::ruleset`); "" before this was recorded.
+    pub ruleset: String,
+    /// The rating rose only because the scanner changed, and the user hasn't decided yet.
+    pub held: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AllowRule {
     pub id: i64,
-    pub kind: String, // path | remote | pin
+    pub kind: String, // path | remote | pin | repo
     pub pattern: String,
     pub sha256: Option<String>,
     pub note: Option<String>,
@@ -130,11 +134,15 @@ impl Store {
              CREATE TABLE IF NOT EXISTS file_references(
                path TEXT NOT NULL, target TEXT NOT NULL, size INTEGER, mtime INTEGER, file_id TEXT, sha256 TEXT,
                PRIMARY KEY(path, target));
-             CREATE INDEX IF NOT EXISTS file_references_target ON file_references(target);",
+             CREATE INDEX IF NOT EXISTS file_references_target ON file_references(target);
+             CREATE TABLE IF NOT EXISTS config_entries(path TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(path, name));",
         )?;
         add_column(&tx, "files", "effective_sha256", "TEXT")?;
         add_column(&tx, "files", "agent_relevant", "INTEGER DEFAULT 1")?;
         add_column(&tx, "files", "baseline_key", "TEXT")?;
+        add_column(&tx, "files", "ruleset", "TEXT")?;
+        add_column(&tx, "files", "held", "INTEGER DEFAULT 0")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);")?;
         // Databases created before manual / report existed.
         add_column(&tx, "quarantine", "manual", "INTEGER DEFAULT 0")?;
         add_column(&tx, "quarantine", "report", "TEXT")?;
@@ -147,7 +155,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,effective_sha256,baseline_key FROM files WHERE path=?1",
+                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,effective_sha256,baseline_key,ruleset,held FROM files WHERE path=?1",
                 params![key(path)],
                 |r| {
                     let sha256 = r.get::<_, Option<String>>(4)?.unwrap_or_default();
@@ -162,6 +170,8 @@ impl Store {
                         last_seen: r.get(6)?,
                         last_severity: r.get(7)?,
                         baseline_key: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                        ruleset: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                        held: r.get::<_, Option<bool>>(11)?.unwrap_or_default(),
                     })
                 },
             )
@@ -187,6 +197,12 @@ impl Store {
     }
 
     pub fn record_report(&self, r: &Report, file_id: &str, mtime: i64) -> Result<()> {
+        self.record_rating(r, file_id, mtime, false)
+    }
+
+    /// `same_content`: the effective hash differs only because the scanner now reads more
+    /// files, so this isn't a revision of the file.
+    pub fn record_rating(&self, r: &Report, file_id: &str, mtime: i64, same_content: bool) -> Result<()> {
         let ts = &r.scanned_at;
         let p = key(&r.path);
         let previous_hash: Option<String> = self
@@ -198,7 +214,7 @@ impl Store {
             )
             .optional()?
             .flatten();
-        if previous_hash.as_deref() != Some(r.effective()) {
+        if !same_content && previous_hash.as_deref() != Some(r.effective()) {
             self.conn.execute(
                 "INSERT INTO content_revisions(path,sha256,ts) VALUES(?1,?2,?3)",
                 params![p, r.effective(), ts],
@@ -251,6 +267,43 @@ impl Store {
         Ok(())
     }
 
+    /// Remember which scanner rated the file, and whether its rating awaits the user.
+    pub fn set_ruleset(&self, path: &Path, ruleset: &str, held: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE files SET ruleset=?2, held=?3 WHERE path=?1",
+            params![key(path), ruleset, held],
+        )?;
+        Ok(())
+    }
+
+    /// When this database first met the scanner `ruleset`, if an older one had rated files in
+    /// it before. None for a new database.
+    pub fn updated_at(&self, ruleset: &str) -> Result<Option<String>> {
+        let get = |k: &str| -> Result<Option<String>> {
+            Ok(self
+                .conn
+                .query_row("SELECT value FROM meta WHERE key=?1", params![k], |r| r.get(0))
+                .optional()?)
+        };
+        if get("ruleset")?.as_deref() == Some(ruleset) {
+            return Ok(get("ruleset_since")?.filter(|s| !s.is_empty()));
+        }
+        let used: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM files)", [], |r| r.get(0))?;
+        let since = if used { now() } else { String::new() };
+        for (k, v) in [("ruleset", ruleset), ("ruleset_since", since.as_str())] {
+            self.conn
+                .execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)", params![k, v])?;
+        }
+        Ok(Some(since).filter(|s| !s.is_empty()))
+    }
+
+    /// The user allowed a file that was waiting for review: pin it as it is now, and have the
+    /// next scan rate it again.
+    pub fn allow_reviewed(&self, r: &Report) -> Result<()> {
+        self.add_allow("pin", &key(&r.path), Some(r.effective()), Some("allowed after an update"))?;
+        self.set_ruleset(&r.path, "", false)
+    }
+
     /// Remember which baseline entries the file's stored verdict was rated with.
     pub fn set_baseline_key(&self, path: &Path, baseline_key: &str) -> Result<()> {
         self.conn
@@ -287,6 +340,34 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Remember the MCP servers and hooks (or MCP tools) defined under `source`, as hashes.
+    pub fn set_entries(&self, source: &str, entries: &[(String, String)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM config_entries WHERE path=?1", params![source])?;
+        for (name, hash) in entries {
+            tx.execute(
+                "INSERT OR REPLACE INTO config_entries(path,name,hash) VALUES(?1,?2,?3)",
+                params![source, name, hash],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Entries defined under `source` that are new or different since it was last recorded.
+    /// Empty the first time.
+    pub fn changed_entries(&self, source: &str, entries: &[(String, String)]) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT name,hash FROM config_entries WHERE path=?1")?;
+        let before = st
+            .query_map(params![source], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
+        if before.is_empty() {
+            return Ok(vec![]);
+        }
+        let changed = entries.iter().filter(|(n, h)| before.get(n) != Some(h));
+        Ok(changed.map(|(n, _)| n.clone()).collect())
     }
 
     /// The files `path` imported or ran when it was last scanned.
@@ -367,9 +448,9 @@ impl Store {
 
     // ---------- allow rules ----------
     pub fn add_allow(&self, kind: &str, pattern: &str, sha256: Option<&str>, note: Option<&str>) -> Result<i64> {
-        if kind == "pin" {
+        if matches!(kind, "pin" | "repo") {
             self.conn
-                .execute("DELETE FROM allow_rules WHERE kind='pin' AND pattern=?1", params![pattern])?;
+                .execute("DELETE FROM allow_rules WHERE kind=?1 AND pattern=?2", params![kind, pattern])?;
         }
         self.conn.execute(
             "INSERT INTO allow_rules(kind,pattern,sha256,note,created) VALUES(?1,?2,?3,?4,?5)",

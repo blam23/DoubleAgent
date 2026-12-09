@@ -41,7 +41,8 @@ pub fn apply(report: &mut Report, cfg: &Config, store: &Store, fresh: bool) -> V
             Err(e) => done.push(format!("hook failed: {e}")),
         }
     }
-    if cfg.policy.quarantine_at.map(|t| sev >= t).unwrap_or(false) {
+    // New rules don't move files that were already here; the user decides.
+    if !report.needs_review && cfg.policy.quarantine_at.map(|t| sev >= t).unwrap_or(false) {
         match quarantine(&report.path, &report.sha256, cfg, store, report, false) {
             Ok((id, dest)) => {
                 done.push(format!(
@@ -293,6 +294,8 @@ mod tests {
             changed_since_last_scan: true,
             actions: vec![],
             rule_pack_hash: None,
+            accepted: 0,
+            needs_review: false,
         }
     }
 

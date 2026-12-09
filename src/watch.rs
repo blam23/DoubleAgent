@@ -104,9 +104,6 @@ impl Batcher {
         );
         let mut kept = false;
         for p in &ev.paths {
-            if matcher.is_excluded(p) {
-                continue;
-            }
             if let Some(parents) = self.referenced.get(&ref_key(p)) {
                 // An imported or executed file changed: re-scan what references it.
                 self.batch.files.extend(parents.iter().cloned());
@@ -114,6 +111,9 @@ impl Batcher {
                 if !matcher.is_candidate(p) {
                     continue;
                 }
+            }
+            if matcher.is_excluded(p) {
+                continue;
             }
             let set = if matcher.is_candidate(p) {
                 &mut self.batch.files

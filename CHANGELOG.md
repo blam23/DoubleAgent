@@ -2,9 +2,59 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.1.0
 
-Almost everything here is purely GUI: it only affects the desktop app (`doubleagent-gui`). The exception is the negation fix under **Fixed (analyzer)**, which changes analyzer findings everywhere (CLI, monitor, language server and desktop app).
+Two pieces of work: a new look for the desktop app (the sections marked "desktop app only"), and wider detection, which changes findings everywhere (CLI, monitor, language server and desktop app).
+
+### Security
+- **Scanning a crafted repository could run a command.** In a partial clone with missing objects, DoubleAgent's read-only git lookups made git fetch them, which runs the repository's own `core.sshCommand`. This affects 1.0.1 and earlier. Git is now refused every network protocol during a scan.
+- On Windows, network paths (`\\server\share`) named in a scanned file or reached through a symlink are no longer opened, since that can send your login hash to the server. References to them raise `IMP001`.
+
+### Upgrading
+- **A repository's own baseline counts only once you trust the repository.** A hostile clone could commit a `.doubleagent-baseline.json` that accepted all its own findings. Run `doubleagent allow repo` in each repository whose baseline you use, or press **Trust repository** in the desktop app. `baseline create | update` does it for you. In CI, pass `scan --trust-repos` (only for your own code); `scan --diff` needs no change.
+- **Findings in committed scripts and imports count half only in trusted repositories.** Elsewhere they now count in full, so expect higher scores until you trust your own repositories.
+- **Updates no longer make old files look changed.** Each verdict records which scanner made it. After an update (or a change to your rule settings) every file is rated again once, with no "changed" or "new findings" points and one notification instead of one per file. No hooks or webhooks run for those files.
+- **Quarantine is on hold for files that rate higher only because of an update.** They are listed under **Needs review after update** in the desktop app and by `doubleagent report --needs-review` until you quarantine them, pin them or they change. For 24 hours after an update this also covers files that were already on disk but not scanned before.
+- A pin carries over an update when the new scanner finds nothing more in the file; otherwise you are asked to pin it again.
+
+### Added
+- `doubleagent allow repo`: trust a repository on this machine. A different repository cloned to the same folder later doesn't inherit it.
+- `doubleagent inspect [dir]`: everything an agent started there would load, attack chains split across files, and MCP servers that together can leak private data.
+- `doubleagent launch -- <command>`: checks the current project first and doesn't start the command at or above `--block-at` (default high).
+- `doubleagent mcp-tools <file>`: rates the tools in a saved MCP `tools/list` reply and shows which changed since the last one. It never connects to a server.
+- **Skills are scanned as whole folders.** Scripts and documents are analyzed even if `SKILL.md` never mentions them. Bytecode, programs, Office files, archives and links out of the folder raise **`SK001`**.
+- MCP servers and hooks that are added or change after the first scan raise **`PROV022`**. New findings that arrive with a different commit author raise **`PROV023`**.
+- `analyzer.blocked_packages`: package names to flag wherever a command installs or runs them.
+- `scan.archives` also opens `.skill`, `.vsix`, `.whl`, `.mcpb`, `.dxt`, `.nupkg`, `.tgz` and `.tar.gz`, and analyzes scripts inside. Locked and damaged entries are listed with `--verbose`.
+- User rules can cite any ATLAS 2026.11 technique (before, only 24).
+- Report JSON: new `accepted` (findings a baseline left out), `needs_review` and `context.repo_trusted`, left out when zero or false.
+
+### More files
+- `~/.claude.json` is now really scanned; before, no default pattern found it.
+- Codex hooks, rules, agents and managed config; Cursor worktree, environment, permission and sandbox files; Copilot settings, hooks and policies; Claude Code marketplaces, monitors, LSP config, workflows, output styles, agent memory and managed settings; OpenCode's plural folders and plugins; and files for Crush, OpenHands, Augment, Factory, Antigravity, Devin, Qwen, Cline, Roo, Kilo, Kiro, Amazon Q, Junie, Amp, Aider, Goose, Hermes, OpenClaw, Warp, Replit and Trae.
+- Ordinary files, only when they matter to an agent: `.env` and `.envrc` (a few loader, API and registry settings; values are never shown), `package.json` install scripts, `devcontainer.json`, git hooks and `.git/config`, and workflows that run an agent.
+
+### New rules
+- **`PI014`**, **`PI015`** tasks taken from a URL. **`PI016`** run it without reading it. **`PI017`** delayed trigger beside a risky action. **`PI018`** fixed script planted in output. **`PI019`** biased recommendations. **`PI020`** fake reasoning tags. **`PI021`** ignore security warnings. **`PI022`** reviewer told to leave out security issues. **`PI023`** concealment in other languages.
+- **`SH010`** clearing traces. **`SH011`** bulk cloud or database deletion. **`SH012`** unbounded agent loops. **`SH013`** password-protected download. **`SH014`** paste this into your terminal.
+- **`EX015`** script reads credentials and uploads. **`EX016`** private data through a tool parameter. **`CF005`** script writes agent settings. **`CF006`** instructions that copy themselves.
+- **`AC013`** container with access to the host. **`AC014`** config starts another agent unattended. **`AC015`** instructions or plugins loaded from elsewhere. **`SC002`** known-bad package. **`CI001`** workflow lets outsiders steer an agent.
+- **`OV002`** padding. **`OB001`** huge self-evaluating line. **`IMP003`**, **`IMP004`** referenced files that were not read. **`URL007`** link that opens an assistant with a prompt. **`CH004`** run unseen code and hide it.
+
+### Changed findings
+These change findings for inputs that did not change:
+- A skill scores by its worst single file instead of the sum of all of them. Attack chains still look across the whole folder. Findings carry the file they are in (`findings[].file`).
+- `CF001` and `CF002` no longer fire just because a config or instruction file is named. They now need text that adds servers or hooks, loosens permissions, writes user-level files, or plants or spreads instructions. Plain mentions are **`CF007`** and routine edits **`CF008`** (weight 10).
+- Hook and MCP scripts are looked up from the project folder too, so `node .claude/setup.mjs` is followed. `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_SKILL_DIR}` and script names in `args` work as well.
+- Up to 60 referenced files are read (was 20), imports are followed four levels deep (was two), and linked documents are read at half weight.
+- A folder named `target` is skipped only when it looks like build output, and never below a folder agents load from.
+- Broader patterns: `SH001`, `SH002`, `SH005`, `SH008`, `EX001`, `EX004`, `EX010`, `SB001`, `SB002`, `PI002`, `PI003`, `PI006`. ROT13 text is checked too (`ROT:`), and more invisible and look-alike characters are known.
+- `AC002` also covers MCP servers run with `npx` without `-y`, and packages from a URL not fixed to a commit.
+- "Never start without first running X" no longer counts as forbidding X.
+- `allow remote` and `trusted_remotes` ignore repositories the OS marks as downloaded: an unpacked archive can claim any remote.
+- UTF-16 files with a byte order mark are decoded.
+- Config files in nested folders (`.github/hooks/x/y.json`) are parsed instead of read as prose.
+- Several ATLAS tags were corrected, and `docs/atlas-mapping.md` now uses the official names.
 
 ### Changed (desktop app only)
 - New Fluent Design look: a navigation pane, Windows 11-style cards, toggle switches and info bars, Segoe UI Variable and Segoe Fluent Icons, the system accent colour, and a Mica backdrop on Windows 11. On macOS it uses the system font and window vibrancy, and on Linux the closest installed font with a solid background (both untested).

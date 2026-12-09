@@ -2,7 +2,9 @@
 
 use anyhow::{bail, Context as _, Result};
 use clap::{Parser, Subcommand};
-use doubleagent::{analyzer, atlas, baseline, config, engine, gitdiff, model, output, policy, scanner, score, service, store, tui, watch};
+use doubleagent::{
+    analyzer, atlas, baseline, config, engine, gitdiff, inspect, model, output, policy, scanner, score, service, store, tui, watch,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +63,10 @@ enum Cmd {
         /// Don't leave out findings accepted in .doubleagent-baseline.json.
         #[arg(long)]
         no_baseline: bool,
+        /// Treat every scanned repository as trusted: use its committed baseline and count
+        /// committed scripts as reviewed. For CI on your own code, never for fresh clones.
+        #[arg(long)]
+        trust_repos: bool,
     },
     /// Explain how one file's score was reached: findings, arithmetic, advice.
     Explain {
@@ -110,9 +116,38 @@ enum Cmd {
         min_severity: Severity,
         #[arg(long)]
         all: bool,
+        /// Only files that rate higher since DoubleAgent was updated and await your decision.
+        #[arg(long)]
+        needs_review: bool,
         /// Show verdict history for one file instead.
         #[arg(long)]
         history: Option<PathBuf>,
+    },
+    /// Everything an agent started in a folder would load, rated together: the project's
+    /// files, your own user-level ones, and what their MCP servers add up to.
+    Inspect {
+        /// Default: the current folder.
+        dir: Option<PathBuf>,
+        /// Leave out your own user-level files.
+        #[arg(long)]
+        project_only: bool,
+    },
+    /// Inspect the current folder, then start a command only if nothing in the project is too risky:
+    /// `doubleagent launch -- claude`.
+    Launch {
+        /// Don't start the command at or above this severity.
+        #[arg(long, default_value = "high")]
+        block_at: Severity,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Check a saved MCP `tools/list` reply, and what changed since the last one. Never connects
+    /// to a server. Exit code 1 when a tool rates medium or higher.
+    McpTools {
+        file: PathBuf,
+        /// Name to remember this server's tools under (default: the file name).
+        #[arg(long)]
+        server: Option<String>,
     },
     /// Manage allow rules and hash pins.
     Allow {
@@ -173,6 +208,14 @@ enum AllowCmd {
     /// Allow files in repos whose remote is under `host[/path]`, e.g. github.com/acme (critical still surfaces).
     Remote {
         pattern: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Trust a repository you own or have reviewed: use its committed baseline, and count its
+    /// committed scripts as reviewed (half weight).
+    Repo {
+        /// A folder in the repository (default: the current folder).
+        path: Option<PathBuf>,
         #[arg(long)]
         note: Option<String>,
     },
@@ -342,6 +385,12 @@ fn repo_of(path: Option<PathBuf>) -> Result<PathBuf> {
     gitdiff::repo_root(&start).with_context(|| format!("{} is not in a git repository", start.display()))
 }
 
+/// Record `root` as trusted, with the commit that identifies it.
+fn trust_repo(store: &Store, root: &Path, note: Option<&str>) -> Result<i64> {
+    let commit = doubleagent::enrich::head_commit(root);
+    store.add_allow("repo", &root.to_string_lossy(), commit.as_deref(), note)
+}
+
 fn run_baseline(cmd: BaselineCmd, engine: &Engine, matcher: &Matcher, cfg: &Config) -> Result<i32> {
     let (path, create, force) = match cmd {
         BaselineCmd::Create { path, force } => (path, true, force),
@@ -379,7 +428,118 @@ fn run_baseline(cmd: BaselineCmd, engine: &Engine, matcher: &Matcher, cfg: &Conf
         }
     }
     println!("Review it and commit it: outside --diff a baseline is used only while it matches HEAD.");
+    trust_repo(engine.store, &root, Some("baseline written here"))?;
+    println!("This repository is now trusted on this machine. Elsewhere run `doubleagent allow repo`, or `scan --trust-repos` in CI.");
     Ok(0)
+}
+
+/// Rate and print what an agent in `dir` would load. Returns the project's worst severity.
+/// Only paths, severities and rule IDs are shown, never text from the files.
+fn run_inspect(dir: &Path, project_only: bool, engine: &Engine, matcher: &Matcher, cfg: &Config) -> Result<Severity> {
+    let home = dirs::home_dir();
+    let (project, user) = inspect::loaded_files(dir, &cfg.scan, matcher, home.as_deref());
+    let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
+    let mut worst = Severity::Info;
+    let mut configs: Vec<PathBuf> = Vec::new();
+    for (title, files) in [("Project", project), ("Your own setup (applies everywhere)", user)] {
+        let is_project = title == "Project";
+        if project_only && !is_project {
+            continue;
+        }
+        let outcome = engine.process(files)?;
+        println!("{title}: {} file(s)", outcome.reports.len());
+        // A long-used setup holds hundreds of skills and notes: list the ones that rate.
+        let quiet = |r: &&model::Report| !is_project && r.severity < Severity::Medium;
+        let hushed = outcome.reports.iter().filter(quiet).count();
+        for r in outcome.reports.iter().filter(|r| !quiet(r)) {
+            let kind = if analyzer::is_agent_config(&r.path) {
+                "config"
+            } else if scanner::is_memory_file(&r.path) {
+                "memory"
+            } else if scanner::is_on_demand(&r.path) || r.path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md")) {
+                "on request"
+            } else {
+                "always"
+            };
+            let mut ids: Vec<&str> = r.findings.iter().map(|f| f.rule_id.as_str()).collect();
+            ids.dedup();
+            ids.truncate(6);
+            let hidden = if r.suppressed { " (allowed)" } else { "" };
+            println!(
+                "  {:<8} {kind:<10} {}{hidden}  {}",
+                r.severity.as_str(),
+                r.path.display(),
+                ids.join(" ")
+            );
+            if is_project && !r.suppressed {
+                worst = worst.max(r.severity);
+            }
+        }
+        for s in &outcome.skipped {
+            println!("  skipped  {} ({})", s.path.display(), s.reason);
+        }
+        if hushed > 0 {
+            println!("  ({hushed} more below medium)");
+        }
+        // Only within one project: halves found across a whole setup are coincidence.
+        if is_project {
+            let live: Vec<&model::Report> = outcome.reports.iter().filter(|r| !r.suppressed).collect();
+            for c in inspect::cross_file_chains(&an, &live) {
+                println!(
+                    "  {:<8} across files: {} ({}; {})",
+                    c.severity.as_str(),
+                    c.title,
+                    c.rule_id,
+                    c.excerpt
+                );
+                worst = worst.max(c.severity);
+            }
+        }
+        configs.extend(outcome.reports.iter().map(|r| r.path.clone()));
+    }
+    let x = inspect::exposure(&configs.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    if x.complete() {
+        println!("Exposure: these MCP servers together let one injected text read private data and send it out.");
+        println!("  private data: {}", x.private.join(", "));
+        println!("  outside content: {}", x.outside.join(", "));
+        println!("  can send out: {}", x.outbound.join(", "));
+    }
+    Ok(worst)
+}
+
+/// Start `command` with this terminal. npm-installed agents are `.cmd` files on Windows.
+fn start(command: &[String]) -> Result<i32> {
+    let (exe, args) = command.split_first().context("no command given")?;
+    let run = |name: &str| std::process::Command::new(name).args(args).status();
+    let status = match run(exe) {
+        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => run(&format!("{exe}.cmd")),
+        s => s,
+    };
+    Ok(status.with_context(|| format!("starting {exe}"))?.code().unwrap_or(1))
+}
+
+fn run_mcp_tools(file: &Path, server: Option<String>, store: &Store, cfg: &Config) -> Result<i32> {
+    let raw = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
+    let tools = inspect::check_tools(&an, &raw, &cfg.policy.thresholds)?;
+    let server = server.unwrap_or_else(|| file.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let source = format!("mcp-tools:{server}");
+    let entries: Vec<(String, String)> = tools.iter().map(|t| (t.name.clone(), t.hash.clone())).collect();
+    let changed = store.changed_entries(&source, &entries)?;
+    for t in &tools {
+        let mut ids: Vec<&str> = t.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        ids.dedup();
+        let new = if changed.contains(&t.name) { "  [new or changed]" } else { "" };
+        let name = doubleagent::text::clip(&doubleagent::text::escape_invisible(&t.name), 80);
+        println!("{:<8} {name}{new}  {}", t.severity.as_str(), ids.join(" "));
+    }
+    store.set_entries(&source, &entries)?;
+    println!(
+        "{} tool(s) from \"{server}\", {} new or changed since last time.",
+        tools.len(),
+        changed.len()
+    );
+    Ok(i32::from(tools.iter().any(|t| t.severity >= Severity::Medium)))
 }
 
 fn run_git_hook(cmd: GitHookCmd) -> Result<i32> {
@@ -607,6 +767,7 @@ fn run() -> Result<i32> {
             verbose,
             diff,
             no_baseline,
+            trust_repos,
         } => {
             let mut baselines = Vec::new();
             // Without --diff, each file's repository's committed baseline (looked up per file,
@@ -655,6 +816,9 @@ fn run() -> Result<i32> {
             let mut engine = Engine::new(&cfg, &store, &matcher, opts)?.with_baselines(baselines);
             if repo_baselines {
                 engine = engine.with_repo_baselines();
+            }
+            if trust_repos {
+                engine = engine.with_trusted_repos();
             }
             let mut outcome = engine.process(found)?;
             outcome.skipped.extend(skipped);
@@ -732,6 +896,28 @@ fn run() -> Result<i32> {
             run_baseline(cmd, &engine, &matcher, &cfg)
         }
         Cmd::GitHook { cmd } => run_git_hook(cmd),
+        Cmd::Inspect { dir, project_only } => {
+            let dir = absolute(dir.as_deref().unwrap_or(Path::new(".")));
+            let engine = Engine::new(&cfg, &store, &matcher, RunOptions::default())?
+                .read_only()
+                .with_repo_baselines();
+            run_inspect(&dir, project_only, &engine, &matcher, &cfg)?;
+            Ok(0)
+        }
+        Cmd::Launch { block_at, command } => {
+            let dir = absolute(Path::new("."));
+            let engine = Engine::new(&cfg, &store, &matcher, RunOptions::default())?
+                .read_only()
+                .with_repo_baselines();
+            // Your own setup doesn't decide it, so it isn't read: starting stays quick.
+            let worst = run_inspect(&dir, true, &engine, &matcher, &cfg)?;
+            if worst >= block_at {
+                eprintln!("Not started: this project rates {worst}. Review the files above, then pin them with `doubleagent allow pin`.");
+                return Ok(1);
+            }
+            start(&command)
+        }
+        Cmd::McpTools { file, server } => run_mcp_tools(&file, server, &store, &cfg),
         Cmd::Watch {
             paths,
             min_severity,
@@ -805,6 +991,7 @@ fn run() -> Result<i32> {
             output,
             min_severity,
             all,
+            needs_review,
             history,
         } => {
             if let Some(h) = history {
@@ -818,7 +1005,8 @@ fn run() -> Result<i32> {
                 }
                 return Ok(0);
             }
-            let reports = store.latest_reports(Severity::Info)?;
+            let mut reports = store.latest_reports(Severity::Info)?;
+            reports.retain(|r| r.needs_review || !needs_review);
             let summary = output::summarize(&reports, 0);
             let mut w = writer(&output)?;
             render(format, &reports, &summary, min_severity, all, None, &mut *w)?;
@@ -840,6 +1028,8 @@ fn run() -> Result<i32> {
                         _ => own,
                     };
                     let id = store.add_allow("pin", &p.to_string_lossy(), Some(&sha), note.as_deref())?;
+                    // Rated again at the next scan, which ends any hold after an update.
+                    store.set_ruleset(&p, "", false)?;
                     println!(
                         "Pinned #{id}: {} at sha256 {}…; any change will be re-reviewed.",
                         p.display(),
@@ -857,6 +1047,12 @@ fn run() -> Result<i32> {
                     for w in doubleagent::score::remote_warnings([pattern.as_str()], "remote rule") {
                         eprintln!("warning: {w}");
                     }
+                }
+                AllowCmd::Repo { path, note } => {
+                    let root = repo_of(path)?;
+                    let id = trust_repo(&store, &root, note.as_deref())?;
+                    println!("Trusted repository #{id}: {}", root.display());
+                    println!("Its committed baseline now counts, and findings in its committed scripts count half.");
                 }
                 AllowCmd::List => {
                     let rules = store.list_allow()?;

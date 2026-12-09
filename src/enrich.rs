@@ -3,7 +3,7 @@
 //!
 //! Git is run defensively: a cloned repo is attacker-controlled, and repo-local
 //! config such as `core.fsmonitor` can execute programs. Every git call disables
-//! fsmonitor, hooks and pagers, and only read-only plumbing commands are used.
+//! fsmonitor, hooks, pagers and every fetch, and only read-only plumbing commands are used.
 
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -21,6 +21,52 @@ use crate::scanner::{FileData, Matcher};
 struct GitRepo {
     root: PathBuf,
     remote: Option<String>,
+    trusted: bool,
+}
+
+/// Repositories the user marked as trusted (`allow repo`), from the store's allow rules.
+/// "Committed" means "reviewed" only there: whoever made a clone's history may be the attacker.
+#[derive(Debug, Default)]
+pub struct RepoTrust {
+    /// Path key to the commit HEAD pointed at when the repository was trusted.
+    repos: HashMap<PathBuf, Option<String>>,
+    /// Trust every repository (`scan --trust-repos`, for CI runs on your own code).
+    all: bool,
+    verified: Mutex<HashMap<PathBuf, bool>>,
+}
+
+impl RepoTrust {
+    pub fn new(repos: impl IntoIterator<Item = (PathBuf, Option<String>)>, all: bool) -> RepoTrust {
+        RepoTrust {
+            repos: repos.into_iter().map(|(p, c)| (crate::gitdiff::path_key(&p), c)).collect(),
+            all,
+            verified: Mutex::default(),
+        }
+    }
+
+    /// Is the repository at `root` trusted? The commit recorded with the rule must still be
+    /// in it, so a different repository cloned to the same folder doesn't inherit the trust.
+    pub fn trusted(&self, root: &Path) -> bool {
+        if self.all {
+            return true;
+        }
+        let key = crate::gitdiff::path_key(root);
+        let Some(commit) = self.repos.get(&key) else { return false };
+        let Some(commit) = commit else { return true };
+        if let Some(&v) = self.verified.lock().unwrap().get(&key) {
+            return v;
+        }
+        let ok = run_git(root, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_some_and(|(ok, _)| ok);
+        self.verified.lock().unwrap().insert(key, ok);
+        ok
+    }
+}
+
+/// The commit HEAD points at, if there is one.
+pub fn head_commit(root: &Path) -> Option<String> {
+    run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .filter(|(ok, s)| *ok && s.chars().all(|c| c.is_ascii_hexdigit()) && s.len() >= 40)
+        .map(|(_, s)| s)
 }
 
 /// A run batches its git lookups for a repo only when it has more candidates there than
@@ -50,6 +96,7 @@ pub struct Enricher<'a> {
     matcher: &'a Matcher,
     git_ok: bool,
     batch_threshold: usize,
+    trust: Option<&'a RepoTrust>,
     repos: Mutex<HashMap<PathBuf, Option<GitRepo>>>,
     batches: Mutex<HashMap<PathBuf, Arc<PendingBatch>>>,
     dir_listing: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
@@ -61,10 +108,22 @@ pub(crate) fn git_command() -> Command {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("git");
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        no_fetch(&mut c);
         c
     }
     #[cfg(not(windows))]
-    Command::new("git")
+    {
+        let mut c = Command::new("git");
+        no_fetch(&mut c);
+        c
+    }
+}
+
+/// Never let git talk to a remote. In a partial clone even `ls-tree` fetches a missing
+/// object, and a fetch runs the repository's own `core.sshCommand` or remote helper.
+/// Git before 2.45 ignores GIT_NO_LAZY_FETCH; refusing every protocol works on all versions.
+fn no_fetch(c: &mut Command) {
+    c.env("GIT_ALLOW_PROTOCOL", "none").env("GIT_NO_LAZY_FETCH", "1");
 }
 
 pub(crate) fn git_cmd(dir: &Path) -> Command {
@@ -180,7 +239,7 @@ pub(crate) fn blob_id(bytes: &[u8], sha256: bool) -> String {
 /// None when only part of the file was read, or when it isn't valid UTF-8 (the analyzed
 /// text then holds replacement characters, so it can't be compared with git's bytes).
 fn same_as_head(head: &str, fd: &FileData) -> Option<bool> {
-    if fd.truncated || fd.text.contains('\u{FFFD}') {
+    if fd.truncated || fd.transcoded || fd.text.contains('\u{FFFD}') {
         return None;
     }
     let sha256 = head.len() == 64;
@@ -254,6 +313,16 @@ const USER_AGENT_DIRS: &[&str] = &[
     ".codeium",
     ".config/goose",
     ".config/opencode",
+    ".config/amp",
+    ".copilot",
+    ".agents",
+    ".qwen",
+    ".factory",
+    ".augment",
+    ".kiro",
+    ".openclaw",
+    ".hermes",
+    ".aws/amazonq",
 ];
 
 /// A user-level agent file outside any repository: `~/.claude.json`, files under the
@@ -348,16 +417,23 @@ impl<'a> Enricher<'a> {
             matcher,
             git_ok,
             batch_threshold: BATCH_THRESHOLD,
+            trust: None,
             repos: Mutex::new(HashMap::new()),
             batches: Mutex::new(HashMap::new()),
             dir_listing: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Look up which repositories are trusted; without this, none is.
+    pub fn with_trust(mut self, trust: &'a RepoTrust) -> Self {
+        self.trust = Some(trust);
+        self
+    }
+
     fn find_git_root(start: &Path) -> Option<PathBuf> {
         let mut cur = Some(start);
         while let Some(d) = cur {
-            if d.join(".git").exists() {
+            if crate::scanner::present(&d.join(".git")) {
                 return Some(d.to_path_buf());
             }
             cur = d.parent();
@@ -391,6 +467,7 @@ impl<'a> Enricher<'a> {
         let repo = Some(GitRepo {
             root: root.clone(),
             remote,
+            trusted: self.trust.is_some_and(|t| t.trusted(&root)),
         });
         self.repos.lock().unwrap().insert(root, repo.clone());
         repo
@@ -478,7 +555,7 @@ impl<'a> Enricher<'a> {
         }
         let mut v: Vec<PathBuf> = Vec::new();
         let copilot = dir.join(".github").join("copilot-instructions.md");
-        if copilot.is_file() {
+        if crate::scanner::present(&copilot) {
             v.push(copilot);
         }
         for sub in [".github/instructions", ".cursor/rules", ".claude/rules", ".windsurf/rules"] {
@@ -528,6 +605,16 @@ impl<'a> Enricher<'a> {
     }
 
     pub fn enrich(&self, fd: &FileData) -> Context {
+        self.enrich_with(fd, true)
+    }
+
+    /// Only the git state of a file another one brings in: no commit log, parents or
+    /// download mark, which its findings don't use.
+    pub fn git_state(&self, fd: &FileData) -> Context {
+        self.enrich_with(fd, false)
+    }
+
+    fn enrich_with(&self, fd: &FileData, full: bool) -> Context {
         let path = &fd.path;
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut ctx = Context::default();
@@ -535,6 +622,7 @@ impl<'a> Enricher<'a> {
         if let Some(repo) = self.repo_for(dir) {
             ctx.git_root = Some(repo.root.clone());
             ctx.git_remote = repo.remote.clone();
+            ctx.repo_trusted = repo.trusted;
             if self.git_ok {
                 if let Ok(rel) = path.strip_prefix(&repo.root) {
                     let rel = rel.to_string_lossy().replace('\\', "/");
@@ -555,6 +643,8 @@ impl<'a> Enricher<'a> {
                             (None, _) => Some(true),
                             (Some(_), s) => s.map(|s| !s),
                         };
+                    }
+                    if full && ctx.git_tracked == Some(true) {
                         ctx.last_commit = run_git(
                             &repo.root,
                             &["log", "-1", "--no-show-signature", "--format=%an <%ae> %cI %h", "--", &rel],
@@ -566,6 +656,9 @@ impl<'a> Enricher<'a> {
             }
         }
 
+        if !full {
+            return ctx;
+        }
         self.locate(path, &mut ctx);
         ctx.symlink_target = fd.symlink_target.clone();
         ctx.world_writable = fd.world_writable;

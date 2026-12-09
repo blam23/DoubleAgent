@@ -10,6 +10,7 @@ pub mod enrich;
 pub mod expr;
 pub mod gitdiff;
 pub mod imports;
+pub mod inspect;
 pub mod model;
 pub mod output;
 pub mod policy;

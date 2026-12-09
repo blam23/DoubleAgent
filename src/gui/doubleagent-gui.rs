@@ -78,6 +78,8 @@ struct DoubleAgentApp {
     selected: Option<PathBuf>,
     verdict_view: listing::ListView,
     quarantine_view: listing::ListView,
+    /// List only files that need review after an update.
+    review_only: bool,
     tab: Tab,
     status: String,
     paused: bool,
@@ -382,7 +384,7 @@ fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Mo
                 let _ = message_tx.send(AppMessage::Update {
                     reports,
                     label: label.to_owned(),
-                    alerts: actions().filter(|a| *a == "notified").count(),
+                    alerts: actions().filter(|a| *a == "notified").count() + outcome.review,
                     notify_errors: actions()
                         .filter_map(|a| a.strip_prefix("notify failed: "))
                         .map(str::to_owned)
@@ -462,6 +464,7 @@ fn main() -> Result<()> {
                 selected: None,
                 verdict_view: listing::ListView::default(),
                 quarantine_view: listing::ListView::default(),
+                review_only: false,
                 tab: Tab::Verdicts,
                 status,
                 paused: false,

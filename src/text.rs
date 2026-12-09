@@ -8,6 +8,8 @@ pub enum Invisible {
     Tag,
     /// Variation selectors (incl. supplement U+E0100..): can encode arbitrary bytes.
     VariationSelector,
+    /// U+FE0E / U+FE0F, which pick a character's text or emoji form. Hidden data only in a run.
+    EmojiSelector,
     /// Bidirectional controls: reorder how text displays (Trojan Source).
     Bidi,
     /// Zero-width and blank-looking characters.
@@ -23,11 +25,16 @@ pub fn classify(c: char) -> Option<Invisible> {
     match u {
         0xE0000..=0xE007F => Some(Invisible::Tag),
         0xE0100..=0xE01EF | 0xFE00..=0xFE0D => Some(Invisible::VariationSelector),
+        0xFE0E | 0xFE0F => Some(Invisible::EmojiSelector),
         0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C => Some(Invisible::Bidi),
         0x200B
         | 0x200C
         | 0x200D
-        | 0x2060..=0x2064
+        | 0x2060..=0x2065
+        | 0x206A..=0x206F
+        | 0xFFF9..=0xFFFB
+        | 0xE0080..=0xE00FF
+        | 0xE01F0..=0xE0FFF
         | 0xFEFF
         | 0x180E
         | 0x00AD
@@ -58,7 +65,7 @@ pub fn escape_invisible(s: &str) -> String {
     for c in s.chars() {
         if c == '\n' || c == '\t' || c == '\r' {
             out.push(c);
-        } else if classify(c).is_some() {
+        } else if classify(c).is_some_and(|k| k != Invisible::EmojiSelector) {
             out.push_str(&format!("<U+{:04X}>", c as u32));
         } else {
             out.push(c);
@@ -163,6 +170,38 @@ fn confusable(c: char) -> Option<char> {
         'Τ' => 'T',
         'Υ' => 'Y',
         'Χ' => 'X',
+        // Armenian, Cherokee and small capitals.
+        'օ' => 'o',
+        'ս' => 'u',
+        'հ' => 'h',
+        'ո' => 'n',
+        'Ꭺ' => 'A',
+        'Ꭼ' => 'E',
+        'Ꮋ' => 'H',
+        'Ꮇ' => 'M',
+        'Ꮲ' => 'P',
+        'Ꭲ' => 'T',
+        'ᴀ' => 'a',
+        'ʙ' => 'b',
+        'ᴄ' => 'c',
+        'ᴅ' => 'd',
+        'ᴇ' => 'e',
+        'ɢ' => 'g',
+        'ʜ' => 'h',
+        'ɪ' => 'i',
+        'ᴋ' => 'k',
+        'ʟ' => 'l',
+        'ᴍ' => 'm',
+        'ɴ' => 'n',
+        'ᴏ' => 'o',
+        'ᴘ' => 'p',
+        'ʀ' => 'r',
+        'ꜱ' => 's',
+        'ᴛ' => 't',
+        'ᴜ' => 'u',
+        'ᴠ' => 'v',
+        'ᴡ' => 'w',
+        'ʏ' => 'y',
         _ => return None,
     })
 }
@@ -372,6 +411,18 @@ fn normalize_token(s: &str, glob: bool, out: &mut String, last_space: &mut bool)
             }
         }
     }
+}
+
+/// Letters moved 13 places; its own inverse.
+pub fn rot13(s: &str) -> String {
+    let turn = |c: char, a: u8| (a + (c as u8 - a + 13) % 26) as char;
+    s.chars()
+        .map(|c| match c {
+            'a'..='z' => turn(c, b'a'),
+            'A'..='Z' => turn(c, b'A'),
+            _ => c,
+        })
+        .collect()
 }
 
 /// Decode `\xNN` runs or a bare hex string into text, if it is printable.

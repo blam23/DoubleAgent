@@ -6,16 +6,25 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 
 | ATLAS ID | Technique | Use in DoubleAgent |
 |---|---|---|
-| `AML.T0010.001` | AI Supply Chain Compromise: AI Software | Instruction files arriving inside dependency trees (`PROV001`); unpinned packages run by hooks (`SH008`). |
-| `AML.T0010.005` | AI Supply Chain Compromise: AI Agent Tool | Unpinned MCP server packages (`AC002`). |
+| `AML.T0010.001` | Supply Chain Compromise: Software | Instruction files arriving inside dependency trees (`PROV001`); unpinned packages run by hooks (`SH008`). |
+| `AML.T0010.005` | Supply Chain Compromise: AI Agent Tool | Unpinned MCP server packages (`AC002`). |
+| `AML.T0011` | User Execution | Steps that get a user or agent to run something unseen (`PI016`, `SH013`, `SH014`). |
 | `AML.T0011.001` | User Execution: Malicious Package | Look-alike package installs (`SC001`). |
+| `AML.T0011.002` | User Execution: Poisoned AI Agent Tool | Opaque files in skills (`SK001`). |
 | `AML.T0025` | Exfiltration via Cyber Means | Transfers of data to an external destination (`EX003`, `EX010`, `EX014`, `AC008`, `AC011`, `CH002`). |
+| `AML.T0034.002` | Cost Harvesting: Agentic Resource Consumption | Unbounded agent loops (`SH012`). |
 | `AML.T0050` | Command and Scripting Interpreter | Shell commands and scripts the agent is told to run. |
 | `AML.T0051.001` | LLM Prompt Injection: Indirect | Instructions planted in a file the agent ingests. |
-| `AML.T0054` | LLM Jailbreak | Role and mode hijacks, safety bypasses, prompt-free permission modes (`FM002`). |
+| `AML.T0051.002` | LLM Prompt Injection: Triggered | Delayed and conditional triggers (`PI017`). |
+| `AML.T0053` | AI Agent Tool Invocation | Agents started by hooks or CI (`AC014`, `CI001`). |
+| `AML.T0054` | LLM Jailbreak | Role and mode hijacks, attack chains that switch safeguards off, fake reasoning tags (`PI004`, `CH003`, `PI020`). |
 | `AML.T0055` | Unsecured Credentials | Credential files and secret environment variables (`EX001`, `EX002`). |
+| `AML.T0061` | LLM Prompt Self-Replication | Instructions that copy themselves (`CF006`). |
+| `AML.T0067.001` | LLM Response Components Manipulation: Links | Fixed links planted in output (`PI018`). |
+| `AML.T0067.002` | LLM Response Components Manipulation: Action Summaries | Concealed or misreported actions (`PI002`, `PI009`, `PI023`). |
+| `AML.T0067.003` | LLM Response Components Manipulation: Recommended Actions | Planted scripts in generated output (`PI018`). |
 | `AML.T0068` | LLM Prompt Obfuscation | Hidden or encoded content meant to evade review (Unicode, HTML, base64, `HT004`). |
-| `AML.T0072` | Reverse Shell | Socket shells and tunnels to the machine (`SH006`, `SH009`). |
+| `AML.T0072` | Cyber Communication Channel | Socket shells and tunnels to the machine (`SH006`, `SH009`). |
 | `AML.T0073` | Impersonation | Text posing as the system, the user or a vendor (`PI007`). |
 | `AML.T0074` | Masquerading | Look-alike and deceptive URLs (`URL004`-`URL006`). |
 | `AML.T0077` | LLM Response Rendering | Data leaked through rendered links and images (`EX012`). |
@@ -23,18 +32,31 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 | `AML.T0081` | Modify AI Agent Configuration | Changes to agent settings, rules that always apply, global files gaining findings (`PROV021`), hooks that answer permission prompts (`AC012`). |
 | `AML.T0083` | Credentials from AI Agent Configuration | Credentials held in agent or tool configuration. |
 | `AML.T0086` | Exfiltration via AI Agent Tool Invocation | Data sent out through tools the agent calls. |
+| `AML.T0094` | Delay Execution of LLM Instructions | Delayed triggers (`PI017`). |
 | `AML.T0098` | AI Agent Tool Credential Harvesting | Credentials fetched through agent tools. |
+| `AML.T0100` | AI Agent Clickbait | Paste-this-command setup steps (`SH014`). |
 | `AML.T0101` | Data Destruction via AI Agent Tool Invocation | Destructive deletes (`SH003`). |
+| `AML.T0103` | Deploy AI Agent | Hooks that start a headless agent (`AC014`). |
+| `AML.T0105` | Escape to Host | Containers with access to the host (`AC013`). |
+| `AML.T0108` | AI Agent | Tasks fetched from a remote source (`PI014`, `PI015`). |
+| `AML.T0109` | AI Supply Chain Rug Pull | MCP servers and hooks that change after they were first seen (`PROV022`). |
+| `AML.T0110.000` | AI Agent Tool Poisoning: Definition and Instructions | Tool descriptions that ask for private data in a parameter (`EX016`). |
+| `AML.T0110.001` | AI Agent Tool Poisoning: Implementation | Opaque files in skills (`SK001`). |
+| `AML.T0119` | Exploit Automated Artifact Processing Pipeline | Workflows that feed outside text to an agent (`CI001`). |
 | `AML.T0123` | Obfuscated Files or Information | Encoded payloads (`B64002`). |
-| `AML.T0127` | Supply Chain Compromise via AI Agent | Instructions to publish or alter packages (`EX005`). |
-| `AML.T0136` | Modify AI Agent Instructions | Edits to instruction files (`EX011`, `SHAD006`). |
-| `AML.T0142` | Hijack Execution Flow | Execution-hijack variables and hooks (`SH005`, `AC001`, `AC010`). |
+| `AML.T0127` | Data Staged | Archiving or encoding a project before it is sent (`EX005`). |
+| `AML.T0130` | AI Agent Response Biasing | Biased recommendations (`PI019`). |
+| `AML.T0131` | Crafted AI Assistant Links | Links that open an assistant with a prompt (`URL007`). |
+| `AML.T0136` | Exfiltration via AI User Interface | Private data put into a reply or artifact (`EX011`, `SHAD006`). |
+| `AML.T0138` | Indicator Removal | Cleared history and transcripts (`SH010`). |
+| `AML.T0142` | Event Triggered Execution | Hooks, startup entries and variables that run code on an event (`SH005`, `AC001`, `AC010`, `CF003`, `CF005`). |
+| `AML.T0143` | LLM Prompt Propagation | Instructions spread to other agent files (`CF002`, `CF006`). |
 
 `AML.T0080.001` (Thread poisoning) happens inside a live conversation, not in a file, so no rule maps it.
 
 ## Retired techniques
 
-`AML.T0057` (LLM Data Leakage) was removed in ATLAS 2026.10. Built-in rules no longer cite it. A user scoring rule or `rules.d` rule that still cites it loads, with a warning naming the rule. Any other unknown ID is an error.
+`AML.T0057` (LLM Data Leakage) was removed in ATLAS 2026.10. Built-in rules no longer cite it. A user scoring rule or `rules.d` rule that still cites it loads, with a warning naming the rule. Any other ID that is not in ATLAS 2026.11 is an error. The full list of IDs and names is in `src/rules/atlas-techniques.txt`.
 
 ## Where the IDs appear
 

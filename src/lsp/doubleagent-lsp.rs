@@ -695,6 +695,8 @@ mod tests {
             changed_since_last_scan: false,
             actions: vec![],
             rule_pack_hash: None,
+            accepted: 0,
+            needs_review: false,
         }
     }
 
