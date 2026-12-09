@@ -2,6 +2,14 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## Unreleased
+
+### Fixed
+- **The desktop app no longer holds on to ~1–2 GB in the tray.** After a scan that rated many files (the first start after an update, or a reconcile after many changes), every analyzer regex kept a search cache for each of up to 16 worker threads for as long as the app ran. Each worker now uses its own copy, freed when it finishes: after a full re-rating of a home folder, memory drops from about 1 GB to about 120 MB in use (about 300 MB committed). The `watch` command benefits the same way.
+
+### Upgrading
+- Findings and scores don't change, but the analyzer's fingerprint does, so every file is rated again once after updating, with no "changed" points.
+
 ## v1.1.0
 
 Two pieces of work: a new look for the desktop app (the sections marked "desktop app only"), and wider detection, which changes findings everywhere (CLI, monitor, language server and desktop app).
