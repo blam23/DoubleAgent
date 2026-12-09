@@ -50,6 +50,23 @@ jobs:
     - name: Run tests
       run: cargo test --locked --verbose
 
+  # The same build, lints and tests on macOS (Apple silicon), where sockets, file times,
+  # permissions and symlinks behave differently. Formatting is checked once, on Linux.
+  build-macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      with:
+        components: clippy
+    - name: Build
+      run: cargo build --locked --verbose
+    - name: Clippy
+      run: cargo clippy --all-targets --locked -- -D warnings
+    - name: Run tests
+      run: cargo test --locked --verbose
+
   # Known vulnerabilities in the locked dependencies (RustSec) and in what the extension ships.
   advisories:
     runs-on: ubuntu-latest
