@@ -36,8 +36,17 @@ fn handle(mut stream: TcpStream, db_path: &Path) -> Result<()> {
         }
         request.extend_from_slice(&chunk[..n]);
     }
-    let line = String::from_utf8_lossy(&request);
-    let route = line.lines().next().unwrap_or("");
+    let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").map_or(request.len(), |i| i + 4);
+    let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+    let route = head.lines().next().unwrap_or("");
+    let header = |name: &str| {
+        head.lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    let mut etag = None;
     let (status, content_type, body) = match route {
         "GET /health HTTP/1.1" | "GET /health HTTP/1.0" => ("200 OK", "application/json", "{\"status\":\"ok\"}".to_owned()),
         "GET /api/reports HTTP/1.1" | "GET /api/reports HTTP/1.0" => {
@@ -45,10 +54,54 @@ fn handle(mut stream: TcpStream, db_path: &Path) -> Result<()> {
             let reports = store.latest_reports(crate::model::Severity::Info)?;
             ("200 OK", "application/json", serde_json::to_string(&reports)?)
         }
+        "POST /api/reports/lookup HTTP/1.1" | "POST /api/reports/lookup HTTP/1.0" => {
+            let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            anyhow::ensure!(length <= MAX_LOOKUP_BODY, "lookup request too large ({length} bytes)");
+            let mut body = request[header_end..].to_vec();
+            body.resize(length.max(body.len()), 0);
+            stream.read_exact(&mut body[request.len() - header_end..])?;
+            body.truncate(length);
+            let lookup: LookupRequest = serde_json::from_slice(&body).context("reading the lookup request")?;
+            let wanted: std::collections::HashSet<String> = lookup.paths.iter().map(|p| path_key(p)).collect();
+            let store = crate::store::Store::open(db_path)?;
+            let reports = store.latest_reports_where(|p| wanted.contains(&path_key(Path::new(p))))?;
+            let json = serde_json::to_string(&reports)?;
+            let tag = format!(
+                "\"{}\"",
+                &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(json.as_bytes()))[..32]
+            );
+            let unchanged = header("if-none-match").is_some_and(|v| v == tag);
+            etag = Some(tag);
+            if unchanged {
+                ("304 Not Modified", "application/json", String::new())
+            } else {
+                ("200 OK", "application/json", json)
+            }
+        }
         _ => ("404 Not Found", "text/plain; charset=utf-8", "not found".to_owned()),
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}", body.len())?;
+    let etag = etag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{etag}Connection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}", body.len())?;
     Ok(())
+}
+
+/// Lookups name the files an editor has open or analyzed: a few hundred paths at most.
+const MAX_LOOKUP_BODY: usize = 4 << 20;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LookupRequest {
+    paths: Vec<PathBuf>,
+}
+
+/// How the service and its clients compare paths: `/` separators, and on Windows any case
+/// (editors report `c:\…` where the store keeps `C:\…`).
+pub fn path_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
 }
 
 pub fn start(db_path: PathBuf) -> Result<SocketAddr> {
@@ -81,6 +134,45 @@ pub fn fetch_reports(addr: SocketAddr) -> Result<Vec<crate::model::Report>> {
         .body_mut()
         .read_json()
         .context("reading the service's reports")
+}
+
+/// The answer to [`lookup_reports`].
+pub enum Lookup {
+    /// Same answer as the one tagged with the ETag that was sent.
+    Unchanged,
+    Reports {
+        reports: Vec<crate::model::Report>,
+        etag: Option<String>,
+    },
+    /// The service predates lookups; use [`fetch_reports`].
+    Unsupported,
+}
+
+/// Latest verdicts for just these files. With the ETag of the previous answer, a service
+/// whose answer is the same replies with no body.
+pub fn lookup_reports(addr: SocketAddr, paths: &[PathBuf], etag: Option<&str>) -> Result<Lookup> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_millis(1500)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut request = agent.post(format!("http://{addr}/api/reports/lookup"));
+    if let Some(etag) = etag {
+        request = request.header("If-None-Match", etag);
+    }
+    let mut response = request
+        .send_json(LookupRequest { paths: paths.to_vec() })
+        .context("asking the DoubleAgent service for reports")?;
+    match response.status().as_u16() {
+        304 => Ok(Lookup::Unchanged),
+        404 => Ok(Lookup::Unsupported),
+        200 => {
+            let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let reports = response.body_mut().read_json().context("reading the service's reports")?;
+            Ok(Lookup::Reports { reports, etag })
+        }
+        status => anyhow::bail!("the DoubleAgent service answered {status}"),
+    }
 }
 
 fn agent() -> ureq::Agent {
@@ -152,6 +244,76 @@ mod tests {
             assert!(response.contains(expected), "{response}");
         }
         server.join().unwrap();
+    }
+
+    fn report(path: &Path) -> crate::model::Report {
+        crate::model::Report {
+            path: path.to_path_buf(),
+            sha256: "aa11".into(),
+            effective_sha256: None,
+            size: 1,
+            truncated: false,
+            scanned_at: String::new(),
+            severity: crate::model::Severity::Medium,
+            scores: crate::model::Scores {
+                content: 40,
+                provenance: 0,
+                shadow: 0,
+                final_score: 40,
+            },
+            findings: vec![],
+            provenance_reasons: vec![],
+            shadow_reasons: vec![],
+            context: Default::default(),
+            disposition: None,
+            suppressed: false,
+            changed_since_last_scan: false,
+            actions: vec![],
+            rule_pack_hash: None,
+            accepted: 0,
+            needs_review: false,
+        }
+    }
+
+    #[test]
+    fn lookup_returns_only_the_asked_files_and_nothing_when_unchanged() {
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let db = temp.path().join("state.db");
+        let store = crate::store::Store::open(&db).unwrap();
+        let wanted = temp.path().join("repo").join("AGENTS.md");
+        let other = temp.path().join("other").join("CLAUDE.md");
+        store.record_report(&report(&wanted), "id1", 5).unwrap();
+        store.record_report(&report(&other), "id2", 5).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let _ = serve(listener, db);
+        });
+
+        // Editors may spell the path with other separators (and, on Windows, other case).
+        let asked = wanted.to_string_lossy().replace('\\', "/");
+        let asked = PathBuf::from(if cfg!(windows) { asked.to_uppercase() } else { asked });
+        let missing = temp.path().join("nowhere").join("AGENTS.md");
+        let Lookup::Reports { reports, etag } = lookup_reports(addr, &[asked.clone(), missing], None).unwrap() else {
+            panic!("expected reports");
+        };
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].path, wanted);
+        let etag = etag.expect("an ETag");
+        assert!(matches!(
+            lookup_reports(addr, std::slice::from_ref(&asked), Some(&etag)).unwrap(),
+            Lookup::Unchanged
+        ));
+
+        // A new verdict changes the answer.
+        let mut newer = report(&wanted);
+        newer.sha256 = "bb22".into();
+        store.record_report(&newer, "id1", 6).unwrap();
+        let Lookup::Reports { reports, etag: next } = lookup_reports(addr, &[asked], Some(&etag)).unwrap() else {
+            panic!("expected new reports");
+        };
+        assert_eq!(reports[0].sha256, "bb22");
+        assert_ne!(next.as_deref(), Some(etag.as_str()));
     }
 
     #[test]

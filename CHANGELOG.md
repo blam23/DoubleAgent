@@ -6,6 +6,10 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Fixed
 - **The desktop app no longer holds on to ~1–2 GB in the tray.** After a scan that rated many files (the first start after an update, or a reconcile after many changes), every analyzer regex kept a search cache for each of up to 16 worker threads for as long as the app ran. Each worker now uses its own copy, freed when it finishes: after a full re-rating of a home folder, memory drops from about 1 GB to about 120 MB in use (about 300 MB committed). The `watch` command benefits the same way.
+- **The VS Code extension no longer downloads every verdict every 10 seconds.** While the desktop app or daemon was running, the language server fetched the full verdict list (about 2 MB for 1,500 files) on each poll, to look up the few files open in the editor: around 11 MB a minute over localhost. It now asks only about the files it shows (about 15 KB for a typical workspace), and the service answers "unchanged", with no body, until one of their verdicts changes. Files the app pins or allows also lose their diagnostics in the editor without being edited again.
+
+### Added
+- Local service: `POST /api/reports/lookup` with `{"paths": [...]}` returns the latest verdicts for just those files (matched ignoring `\`/`/` and, on Windows, case), with an `ETag`; sending it back as `If-None-Match` gets `304 Not Modified` when nothing changed. `GET /api/reports` is unchanged. A new extension talking to an older desktop app or daemon falls back to it.
 
 ### Upgrading
 - Findings and scores don't change, but the analyzer's fingerprint does, so every file is rated again once after updating, with no "changed" points.
