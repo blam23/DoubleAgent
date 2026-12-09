@@ -47,42 +47,61 @@ fn handle(mut stream: TcpStream, db_path: &Path) -> Result<()> {
             .map(|(_, v)| v.trim().to_owned())
     };
     let mut etag = None;
-    let (status, content_type, body) = match route {
-        "GET /health HTTP/1.1" | "GET /health HTTP/1.0" => ("200 OK", "application/json", "{\"status\":\"ok\"}".to_owned()),
-        "GET /api/reports HTTP/1.1" | "GET /api/reports HTTP/1.0" => {
-            let store = crate::store::Store::open(db_path)?;
-            let reports = store.latest_reports(crate::model::Severity::Info)?;
-            ("200 OK", "application/json", serde_json::to_string(&reports)?)
-        }
-        "POST /api/reports/lookup HTTP/1.1" | "POST /api/reports/lookup HTTP/1.0" => {
-            let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-            anyhow::ensure!(length <= MAX_LOOKUP_BODY, "lookup request too large ({length} bytes)");
-            let mut body = request[header_end..].to_vec();
-            body.resize(length.max(body.len()), 0);
-            stream.read_exact(&mut body[request.len() - header_end..])?;
-            body.truncate(length);
-            let lookup: LookupRequest = serde_json::from_slice(&body).context("reading the lookup request")?;
-            let wanted: std::collections::HashSet<String> = lookup.paths.iter().map(|p| path_key(p)).collect();
-            let store = crate::store::Store::open(db_path)?;
-            let reports = store.latest_reports_where(|p| wanted.contains(&path_key(Path::new(p))))?;
-            let json = serde_json::to_string(&reports)?;
-            let tag = format!(
-                "\"{}\"",
-                &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(json.as_bytes()))[..32]
-            );
-            let unchanged = header("if-none-match").is_some_and(|v| v == tag);
-            etag = Some(tag);
-            if unchanged {
-                ("304 Not Modified", "application/json", String::new())
-            } else {
-                ("200 OK", "application/json", json)
+    // A web page can reach this port too. DNS rebinding makes its requests same-origin, but
+    // they still name the page's host; browsers also mark cross-site requests with Origin,
+    // which local clients (the language server, the desktop app) never send.
+    let port = stream.local_addr()?.port();
+    let local_client = header("host").is_some_and(|h| loopback_host(&h, port)) && header("origin").is_none();
+    let (status, content_type, body) = if !local_client {
+        ("403 Forbidden", "text/plain; charset=utf-8", "forbidden".to_owned())
+    } else {
+        match route {
+            "GET /health HTTP/1.1" | "GET /health HTTP/1.0" => ("200 OK", "application/json", "{\"status\":\"ok\"}".to_owned()),
+            "GET /api/reports HTTP/1.1" | "GET /api/reports HTTP/1.0" => {
+                let store = crate::store::Store::open(db_path)?;
+                let reports = store.latest_reports(crate::model::Severity::Info)?;
+                ("200 OK", "application/json", serde_json::to_string(&reports)?)
             }
+            "POST /api/reports/lookup HTTP/1.1" | "POST /api/reports/lookup HTTP/1.0" => {
+                let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                anyhow::ensure!(length <= MAX_LOOKUP_BODY, "lookup request too large ({length} bytes)");
+                let mut body = request[header_end..].to_vec();
+                body.resize(length.max(body.len()), 0);
+                stream.read_exact(&mut body[request.len() - header_end..])?;
+                body.truncate(length);
+                let lookup: LookupRequest = serde_json::from_slice(&body).context("reading the lookup request")?;
+                let wanted: std::collections::HashSet<String> = lookup.paths.iter().map(|p| path_key(p)).collect();
+                let store = crate::store::Store::open(db_path)?;
+                let reports = store.latest_reports_where(|p| wanted.contains(&path_key(Path::new(p))))?;
+                let json = serde_json::to_string(&reports)?;
+                let tag = format!(
+                    "\"{}\"",
+                    &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(json.as_bytes()))[..32]
+                );
+                let unchanged = header("if-none-match").is_some_and(|v| v == tag);
+                etag = Some(tag);
+                if unchanged {
+                    ("304 Not Modified", "application/json", String::new())
+                } else {
+                    ("200 OK", "application/json", json)
+                }
+            }
+            _ => ("404 Not Found", "text/plain; charset=utf-8", "not found".to_owned()),
         }
-        _ => ("404 Not Found", "text/plain; charset=utf-8", "not found".to_owned()),
     };
     let etag = etag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{etag}Connection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}", body.len())?;
     Ok(())
+}
+
+/// Is `host` (a Host header) this machine's loopback name, on our port if it names one?
+fn loopback_host(host: &str, port: u16) -> bool {
+    let (name, given) = match host.rsplit_once(':') {
+        Some((name, p)) if !name.is_empty() && !p.contains(']') => (name, Some(p)),
+        _ => (host, None),
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "127.0.0.1" | "localhost" | "[::1]") && given.is_none_or(|p| p.parse() == Ok(port))
 }
 
 /// Lookups name the files an editor has open or analyzed: a few hundred paths at most.
@@ -244,6 +263,54 @@ mod tests {
             assert!(response.contains(expected), "{response}");
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn only_local_clients_are_answered() {
+        assert!(loopback_host("127.0.0.1:47831", 47831));
+        assert!(loopback_host("LOCALHOST", 47831));
+        assert!(loopback_host("[::1]:47831", 47831));
+        assert!(!loopback_host("127.0.0.1:80", 47831));
+        assert!(!loopback_host("rebound.example:47831", 47831));
+        assert!(!loopback_host("localhost.example", 47831));
+        assert!(!loopback_host("", 47831));
+
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let db = temp.path().join("state.db");
+        crate::store::Store::open(&db).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = [
+            format!("Host: 127.0.0.1:{}\r\n", addr.port()),
+            "Host: rebound.example:47831\r\n".to_owned(),
+            "Host: localhost\r\nOrigin: http://localhost:3000\r\n".to_owned(),
+            String::new(),
+        ];
+        let n = requests.len();
+        let server = thread::spawn(move || {
+            for _ in 0..n {
+                let (stream, _) = listener.accept().unwrap();
+                handle(stream, &db).unwrap();
+            }
+        });
+        let mut statuses = Vec::new();
+        for headers in &requests {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "GET /api/reports HTTP/1.1\r\n{headers}\r\n").unwrap();
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            statuses.push(response.lines().next().unwrap_or("").to_owned());
+        }
+        server.join().unwrap();
+        assert_eq!(
+            statuses,
+            [
+                "HTTP/1.1 200 OK",
+                "HTTP/1.1 403 Forbidden",
+                "HTTP/1.1 403 Forbidden",
+                "HTTP/1.1 403 Forbidden"
+            ]
+        );
     }
 
     fn report(path: &Path) -> crate::model::Report {

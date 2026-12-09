@@ -42,6 +42,31 @@ let log: vscode.OutputChannel;
 let status: vscode.StatusBarItem;
 let tree: FindingsProvider;
 
+function isInside(child: string, parent: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * `exe` in an absolute PATH folder outside every workspace folder. Spawning the bare name
+ * instead would let Windows look in the working folder first, and relative PATH entries
+ * point into whatever folder is open, so a workspace could supply its own server.
+ */
+function onPath(exe: string): string | undefined {
+  const workspaces = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, exe);
+    if (workspaces.some((w) => isInside(candidate, w))) continue;
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // not in this folder
+    }
+  }
+  return undefined;
+}
+
 /** The configured binary, else the one shipped in this extension, else PATH. */
 function serverCommand(context: vscode.ExtensionContext): string {
   const exe = process.platform === 'win32' ? 'doubleagent-lsp.exe' : 'doubleagent-lsp';
@@ -49,7 +74,9 @@ function serverCommand(context: vscode.ExtensionContext): string {
   if (configured) return configured;
   const target = `${process.platform}-${process.arch}`;
   const bundled = context.asAbsolutePath(path.join('server', target, exe));
-  return fs.existsSync(bundled) ? bundled : 'doubleagent-lsp';
+  if (fs.existsSync(bundled)) return bundled;
+  // Not found: the bare name, which startClient resolves from the extension's folder, never a workspace.
+  return onPath(exe) ?? exe;
 }
 
 function serverArgs(): string[] {
@@ -63,7 +90,9 @@ function serverArgs(): string[] {
 
 async function startClient(context: vscode.ExtensionContext): Promise<void> {
   const command = serverCommand(context);
-  const serverOptions: ServerOptions = { command, args: serverArgs() };
+  // Run from the extension's folder: the client would otherwise start the server in the first
+  // workspace folder, where a relative or bare command could resolve to a file the workspace ships.
+  const serverOptions: ServerOptions = { command, args: serverArgs(), options: { cwd: context.extensionPath } };
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: 'file' }],
     outputChannel: log,

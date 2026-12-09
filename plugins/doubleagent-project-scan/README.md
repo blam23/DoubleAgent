@@ -5,10 +5,10 @@ A local Codex plugin that runs DoubleAgent's existing full-directory scan on one
 ## Requirements
 
 - Node.js available as `node`.
-- DoubleAgent installed with `doubleagent` available on `PATH`. To use another executable, set `DOUBLEAGENT_PATH` to its full path before starting Codex.
+- DoubleAgent installed with `doubleagent` available on `PATH`. To use another executable, set `DOUBLEAGENT_PATH` to its full path before starting Codex. The plugin resolves the executable to an absolute path itself (relative `PATH` entries are skipped) and refuses to run one from inside the folder being scanned, so a project can't supply its own `doubleagent.exe`.
 - A local directory path. ChatGPT cloud Project storage is not mounted to this local plugin.
 
-The tool invokes `doubleagent scan <directory> --format json --min-severity info --no-actions`. It uses the normal local configuration and state database, records the resulting verdicts, and does not run notification, hook, or quarantine actions. The daemon's current HTTP interface cannot start a directory scan, so the plugin invokes the scanner CLI directly.
+The tool invokes `doubleagent scan <directory> --format json --min-severity info --no-actions`. It uses the normal local configuration and state database, records the resulting verdicts, and does not run notification, hook, or quarantine actions. The tool result carries only paths, severities, scores, rule IDs, rule titles and line numbers: excerpts, reasons and git details quote the scanned files and are left out. The daemon's current HTTP interface cannot start a directory scan, so the plugin invokes the scanner CLI directly.
 
 ## Install
 
