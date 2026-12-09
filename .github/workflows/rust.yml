@@ -50,10 +50,16 @@ jobs:
     - name: Run tests
       run: cargo test --locked --verbose
 
-  # The same build, lints and tests on macOS (Apple silicon), where sockets, file times,
-  # permissions and symlinks behave differently. Formatting is checked once, on Linux.
-  build-macos:
-    runs-on: macos-latest
+  # The same build, lints and tests on macOS (Apple silicon) and Windows, where sockets,
+  # file times, permissions, access lists and symlinks behave differently. Formatting is
+  # checked once, on Linux.
+  build-other:
+    name: build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install Rust toolchain
