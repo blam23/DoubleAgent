@@ -14,7 +14,7 @@ The extension starts `doubleagent-lsp` (a language server in this repository) ov
 
 It reads the same config and state database as the CLI and desktop app, so your thresholds, trusted domains, allow rules and pins apply. If you've never run DoubleAgent it uses a private database instead.
 
-**A running DoubleAgent service is optional.** If the daemon or desktop app is listening on `127.0.0.1:47831`, the server notices (the status bar tooltip says so), shows the monitor's last verdict in the hover, and honours its allow rules for the same content. Turn that off with `doubleagent.useService`. Without a service everything still works.
+**A running DoubleAgent service is optional.** If the daemon or desktop app is running as the same user on this machine, the server notices (the status bar tooltip says so), shows the monitor's last verdict in the hover, and honours its allow rules for the same content. Turn that off with `doubleagent.useService`. Without a service everything still works.
 
 ## Building
 

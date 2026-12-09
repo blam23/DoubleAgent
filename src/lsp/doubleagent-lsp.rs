@@ -453,20 +453,17 @@ impl<'a> Server<'a> {
 
     /// Ask the service only about the files shown here; an unchanged answer has no body.
     fn poll_service(&mut self) {
-        // Read each time: the service creates the key when it first starts, which may be after us.
-        let key = service::Key::load(&service::Key::default_path());
-        let up = key.as_ref().is_some_and(|k| service::probe(service::DEFAULT_ADDR, k));
+        let socket = service::default_socket();
+        let up = service::probe(&socket);
         let paths: Vec<PathBuf> = self.reports.values().map(|(r, _)| r.path.clone()).collect();
-        if let (true, false, Some(key)) = (up, paths.is_empty(), &key) {
+        if up && !paths.is_empty() {
             let asked: HashSet<String> = paths.iter().map(|p| path_key(p)).collect();
-            let reports = match service::lookup_reports(service::DEFAULT_ADDR, key, &paths, self.service_etag.as_deref()) {
+            let reports = match service::lookup_reports(&socket, &paths, self.service_etag.as_deref()) {
                 Ok(Lookup::Unchanged) => None,
                 Ok(Lookup::Reports { reports, etag }) => {
                     self.service_etag = etag;
                     Some(reports)
                 }
-                // An older service: the whole list, as before.
-                Ok(Lookup::Unsupported) => service::fetch_reports(service::DEFAULT_ADDR, key).ok(),
                 Err(_) => None,
             };
             self.service_asked = asked;

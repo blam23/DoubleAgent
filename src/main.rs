@@ -968,8 +968,8 @@ fn run() -> Result<i32> {
         }
         Cmd::Daemon { paths, no_actions } => {
             let roots = resolve_roots(paths, &cfg)?;
-            let addr = service::start(db_path.clone())?;
-            eprintln!("Read-only local IPC listening at http://{addr}/");
+            let socket = service::start(db_path.clone())?;
+            eprintln!("Read-only local service listening at {}", socket.display());
             let opts = RunOptions {
                 apply_actions: !no_actions,
                 skip_unchanged: true,
