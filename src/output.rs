@@ -90,6 +90,19 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
         if minor > 0 {
             writeln!(w, "           (+{minor} more findings; use --format json for all)")?;
         }
+        if r.needs_review {
+            writeln!(
+                w,
+                "    · needs review: unchanged, but rated higher since DoubleAgent was updated; quarantine is on hold"
+            )?;
+        }
+        if r.accepted > 0 {
+            writeln!(
+                w,
+                "    · {} finding(s) left out: accepted by this repository's baseline",
+                r.accepted
+            )?;
+        }
         for reason in r.provenance_reasons.iter().chain(r.shadow_reasons.iter()) {
             writeln!(w, "    · {reason}")?;
         }
@@ -311,7 +324,12 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
     // aggregate(): each rule once at its best weight; highest + a quarter of each other.
     writeln!(w, "\nContent score (aggregate)")?;
     let mut best: BTreeMap<String, u32> = BTreeMap::new();
-    for f in &r.findings {
+    let counted = crate::analyzer::worst_file(&r.path, &r.findings);
+    if counted.len() < r.findings.len() {
+        let file = counted.first().and_then(|f| f.file.as_deref()).unwrap_or("SKILL.md itself");
+        writeln!(w, "  a skill counts by its worst file: {file}")?;
+    }
+    for f in &counted {
         let e = best.entry(base(&f.rule_id)).or_default();
         *e = (*e).max(f.weight);
     }
@@ -334,7 +352,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
     } else {
         writeln!(w, "  no findings -> 0")?;
     }
-    if crate::analyzer::aggregate(&r.findings) != r.scores.content {
+    if crate::analyzer::score_for(&r.path, &r.findings) != r.scores.content {
         writeln!(w, "  note: the report's content score is {}", r.scores.content)?;
     }
 
@@ -474,6 +492,7 @@ mod tests {
             reason: "why".into(),
             halved_by_section: false,
             omitted: 0,
+            file: None,
         }
     }
 
@@ -501,6 +520,8 @@ mod tests {
             changed_since_last_scan: true,
             actions: vec![],
             rule_pack_hash: None,
+            accepted: 0,
+            needs_review: false,
         }
     }
 

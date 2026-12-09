@@ -245,3 +245,20 @@ score = "provenance"
 points = 25
 when = "is_global && new_findings > 0"
 reason = "a user-level agent file outside any repository gained {new_findings} new kind(s) of finding; every project on this machine loads it"
+
+[[rules]]
+id = "PROV022"
+atlas = ["AML.T0109"]
+score = "provenance"
+# 40 shows as Low on its own: an approved server or hook that changes later is how a rug pull works.
+points = 40
+when = "changed_entries != \"\""
+reason = "added or changed since the last scan: {changed_entries}"
+
+[[rules]]
+id = "PROV023"
+atlas = []
+score = "provenance"
+points = 10
+when = "author_changed && new_findings > 0"
+reason = "new findings arrived with a commit by a different author ({last_commit_author})"

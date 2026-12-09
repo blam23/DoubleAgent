@@ -90,6 +90,10 @@ pub struct Finding {
     /// listed per rule). Set on the last one listed; left out of JSON when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: usize,
+    /// The imported, linked or run file the finding is in, when it isn't the reported file
+    /// itself. A skill is scored by the worst of its files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -101,6 +105,10 @@ fn is_zero(n: &usize) -> bool {
 pub struct Context {
     pub git_root: Option<PathBuf>,
     pub git_remote: Option<String>,
+    /// You marked this repository as trusted (`doubleagent allow repo`). Only then do its
+    /// committed baseline and "committed, so reviewed" count. Left out of JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repo_trusted: bool,
     /// None = not in a git repo, or git unavailable.
     pub git_tracked: Option<bool>,
     /// Tracked, but differs from the last commit (edited, or staged and never committed).
@@ -162,6 +170,13 @@ pub struct Report {
     /// analyzed with. Absent when no user rules were loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_pack_hash: Option<String>,
+    /// Findings left out because the repository's baseline accepts them. Left out of JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub accepted: usize,
+    /// The file didn't change, but a newer scanner rates it higher: nothing is done to it until
+    /// you quarantine or pin it. Left out of JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_review: bool,
 }
 
 impl Report {

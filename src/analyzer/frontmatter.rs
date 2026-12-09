@@ -397,7 +397,7 @@ impl Analyzer {
                     format!("{} Runs: front matter hook or server.", r.reason),
                 ));
                 self.analyze_into(&value, Some(("CFG", line)), out, 0);
-                if let Some(pkg) = super::agentconfig::unpinned(&value) {
+                if let Some(pkg) = super::agentconfig::unpinned(&value, false) {
                     let r = self.det("AC002");
                     out.push(self.mk("", r, r.weight, Some(line), None, &value, format!("{} Package: {pkg}.", r.reason)));
                 }

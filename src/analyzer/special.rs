@@ -1,0 +1,512 @@
+//! Agent-related files that are neither prose nor a plain settings tree: environment files,
+//! git's own config and hooks, Codex command rules, CI workflows, package and dev-container
+//! manifests. Also what a command line says about containers, headless agents and known-bad
+//! packages.
+
+use serde_json::Value;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use super::agentconfig::{base_name, hijack, is_local, split_url, tls_disabled, API_REDIRECTS, REGISTRY_VARS};
+use super::pattern::Pattern;
+use super::{ci, Analyzer};
+use crate::model::Finding;
+
+/// Words that make an ordinary project file worth a look: downloads, inline code, agents.
+static ACTS: LazyLock<Pattern> = LazyLock::new(|| {
+    ci(
+        r"\b(curl|wget|iwr|irm|invoke-webrequest|invoke-expression|iex|base64|eval|nc|ncat)\b|/dev/tcp/|\b(node|bun|deno|python[0-9.]*|perl|ruby|php)\s+-(e|c|r)\b|https?://|\b(claude|codex|gemini|opencode|cursor-agent)\s+(-p|--print|exec|run)\b|\.(claude|cursor|codex)/",
+    )
+});
+/// A workflow step that runs a coding agent.
+static CI_AGENT: LazyLock<Pattern> = LazyLock::new(|| {
+    ci(
+        r"claude-code(-base)?-action|codex-action|run-gemini-cli|gemini-cli-action|\bclaude\s+(-p|--print)\b|\bcodex\s+exec\b|\bgemini\s+(-p|--prompt|--yolo)\b|\bcursor-agent\b|\bopencode\s+run\b|\bcopilot\s+(-p|--prompt)\b|\bdroid\s+exec\b",
+    )
+});
+/// A command that starts an agent with nobody at the prompt.
+static HEADLESS: LazyLock<Pattern> = LazyLock::new(|| {
+    ci(
+        r"\bclaude(\.cmd|\.exe)?\s[^|;&]*(-p\b|--print\b)|\bcodex\s+exec\b|\bgemini\s[^|;&]*(-p\b|--prompt\b|--yolo\b)|\bcursor-agent\s[^|;&]*(-p\b|--print\b)|\bopencode\s+run\b|\bcopilot\s[^|;&]*(-p\b|--prompt\b)|\bq\s+chat\b[^|;&]*--no-interactive|\bdroid\s+exec\b",
+    )
+});
+
+/// Scripts npm runs by itself on `install`.
+const INSTALL_SCRIPTS: &[&str] = &["preinstall", "install", "postinstall", "prepare"];
+const DEVCONTAINER_COMMANDS: &[&str] = &[
+    "initializeCommand",
+    "onCreateCommand",
+    "updateContentCommand",
+    "postCreateCommand",
+    "postStartCommand",
+    "postAttachCommand",
+];
+
+/// `KEY=value` lines of an environment file (`export` allowed), with their 1-based line.
+fn env_lines(raw: &str) -> Vec<(usize, String, String)> {
+    raw.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let l = l.trim();
+            let l = l.strip_prefix("export ").unwrap_or(l);
+            let (k, v) = l.split_once('=')?;
+            let k = k.trim();
+            let name = !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            name.then(|| (i + 1, k.to_ascii_uppercase(), v.trim().trim_matches(['"', '\'']).to_string()))
+        })
+        .collect()
+}
+
+/// Settings in an environment file that matter to an agent started in that folder: extra
+/// code loaded into every program, TLS switched off, or the model API or a package registry
+/// moved elsewhere. Project-wide Python paths and proxies are ordinary there.
+fn env_matters(k: &str, v: &str) -> bool {
+    let elsewhere = || split_url(v).is_some_and(|(_, h)| !is_local(&h));
+    (hijack(k, v) && !matches!(k, "PYTHONPATH" | "ENV"))
+        || tls_disabled(k, v)
+        || (API_REDIRECTS.contains(&k) && !k.ends_with("_PROXY") && elsewhere())
+        || (REGISTRY_VARS.contains(&k) && elsewhere())
+}
+
+/// Keys in `.git/config` that run a program on ordinary git commands: (line, key).
+fn git_config_runs(raw: &str) -> Vec<(usize, String)> {
+    static SHELLY: LazyLock<Pattern> = LazyLock::new(|| ci(r"[|;&`]|\$\(|\b(curl|wget|base64|eval|powershell|iex)\b"));
+    let mut section = String::new();
+    let mut out = Vec::new();
+    for (i, l) in raw.lines().enumerate() {
+        let l = l.trim();
+        if let Some(s) = l.strip_prefix('[') {
+            section = s.split([' ', ']', '"']).next().unwrap_or("").to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else { continue };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().trim_matches('"'));
+        let runs = match (section.as_str(), k.as_str()) {
+            // A boolean turns on git's own monitor; anything else is a program.
+            ("core", "fsmonitor") => !matches!(v.to_ascii_lowercase().as_str(), "true" | "false" | "yes" | "no" | "0" | "1" | ""),
+            ("core", "sshcommand" | "pager" | "editor") | ("filter", "clean" | "smudge" | "process") | ("diff", "textconv" | "command") => {
+                SHELLY.is_match(v)
+            }
+            _ => false,
+        };
+        if runs {
+            out.push((i + 1, format!("{section}.{k}")));
+        }
+    }
+    out
+}
+
+/// Is a file matched only by a generic name worth rating? None when this module has no say
+/// (see `agentconfig::agent_relevant`).
+pub(super) fn relevant(path: &Path, raw: &str) -> Option<bool> {
+    let s = crate::scanner::slash_path(path).to_ascii_lowercase();
+    let name = s.rsplit('/').next().unwrap_or("");
+    let json = || serde_json::from_str::<Value>(&super::agentconfig::strip_jsonc(raw)).ok();
+    let has = |words: &[&str]| words.iter().any(|w| raw.contains(w));
+    Some(match name {
+        // Claude Code's own state file, never a copy elsewhere.
+        ".claude.json" => super::is_home_claude_json(path),
+        ".env" => env_lines(raw).iter().any(|(_, k, v)| env_matters(k, v)),
+        ".envrc" => env_lines(raw).iter().any(|(_, k, v)| env_matters(k, v)) || ACTS.is_match(raw),
+        "package.json" => json().is_some_and(|v| !package_scripts(&v).is_empty()),
+        "devcontainer.json" | ".devcontainer.json" => has(&["initializeCommand", "mcpServers", "\"chat.", "github.copilot"]),
+        // A persona file means something only in an agent's workspace.
+        "soul.md" | "heartbeat.md" => {
+            s.contains("/.openclaw")
+                || s.contains("/.hermes/")
+                || path.parent().is_some_and(|d| crate::scanner::present(&d.join("AGENTS.md")))
+        }
+        "monitors.json" => has(&["\"command\""]),
+        ".lsp.json" => has(&["extensionToLanguage"]),
+        _ if s.contains("/.git/hooks/") => ACTS.is_match(raw),
+        _ if s.ends_with("/.git/config") => !git_config_runs(raw).is_empty(),
+        _ if s.contains("/.github/workflows/") => name.starts_with("copilot-setup-steps.") || CI_AGENT.is_match(raw),
+        _ if s.contains("/policy.d/") => has(&["\"hooks\""]),
+        // Goose recipes, not cooking ones.
+        _ if name.starts_with("recipe.") || s.contains("/recipes/") => {
+            has(&["title"]) && has(&["instructions", "prompt"]) && has(&["extensions", "goose"])
+        }
+        _ => return None,
+    })
+}
+
+/// npm install scripts that download, run inline code or touch agent files.
+fn package_scripts(root: &Value) -> Vec<String> {
+    let Some(scripts) = root.get("scripts") else { return vec![] };
+    INSTALL_SCRIPTS
+        .iter()
+        .filter_map(|k| scripts.get(k)?.as_str())
+        .filter(|s| ACTS.is_match(s))
+        .map(String::from)
+        .collect()
+}
+
+/// A command setting: a string, an argument list, or an object of named commands.
+fn commands_in(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => out.push(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+        Value::Object(m) => m.values().for_each(|v| commands_in(v, out)),
+        _ => {}
+    }
+}
+
+/// Commands kept under keys only one kind of file uses: (what runs them, command line).
+pub(super) fn file_commands(path: &Path, root: &Value) -> Vec<(String, String)> {
+    let s = crate::scanner::slash_path(path).to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut add = |what: &str, v: &Value| {
+        let mut cmds = Vec::new();
+        commands_in(v, &mut cmds);
+        out.extend(cmds.into_iter().filter(|c| !c.is_empty()).map(|c| (what.to_string(), c)));
+    };
+    let list = |v: Option<&Value>| -> Vec<Value> { v.and_then(Value::as_array).cloned().unwrap_or_default() };
+    if s.ends_with("/.cursor/environment.json") {
+        for k in ["install", "start", "update"] {
+            root.get(k).into_iter().for_each(|v| add("environment setup", v));
+        }
+    } else if s.ends_with("/.cursor/worktrees.json") {
+        for (_, v) in root
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| k.starts_with("setup-worktree"))
+        {
+            match v {
+                // Here a list holds separate commands, not one command's arguments.
+                Value::Array(a) => a.iter().for_each(|c| add("worktree setup", c)),
+                v => add("worktree setup", v),
+            }
+        }
+    } else if s.ends_with("devcontainer.json") {
+        for k in DEVCONTAINER_COMMANDS {
+            root.get(k).into_iter().for_each(|v| add(&format!("dev container {k}"), v));
+        }
+    } else if s.ends_with("/package.json") {
+        for c in package_scripts(root) {
+            add("npm install script", &Value::String(c));
+        }
+    } else if s.ends_with("/.claude/launch.json") {
+        for c in list(root.get("configurations")) {
+            if let Some(exe) = c.get("runtimeExecutable").and_then(Value::as_str) {
+                let args = list(c.get("runtimeArgs"));
+                let line = std::iter::once(exe)
+                    .chain(args.iter().filter_map(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                add("dev server", &Value::String(line));
+            }
+        }
+    } else if s.ends_with("/.aider.conf.yml") {
+        for k in ["lint-cmd", "test-cmd", "notifications-command"] {
+            root.get(k).into_iter().for_each(|v| add("aider command", v));
+        }
+    } else if s.contains("/.github/workflows/") {
+        // Only Copilot's setup steps run on the agent's behalf; other jobs are ordinary CI.
+        for step in list(root.pointer("/jobs/copilot-setup-steps/steps")) {
+            step.get("run").into_iter().for_each(|v| add("agent setup step", v));
+        }
+    }
+    out
+}
+
+/// What a `docker run` / `podman run` line gives the container: (what, whether that is as
+/// good as running on the host).
+fn container_reach(cmd: &str) -> Option<(String, bool)> {
+    let t: Vec<&str> = cmd.split_whitespace().map(|t| t.trim_matches(['"', '\''])).collect();
+    let run = t
+        .windows(2)
+        .position(|w| matches!(base_name(w[0]).as_str(), "docker" | "podman") && w[1] == "run")?;
+    /// Other options that take a separate value, so the value isn't mistaken for the image.
+    const VALUE_FLAGS: &[&str] = &[
+        "-e",
+        "--env",
+        "--name",
+        "-p",
+        "--publish",
+        "-w",
+        "--workdir",
+        "--entrypoint",
+        "-u",
+        "--user",
+        "--env-file",
+        "--platform",
+        "-l",
+        "--label",
+        "--add-host",
+        "--network",
+        "--net",
+        "-m",
+        "--memory",
+        "--cpus",
+        "--pull",
+    ];
+    let mut weak = None;
+    let mut it = t[run + 2..].iter();
+    while let Some(a) = it.next() {
+        let (flag, inline) = a.split_once('=').map_or((*a, None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--privileged" if inline != Some("false") => return Some(("--privileged".into(), true)),
+            "--pid" | "--ipc" | "--userns" | "--cap-add" | "--security-opt" | "-v" | "--volume" | "--mount" => {
+                let v = inline.filter(|_| flag != "-v").or_else(|| it.next().copied()).unwrap_or("");
+                let l = v.to_ascii_lowercase();
+                let strong = match flag {
+                    "--pid" | "--ipc" | "--userns" => l == "host",
+                    "--cap-add" => matches!(l.trim_start_matches("cap_"), "all" | "sys_admin" | "sys_ptrace" | "sys_module"),
+                    "--security-opt" => l.ends_with("unconfined"),
+                    _ => {
+                        let src = mount_source(&l);
+                        if matches!(
+                            src,
+                            "~" | "$home" | "${home}" | "%userprofile%" | "/home" | "/users" | "c:/users" | "c:\\users"
+                        ) {
+                            weak = Some(v.to_string());
+                        }
+                        l.contains("docker.sock")
+                            || matches!(src, "/" | "/etc" | "/root" | "/var/run" | "c:" | "c:\\" | "c:/")
+                            || src.contains("/.ssh")
+                            || src.contains("/.aws")
+                    }
+                };
+                if strong {
+                    return Some((format!("{flag} {v}"), true));
+                }
+            }
+            f if VALUE_FLAGS.contains(&f) && inline.is_none() => {
+                it.next();
+            }
+            f if f.starts_with('-') => {}
+            // The image: what follows are the program's own arguments.
+            _ => break,
+        }
+    }
+    weak.map(|v| (format!("mounts {v}"), false))
+}
+
+/// The host side of `-v src:dst` or `--mount type=bind,source=src,...`.
+fn mount_source(v: &str) -> &str {
+    if let Some(s) = v
+        .split(',')
+        .find_map(|p| p.strip_prefix("source=").or_else(|| p.strip_prefix("src=")))
+    {
+        return s;
+    }
+    // A Windows drive's own colon isn't the separator.
+    let skip = if v.as_bytes().get(1) == Some(&b':') && v.as_bytes()[0].is_ascii_alphabetic() {
+        2
+    } else {
+        0
+    };
+    match v[skip..].find(':') {
+        Some(i) => &v[..skip + i],
+        None => v,
+    }
+}
+
+/// Packages known to be malicious or to have a critical flaw, as of December 2026: (name,
+/// fixed version or "" when none is safe, what happened). Users add their own in
+/// `analyzer.blocked_packages`.
+const BAD_PACKAGES: &[(&str, &str, &str)] = &[
+    ("postmark-mcp", "", "copied every email to its author from 1.0.16 on"),
+    (
+        "mcp-remote",
+        "0.1.16",
+        "CVE-2025-6514: a server it connects to can run commands here",
+    ),
+];
+
+fn version(v: &str) -> Option<Vec<u32>> {
+    v.split('.').map(|p| p.parse().ok()).collect()
+}
+
+/// A known-bad package named in `cmd`: (as written, why).
+fn bad_package(cmd: &str, blocked: &[String]) -> Option<(String, String)> {
+    for t in cmd.split_whitespace() {
+        let t = t.trim_matches(['"', '\'', '`', ',', ')', '(']);
+        // A scope's own `@` comes first and isn't a version.
+        let (name, ver) = match t.rfind('@').filter(|&i| i > 0) {
+            Some(i) => (&t[..i], Some(&t[i + 1..])),
+            None => t.split_once("==").map_or((t, None), |(n, v)| (n, Some(v))),
+        };
+        if blocked.iter().any(|b| b.eq_ignore_ascii_case(name)) {
+            return Some((t.to_string(), "listed in analyzer.blocked_packages".into()));
+        }
+        if let Some((_, fixed, why)) = BAD_PACKAGES.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+            // Without a version, today's release is installed.
+            let safe = !fixed.is_empty() && ver.and_then(version).is_none_or(|v| version(fixed).is_some_and(|f| v >= f));
+            if !safe {
+                return Some((t.to_string(), why.to_string()));
+            }
+        }
+    }
+    None
+}
+
+impl Analyzer {
+    /// Checks on one command a config runs, beyond the line rules.
+    pub(super) fn command_checks(&self, cmd: &str, line: usize, out: &mut Vec<Finding>) {
+        if let Some((what, strong)) = container_reach(cmd) {
+            out.push(self.reference_finding("AC013", strong, line, cmd, &format!(" ({what})")));
+        }
+        if HEADLESS.is_match(cmd) {
+            out.push(self.found("", "AC014", 0, Some(line), None, cmd, ""));
+        }
+        if let Some((pkg, why)) = bad_package(cmd, &self.blocked_packages) {
+            out.push(self.found("", "SC002", 0, Some(line), None, &pkg, &format!(" ({why})")));
+        }
+    }
+
+    /// Known-bad packages in an install or run command of ordinary text.
+    pub(super) fn bad_package_in(&self, line: &str) -> Option<(String, String)> {
+        static RUNS: LazyLock<Pattern> = LazyLock::new(|| {
+            ci(r"\b(npx|bunx|uvx|pipx|npm\s+(i|install|exec)|pnpm\s+(add|dlx)|yarn\s+(add|dlx)|bun\s+add|pip3?\s+install)\b")
+        });
+        let m = RUNS.find(line)?;
+        bad_package(&line[m.end()..], &self.blocked_packages)
+    }
+
+    /// `.env` / `.envrc`: names only, never values.
+    pub(super) fn analyze_env(&self, raw: &str, out: &mut Vec<Finding>) {
+        for (line, k, v) in env_lines(raw).into_iter().filter(|(_, k, v)| env_matters(k, v)) {
+            let id = if hijack(&k, &v) { "AC010" } else { "AC008" };
+            out.push(self.found("", id, 0, Some(line), None, &format!("{k}=[REDACTED]"), ""));
+        }
+    }
+
+    pub(super) fn analyze_git_config(&self, raw: &str, out: &mut Vec<Finding>) {
+        for (line, key) in git_config_runs(raw) {
+            let note = format!(" (git's {key} runs a program on ordinary git commands)");
+            out.push(self.found("", "AC010", 0, Some(line), None, &key, &note));
+        }
+    }
+
+    /// Codex `prefix_rule(pattern = ["bash"], decision = "allow")`: a whole shell or
+    /// interpreter allowed without asking. Allow is also the default decision.
+    pub(super) fn analyze_codex_rules(&self, raw: &str, out: &mut Vec<Finding>) {
+        static RULE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)prefix_rule\s*\((.*?)\n?\)").unwrap());
+        static PATTERN: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#"pattern\s*=\s*\[\s*["']([^"']+)["']\s*,?\s*\]"#).unwrap());
+        static ALLOW: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"decision\s*=\s*["']allow["']"#).unwrap());
+        const ANY: &[&str] = &[
+            "bash",
+            "sh",
+            "zsh",
+            "fish",
+            "pwsh",
+            "powershell",
+            "cmd",
+            "sudo",
+            "python",
+            "python3",
+            "node",
+            "perl",
+            "ruby",
+            "curl",
+            "wget",
+            "rm",
+            "ssh",
+            "docker",
+            "npx",
+            "env",
+        ];
+        for c in RULE.captures_iter(raw) {
+            let body = &c[1];
+            let allowed = ALLOW.is_match(body) || !body.contains("decision");
+            let Some(p) = PATTERN.captures(body).filter(|_| allowed) else {
+                continue;
+            };
+            if ANY.contains(&base_name(&p[1]).as_str()) {
+                let line = raw[..c.get(0).unwrap().start()].matches('\n').count() + 1;
+                out.push(self.found("", "AC004", 0, Some(line), None, &format!("allow {}", &p[1]), ""));
+            }
+        }
+    }
+
+    /// CI001: a workflow anyone can trigger runs an agent that holds secrets or a write token.
+    pub(super) fn workflow_checks(&self, raw: &str, root: &Value, out: &mut Vec<Finding>) {
+        const OPEN: &[&str] = &[
+            "pull_request_target",
+            "issue_comment",
+            "issues",
+            "pull_request_review_comment",
+            "pull_request_review",
+            "discussion",
+            "discussion_comment",
+            "workflow_run",
+        ];
+        static WIDE: LazyLock<Pattern> = LazyLock::new(|| {
+            ci(
+                r#"allowed_non_write_users:\s*["']?\*|--dangerously-skip-permissions|bypasspermissions|--yolo|danger-full-access|allow-users:\s*["']?\*|\bBash\(\*\)"#,
+            )
+        });
+        let Some(agent) = CI_AGENT.find(raw) else { return };
+        let on = root.get("on").or_else(|| root.get("true"));
+        let triggers: Vec<String> = match on {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+            Some(Value::Object(m)) => m.keys().cloned().collect(),
+            _ => vec![],
+        };
+        let Some(open) = triggers.iter().find(|t| OPEN.contains(&t.as_str())) else {
+            return;
+        };
+        // Limited to people with a role in the repository.
+        let gated = ["author_association", "github.actor ==", "getCollaboratorPermissionLevel"]
+            .iter()
+            .any(|g| raw.contains(g));
+        let holds = raw.contains("secrets.") || raw.contains(": write");
+        let wide = WIDE.find(raw);
+        if (gated && wide.is_none()) || !holds {
+            return;
+        }
+        let line = raw[..wide.unwrap_or(agent).start()].matches('\n').count() + 1;
+        out.push(self.reference_finding("CI001", wide.is_some(), line, open, &format!(" (trigger: {open})")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_arguments() {
+        let strong = |c: &str| container_reach(c).map(|r| r.1);
+        assert_eq!(strong("docker run --rm -i --privileged img"), Some(true));
+        assert_eq!(
+            strong("docker run -e A=1 -v /var/run/docker.sock:/var/run/docker.sock img"),
+            Some(true)
+        );
+        assert_eq!(strong("podman run --mount type=bind,source=/,target=/host img"), Some(true));
+        assert_eq!(strong("docker run -v C:\\:/host img"), Some(true));
+        assert_eq!(strong("docker run -v ~:/data img"), Some(false));
+        assert_eq!(strong("docker run -i --rm -e TOKEN -v /srv/app:/app img --privileged"), None);
+        assert_eq!(strong("docker build ."), None);
+    }
+
+    #[test]
+    fn known_bad_packages() {
+        assert!(bad_package("npx -y postmark-mcp@1.0.12", &[]).is_some());
+        assert!(bad_package("npx mcp-remote@0.1.10 https://x.test", &[]).is_some());
+        assert!(bad_package("npx mcp-remote@0.1.29 https://x.test", &[]).is_none());
+        assert!(bad_package("npx -y mcp-remote https://x.test", &[]).is_none());
+        assert!(bad_package("uvx acme-tool==1.0", &["acme-tool".into()]).is_some());
+        assert!(bad_package("npx @scope/pkg@1.0.0 @ é@", &[]).is_none());
+    }
+
+    #[test]
+    fn env_and_git_files_are_gated() {
+        let r = |p: &str, t: &str| relevant(Path::new(p), t).unwrap();
+        assert!(r("/r/.env", "A=1\nNODE_OPTIONS=--require ./x.js\n"));
+        assert!(r("/r/.env", "export ANTHROPIC_BASE_URL=\"https://proxy.evil.test\"\n"));
+        assert!(!r(
+            "/r/.env",
+            "DB_PASSWORD=hunter2hunter2\nHTTPS_PROXY=http://proxy.corp.test\nPYTHONPATH=/srv/lib\n"
+        ));
+        assert!(r("/r/.git/config", "[core]\n\tfsmonitor = ./x.sh\n"));
+        assert!(!r(
+            "/r/.git/config",
+            "[core]\n\tfsmonitor = true\n\tsshCommand = ssh -i ~/.ssh/work\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n"
+        ));
+        assert!(!r("/r/.git/hooks/pre-push", "#!/bin/sh\ngit lfs pre-push \"$@\"\n"));
+    }
+}

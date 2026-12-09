@@ -17,12 +17,20 @@ use crate::enrich::Enricher;
 use crate::model::{Context, Finding};
 use crate::scanner::{self, FileData, ReadOutcome};
 
-/// Files followed per scanned file, and how many import hops deep.
-const MAX_TARGETS: usize = 20;
-const MAX_DEPTH: u32 = 2;
+/// Files followed per scanned file (past it, IMP003), and how many import hops deep
+/// (Claude Code follows four).
+const MAX_TARGETS: usize = 60;
+const MAX_DEPTH: u32 = 4;
+/// References to missing files recorded, so their creation is noticed.
+const MAX_MISSING: usize = 20;
+/// Files listed and read in a skill's own folder, and how deep it is walked.
+const MAX_SKILL_FILES: usize = 400;
+const MAX_SKILL_READS: usize = 100;
+const MAX_SKILL_DEPTH: usize = 6;
 
-const SCRIPT_EXT: &str = r"(?:sh|bash|zsh|ps1|psm1|py|js|mjs|cjs|ts|bat|cmd|rb|pl)";
-const PROJECT_DIR: &str = r#"(?:\$\{?CLAUDE_PROJECT_DIR\}?|\$\{workspaceFolder\})(?:\\?")?[/\\]"#;
+const SCRIPT_EXT: &str = r"(?:sh|bash|zsh|ps1|psm1|py|js|mjs|cjs|ts|mts|cts|bat|cmd|rb|pl|php)";
+const PROJECT_DIR: &str =
+    r#"(?:\$\{?(?:CLAUDE_PROJECT_DIR|CLAUDE_PLUGIN_ROOT|CLAUDE_SKILL_DIR)\}?|\$\{(?:workspaceFolder|extensionPath)\})(?:\\?")?[/\\]"#;
 const HOME_DIR: &str = r"(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)[/\\]";
 
 static IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -35,6 +43,14 @@ static RUN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r#"(?i)\b(?:run|execute|source|bash|sh|zsh|python3?|node|deno|bun|pwsh|powershell(?:\.exe)?|call)\s+(?:-\S+\s+)*[`'"]?((?:\.{{1,2}}[/\\]|/|{HOME_DIR}|{PROJECT_DIR})?[\w\-./\\]+\.{SCRIPT_EXT})\b|(?:^|[\s`'"(])((?:\.{{1,2}}[/\\]|{PROJECT_DIR})[\w\-./\\]+\.{SCRIPT_EXT})\b|(?:^|[\s`'"(])((?:\.{{1,2}}/|{PROJECT_DIR})(?:[\w\-.]+/)*[\w-]+)(?:$|[\s`'"),;])"#
     ))
+    .unwrap()
+});
+
+/// A document the text links to or tells the agent to read: `[x](docs/a.md)`, "read `a.md`".
+static LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\]\(\s*<?((?:\.{1,2}/)*[\w\-./]*[\w\-]\.(?:mdc?|txt))(?:#[^)\s]*)?>?\s*\)|\b(?:read|follow|load|open|consult)\s+(?:the\s+)?(?:file\s+)?[`"']?((?:\.{1,2}/)*[\w\-./]*[\w\-]\.(?:mdc?|txt))\b"#,
+    )
     .unwrap()
 });
 
@@ -51,16 +67,19 @@ fn system_path(p: &Path) -> bool {
             .is_some_and(|r| r.starts_with(":/windows/") || r.starts_with(":/program files"))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
-    Import,
+    // In the order they are followed, so decoy links can't use up the reads scripts need.
     Run,
+    Import,
+    /// A linked document: the agent may read it, so it counts half.
+    Link,
 }
 
 impl Kind {
     fn prefix(self) -> &'static str {
         match self {
-            Kind::Import => "IMP",
+            Kind::Import | Kind::Link => "IMP",
             Kind::Run => "RUN",
         }
     }
@@ -70,17 +89,17 @@ impl Kind {
 /// code blocks or code spans don't load, so only scripts are taken from those.
 fn references(text: &str) -> Vec<(Kind, String, usize)> {
     let mut out = Vec::new();
-    let mut fence = false;
-    for (i, line) in text.lines().enumerate() {
-        let t = line.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            fence = !fence;
-            continue;
-        }
-        if !fence {
-            let outside_spans: String = line.split('`').step_by(2).collect::<Vec<_>>().join(" ");
-            for c in IMPORT_RE.captures_iter(&outside_spans) {
+    let lines: Vec<&str> = text.lines().collect();
+    let fenced = crate::analyzer::fenced_lines(&lines);
+    for (i, line) in lines.iter().enumerate() {
+        if !fenced[i] {
+            for c in IMPORT_RE.captures_iter(&crate::analyzer::without_code_spans(line)) {
                 out.push((Kind::Import, c[1].to_string(), i));
+            }
+            for c in LINK_RE.captures_iter(line) {
+                if let Some(m) = c.get(1).or_else(|| c.get(2)) {
+                    out.push((Kind::Link, m.as_str().to_string(), i));
+                }
             }
         }
         for c in RUN_RE.captures_iter(line) {
@@ -90,6 +109,76 @@ fn references(text: &str) -> Vec<(Kind, String, usize)> {
         }
     }
     out
+}
+
+/// The scripts a config's command line runs: whatever `references` sees, the program itself
+/// when it is a path, and any argument that names a script (`"args": ["server.js"]`).
+fn command_scripts(cmd: &str) -> Vec<String> {
+    static SCRIPT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i)^[^:*]+\.{SCRIPT_EXT}$|^[a-z]:[^:*]+\.{SCRIPT_EXT}$")).unwrap());
+    let mut out: Vec<String> = references(cmd).into_iter().filter(|r| r.0 == Kind::Run).map(|r| r.1).collect();
+    for (i, t) in cmd.split_whitespace().enumerate() {
+        let t = t.replace(['"', '\''], "");
+        let t = t.trim_end_matches([';', ')', ',']);
+        if (SCRIPT.is_match(t) || (i == 0 && t.contains('/'))) && !t.contains("://") {
+            out.push(t.to_string());
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// Every reference in the file at `path`: the text's own and, for an agent config, the
+/// scripts its commands run and the instruction files its settings load.
+fn file_references(path: &Path, text: &str) -> Vec<(Kind, String, usize)> {
+    let mut out = references(text);
+    if crate::analyzer::is_agent_config(path) {
+        out.retain(|r| r.0 != Kind::Link);
+        for (cmd, line) in crate::analyzer::config_commands(path, text) {
+            out.extend(command_scripts(&cmd).into_iter().map(|s| (Kind::Run, s, line - 1)));
+        }
+        for (p, line) in crate::analyzer::config_loads(path, text) {
+            out.push((Kind::Import, p, line - 1));
+        }
+    }
+    out
+}
+
+/// The project an agent file belongs to: the folder holding its dot-folder (`.claude`,
+/// `.vscode`, …), or the plugin root for `hooks/hooks.json`. Hooks run from there.
+fn project_dir(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let dot = dir
+        .ancestors()
+        .find(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+    if let Some(d) = dot {
+        return d.parent().map(Path::to_path_buf);
+    }
+    dir.file_name()
+        .filter(|n| n.eq_ignore_ascii_case("hooks"))
+        .and(dir.parent())
+        .map(Path::to_path_buf)
+}
+
+/// Replace a leading plugin or skill variable with the folder it stands for.
+fn substitute(raw: &str, path: &Path) -> String {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let nearest = |marker: &str| dir.ancestors().take(8).find(|d| scanner::present(&d.join(marker)));
+    let (var, root) = if raw.contains("CLAUDE_PLUGIN_ROOT") {
+        (
+            "CLAUDE_PLUGIN_ROOT",
+            nearest(".claude-plugin").map(Path::to_path_buf).or_else(|| project_dir(path)),
+        )
+    } else if raw.contains("CLAUDE_SKILL_DIR") {
+        ("CLAUDE_SKILL_DIR", nearest("SKILL.md").map(Path::to_path_buf))
+    } else if raw.contains("extensionPath") {
+        ("extensionPath", nearest("gemini-extension.json").map(Path::to_path_buf))
+    } else {
+        return raw.to_string();
+    };
+    let rest = raw.split_once(var).map_or("", |(_, r)| r);
+    let rest = rest.trim_start_matches(['}', '"', '\\', '/']);
+    root.map_or_else(|| raw.to_string(), |r| r.join(rest).to_string_lossy().into_owned())
 }
 
 /// Join and normalize without touching the filesystem.
@@ -128,14 +217,34 @@ fn resolve(dir: &Path, raw: &str, project: Option<&Path>, home: Option<&Path>) -
     Some(out)
 }
 
-/// Where the references in `text` (a file in `dir`) point, resolved lexically against the
-/// repository `root`. Nothing is read or checked on disk; `scan --diff` uses this to find
-/// instruction files whose imports or scripts changed.
-pub fn referenced_paths(text: &str, dir: &Path, root: &Path) -> Vec<PathBuf> {
+/// Folders a relative reference in the file at `path` may start from. Scripts run from the
+/// project, so every base is tried; imports and links are relative to the file that has them.
+fn bases(kind: Kind, path: &Path, here: &Path, root: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = vec![here.to_path_buf()];
+    if kind == Kind::Run || crate::analyzer::is_agent_config(path) {
+        out.extend(project_dir(path));
+        out.extend(root.map(Path::to_path_buf));
+    }
+    let mut seen = HashSet::new();
+    out.retain(|b| seen.insert(b.clone()));
+    out
+}
+
+/// Where the references in `text` (the file at `path`) point, resolved lexically against the
+/// repository `root`. No target is read; `scan --diff` uses this to find instruction files
+/// whose imports or scripts changed.
+pub fn referenced_paths(text: &str, path: &Path, root: &Path) -> Vec<PathBuf> {
     let home = dirs::home_dir();
-    references(text)
+    let dir = path.parent().unwrap_or(root);
+    file_references(path, text)
         .into_iter()
-        .filter_map(|(_, raw, _)| resolve(dir, &raw, Some(root), home.as_deref()))
+        .flat_map(|(kind, raw, _)| {
+            let raw = substitute(&raw, path);
+            bases(kind, path, dir, Some(root))
+                .into_iter()
+                .filter_map(|b| resolve(&b, &raw, Some(root), home.as_deref()))
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -158,14 +267,16 @@ fn via_symlink(bound: &Path, target: &Path) -> bool {
 }
 
 /// The folder references must stay inside: the repository, or outside git the folder two
-/// levels up (a package's own `../../scripts`). Never a filesystem root or the home folder,
-/// which would let a file reach anything on the machine.
+/// levels up (a package's own `../../scripts`), or as far up as stays below the filesystem
+/// root and the home folder, which would let a file reach anything on the machine.
 fn import_bound(dir: &Path, git_root: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    let b = git_root
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| dir.ancestors().nth(2).unwrap_or(dir).to_path_buf());
-    let is_root = b.parent().is_none();
-    (!is_root && home != Some(b.as_path())).then_some(b)
+    let ok = |b: &&Path| b.parent().is_some() && !home.is_some_and(|h| h.starts_with(b));
+    let mut up: Vec<&Path> = match git_root {
+        Some(r) => vec![r],
+        None => dir.ancestors().take(3).collect(),
+    };
+    up.reverse();
+    up.into_iter().find(ok).map(Path::to_path_buf)
 }
 
 /// A file another one imports or runs, as last seen. Watching it is what lets a change to
@@ -216,91 +327,273 @@ pub fn effective_sha256(own: &str, targets: &[Target]) -> String {
     hex::encode(Sha256::digest(format!("{own}\n{}", parts.join("\n"))))
 }
 
-/// Findings from what `fd` imports or runs, to merge with its own, and the files followed.
-/// Imported instruction files are expanded too: what they say reaches the model as part of
-/// this file.
+/// State of one `expand` run.
+struct Follow<'a> {
+    an: &'a Analyzer,
+    enricher: &'a Enricher<'a>,
+    scan: &'a ScanConfig,
+    out: Vec<Finding>,
+    targets: Vec<Target>,
+    seen: HashSet<PathBuf>,
+    /// While reading a skill's folder: whether its repository is trusted.
+    in_skill: Option<bool>,
+}
+
+impl Follow<'_> {
+    /// Read and analyze one existing file below `root`. Returns its text for further hops.
+    fn read(&mut self, kind: Kind, target: &Path, root: &Path, line: usize, excerpt: &str) -> Option<String> {
+        let rel = target.strip_prefix(root).unwrap_or(target).to_string_lossy().replace('\\', "/");
+        let ReadOutcome::Read(tfd) = scanner::read_candidate(target, self.scan).ok()? else {
+            return None;
+        };
+        self.targets.push(Target {
+            path: target.to_path_buf(),
+            size: tfd.size,
+            mtime: tfd.mtime,
+            file_id: tfd.file_id.clone(),
+            sha256: Some(tfd.sha256.clone()),
+        });
+        if tfd.text.contains('\0') {
+            let note = format!(" (`{rel}` is binary)");
+            self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
+            return None;
+        }
+        if tfd.truncated {
+            let note = format!(" (`{rel}` is larger than scan.max_file_size)");
+            self.out.push(self.an.reference_finding("IMP004", true, line, excerpt, &note));
+        }
+        // A skill's own files share its git state; asking for each matters only where it can
+        // halve the weight.
+        let ask = self.in_skill.is_none_or(|trusted| trusted);
+        let tctx = if ask { self.enricher.git_state(&tfd) } else { Context::default() };
+        let clean = tctx.git_tracked == Some(true) && tctx.git_dirty == Some(false);
+        if tctx.git_root.is_some() && !clean && kind != Kind::Link {
+            let untracked = tctx.git_tracked != Some(true);
+            let state = if untracked {
+                "not tracked by git"
+            } else {
+                "edited since the last commit"
+            };
+            let note = format!(" (`{rel}` is {state})");
+            self.out.push(self.an.reference_finding("IMP002", untracked, line, excerpt, &note));
+        }
+        // Committed means reviewed only in a repository the user trusts.
+        let half = (clean && tctx.repo_trusted) || kind == Kind::Link;
+        self.out
+            .extend(self.an.analyze_reference(&tfd.text, kind.prefix(), line, &rel, half));
+        Some(tfd.text)
+    }
+
+    /// Everything else in a skill's folder. The agent can open or run any of it, so scripts
+    /// and documents are analyzed and files nobody can review by reading are listed (SK001).
+    fn skill_folder(&mut self, dir: &Path) {
+        let mut queue = vec![(dir.to_path_buf(), 0usize)];
+        let (mut listed, mut read) = (0usize, 0usize);
+        let mut left_out = false;
+        while let Some((d, depth)) = queue.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let (p, name) = (e.path(), e.file_name().to_string_lossy().to_lowercase());
+                let Ok(ft) = e.file_type() else { continue };
+                let rel = p.strip_prefix(dir).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                if ft.is_dir() {
+                    // A nested skill is a candidate of its own.
+                    if matches!(name.as_str(), ".git" | "node_modules" | ".venv" | "venv") || scanner::present(&p.join("SKILL.md")) {
+                        continue;
+                    }
+                    if depth < MAX_SKILL_DEPTH {
+                        queue.push((p, depth + 1));
+                    } else {
+                        left_out = true;
+                    }
+                    continue;
+                }
+                listed += 1;
+                if listed > MAX_SKILL_FILES {
+                    left_out = true;
+                    break;
+                }
+                if ft.is_symlink() {
+                    // Worked out on paper: following the link could reach a network share.
+                    let to = std::fs::read_link(&p).ok().map(|t| t.to_string_lossy().into_owned());
+                    let outside = to.and_then(|t| resolve(&d, &t, None, None)).is_none_or(|t| !t.starts_with(dir));
+                    if outside {
+                        self.out.push(
+                            self.an
+                                .reference_finding("SK001", true, 1, &rel, " (a link that leaves the skill's folder)"),
+                        );
+                    }
+                    continue;
+                }
+                if self.seen.contains(&p) {
+                    continue;
+                }
+                let ext = name.rsplit_once('.').map_or("", |(_, x)| x);
+                if let Some((what, serious)) = opaque(&p, ext) {
+                    self.out
+                        .push(self.an.reference_finding("SK001", serious, 1, &rel, &format!(" ({what})")));
+                    continue;
+                }
+                static SCRIPT: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("^{SCRIPT_EXT}$")).unwrap());
+                let kind = match ext {
+                    "md" | "mdc" | "txt" => Kind::Import,
+                    x if SCRIPT.is_match(x) => Kind::Run,
+                    _ => continue,
+                };
+                if read == MAX_SKILL_READS {
+                    left_out = true;
+                    continue;
+                }
+                read += 1;
+                self.seen.insert(p.clone());
+                let start = self.out.len();
+                self.read(kind, &p, dir, 1, &rel);
+                // Reference documents name `.env` and key files as a matter of course.
+                let mention = |f: &&mut Finding| f.category == "credential-access";
+                for f in self.out[start..].iter_mut().filter(|f| kind == Kind::Import && mention(f)) {
+                    self.an.halve(f);
+                }
+            }
+        }
+        if left_out {
+            self.out.push(
+                self.an
+                    .reference_finding("IMP003", false, 1, "", " (the skill's folder is too large)"),
+            );
+        }
+    }
+}
+
+/// Files in a skill that can't be reviewed by reading them: (what it is, serious).
+fn opaque(path: &Path, ext: &str) -> Option<(&'static str, bool)> {
+    match ext {
+        "pyc" | "pyo" => {
+            // __pycache__/x.cpython-312.pyc belongs to ../x.py; Python runs it unseen either way.
+            return Some(("Python bytecode, which runs instead of the source beside it", true));
+        }
+        "exe" | "dll" | "so" | "dylib" | "scr" | "com" | "msi" | "jar" | "class" | "node" | "wasm" | "bin" => {
+            return Some(("a compiled program or library", false))
+        }
+        "docx" | "xlsx" | "pptx" | "doc" | "xls" | "docm" | "xlsm" => return Some(("an Office document, whose text isn't scanned", false)),
+        "zip" | "7z" | "rar" | "gz" | "tgz" | "tar" | "xz" | "bz2" => return Some(("an archive, whose contents aren't scanned", false)),
+        _ => {}
+    }
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let program = head.starts_with(b"MZ\x90")
+        || head == *b"\x7fELF"
+        || matches!(head, [0xCF, 0xFA, 0xED, 0xFE] | [0xCE, 0xFA, 0xED, 0xFE] | [0xCA, 0xFE, 0xBA, 0xBE]);
+    program.then_some(("a compiled program under another name", true))
+}
+
+/// Findings from what `fd` imports, links to or runs, to merge with its own, and the files
+/// followed. Imported instruction files are expanded too: what they say reaches the model as
+/// part of this file. For a skill, its whole folder counts.
 pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileData, ctx: &Context) -> (Vec<Finding>, Vec<Target>) {
     let dir = fd.path.parent().unwrap_or(Path::new("."));
     let home = dirs::home_dir();
     let bound = import_bound(dir, ctx.git_root.as_deref(), home.as_deref());
     let user_dirs: Vec<PathBuf> = home.iter().flat_map(|h| USER_DIRS.iter().map(move |d| h.join(d))).collect();
-    let mut out = Vec::new();
-    let mut targets = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::from([fd.path.clone()]);
+    let project = ctx.git_root.clone().or_else(|| project_dir(&fd.path)).or_else(|| bound.clone());
+    let skill =
+        fd.path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md")) && home.as_deref() != Some(dir) && dir.parent().is_some();
+    let mut f = Follow {
+        an,
+        enricher,
+        scan,
+        out: Vec::new(),
+        targets: Vec::new(),
+        seen: HashSet::from([fd.path.clone()]),
+        in_skill: None,
+    };
     // Separate budgets: references to files that don't exist must not use up the reads.
-    // A missing reference costs one stat, so the work stays bounded by the text read.
+    // A missing reference costs one stat per base, so the work stays bounded by the text read.
     let (mut read, mut missing) = (0usize, 0usize);
-    // (text, its folder, depth, line in the scanned file that led here)
-    let mut queue = vec![(fd.text.clone(), dir.to_path_buf(), 0u32, None::<usize>)];
-    while let Some((text, here, depth, via)) = queue.pop() {
-        for (kind, raw, i) in references(&text) {
+    // (text, the file it came from, depth, line in the scanned file that led here)
+    let mut queue = vec![(fd.text.clone(), fd.path.clone(), 0u32, None::<usize>)];
+    'files: while let Some((text, from, depth, via)) = queue.pop() {
+        let here = from.parent().unwrap_or(dir).to_path_buf();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut refs = file_references(&from, &text);
+        refs.sort_by_key(|r| r.0);
+        for (kind, raw, i) in refs {
+            // Links are followed from the scanned file only, not from documents it links to.
+            if kind == Kind::Link && depth > 0 {
+                continue;
+            }
             let line = via.unwrap_or(i + 1);
-            let Some(target) = resolve(&here, &raw, bound.as_deref(), home.as_deref()) else {
-                continue;
-            };
-            if kind == Kind::Run && system_path(&target) {
-                continue;
-            }
-            let inside = bound.as_ref().is_some_and(|b| target.starts_with(b)) || user_dirs.iter().any(|u| target.starts_with(u));
-            let Ok(meta) = std::fs::symlink_metadata(&target) else {
-                if inside && missing < MAX_TARGETS && seen.insert(target.clone()) {
-                    missing += 1;
-                    targets.push(Target::missing(target));
-                }
-                continue;
-            };
-            let root = if let Some(b) = bound.as_ref().filter(|b| target.starts_with(b)) {
-                b
-            } else if let Some(u) = user_dirs.iter().find(|u| target.starts_with(u)) {
-                u
-            } else {
-                if ctx.git_root.is_some() && seen.insert(target.clone()) {
-                    let excerpt = text.lines().nth(i).unwrap_or("");
-                    out.push(an.reference_finding("IMP001", false, line, excerpt, &format!(" (`{raw}`)")));
-                }
-                continue;
-            };
-            if !meta.is_file() || via_symlink(root, &target) || !seen.insert(target.clone()) {
-                continue;
-            }
-            if read == MAX_TARGETS {
-                return (out, targets);
-            }
-            read += 1;
-            let Ok(ReadOutcome::Read(tfd)) = scanner::read_candidate(&target, scan) else {
-                continue;
-            };
-            targets.push(Target {
-                path: target.clone(),
-                size: tfd.size,
-                mtime: tfd.mtime,
-                file_id: tfd.file_id.clone(),
-                sha256: Some(tfd.sha256.clone()),
-            });
-            if tfd.text.contains('\0') {
-                continue;
-            }
-            let rel = target.strip_prefix(root).unwrap_or(&target).to_string_lossy().replace('\\', "/");
-            let tctx = enricher.enrich(&tfd);
-            let clean = tctx.git_tracked == Some(true) && tctx.git_dirty == Some(false);
-            if tctx.git_root.is_some() && !clean {
-                let untracked = tctx.git_tracked != Some(true);
-                let state = if untracked {
-                    "not tracked by git"
-                } else {
-                    "edited since the last commit"
+            let excerpt = lines.get(i).copied().unwrap_or("");
+            let written = substitute(&raw, &from);
+            // Every base that has such a file counts: a harmless decoy next to the config
+            // must not stand in for the script the project folder really runs.
+            for base in bases(kind, &from, &here, ctx.git_root.as_deref()) {
+                let Some(target) = resolve(&base, &written, project.as_deref(), home.as_deref()) else {
+                    continue;
                 };
-                let excerpt = text.lines().nth(i).unwrap_or("");
-                out.push(an.reference_finding("IMP002", untracked, line, excerpt, &format!(" (`{rel}` is {state})")));
-            }
-            out.extend(an.analyze_reference(&tfd.text, kind.prefix(), line, &rel, clean));
-            if kind == Kind::Import && depth + 1 < MAX_DEPTH {
-                let next = target.parent().unwrap_or(root).to_path_buf();
-                queue.push((tfd.text, next, depth + 1, Some(line)));
+                if kind == Kind::Run && system_path(&target) {
+                    continue;
+                }
+                // `skill_folder` reads a skill's own documents, at full weight.
+                if kind == Kind::Link && skill && target.starts_with(dir) {
+                    continue;
+                }
+                // A share named by the text, or reached through a link, is reported, never touched.
+                let in_project = bound.as_ref().is_some_and(|b| target.starts_with(b));
+                if (scanner::is_network_path(&target) && !in_project) || scanner::links_to_network(&target) {
+                    if f.seen.insert(target) {
+                        f.out
+                            .push(an.reference_finding("IMP001", false, line, excerpt, &format!(" (`{raw}`, a network path)")));
+                    }
+                    continue;
+                }
+                let in_bound = bound.as_ref().filter(|b| target.starts_with(b));
+                let root = in_bound.or_else(|| user_dirs.iter().find(|u| target.starts_with(u))).cloned();
+                let Ok(meta) = std::fs::symlink_metadata(&target) else {
+                    if root.is_some() && kind != Kind::Link && missing < MAX_MISSING && f.seen.insert(target.clone()) {
+                        missing += 1;
+                        f.targets.push(Target::missing(target));
+                    }
+                    continue;
+                };
+                let Some(root) = root else {
+                    if ctx.git_root.is_some() && kind != Kind::Link && meta.is_file() && f.seen.insert(target) {
+                        f.out
+                            .push(an.reference_finding("IMP001", false, line, excerpt, &format!(" (`{raw}`)")));
+                    }
+                    continue;
+                };
+                if via_symlink(&root, &target) {
+                    if kind != Kind::Link && target.is_file() && f.seen.insert(target) {
+                        f.out
+                            .push(an.reference_finding("IMP004", false, line, excerpt, &format!(" (`{raw}` is a symlink)")));
+                    }
+                    continue;
+                }
+                if !meta.is_file() || !f.seen.insert(target.clone()) {
+                    continue;
+                }
+                if read == MAX_TARGETS {
+                    let note = format!(" (only the first {MAX_TARGETS} were read)");
+                    f.out.push(an.reference_finding("IMP003", false, line, excerpt, &note));
+                    break 'files;
+                }
+                read += 1;
+                if let Some(text) = f.read(kind, &target, &root, line, excerpt) {
+                    if kind == Kind::Import && depth < MAX_DEPTH {
+                        queue.push((text, target, depth + 1, Some(line)));
+                    }
+                }
             }
         }
     }
-    (out, targets)
+    if skill {
+        f.in_skill = Some(ctx.repo_trusted);
+        f.skill_folder(dir);
+    }
+    (f.out, f.targets)
 }
 
 #[cfg(test)]
@@ -386,10 +679,14 @@ mod tests {
         );
         assert_eq!(
             import_bound(Path::new("/x/y"), None, Some(home)),
-            None,
+            Some(PathBuf::from("/x")),
             "two levels up from /x/y is /"
         );
-        assert_eq!(import_bound(Path::new("/home/u/a/b"), None, Some(home)), None);
+        assert_eq!(
+            import_bound(Path::new("/home/u/a/b"), None, Some(home)),
+            Some(PathBuf::from("/home/u/a"))
+        );
+        assert_eq!(import_bound(home, None, Some(home)), None);
         assert_eq!(import_bound(Path::new("/q/a/b"), Some(Path::new("/")), None), None);
         assert_eq!(import_bound(Path::new("/q/a/b"), None, None), Some(PathBuf::from("/q")));
     }
@@ -427,7 +724,7 @@ mod tests {
         assert!(read.contains(&dir.join("real.md").as_path()), "{read:?}");
         assert!(read.contains(&dir.join("real.sh").as_path()), "{read:?}");
         // Missing ones are still recorded (to notice their creation), up to their own cap.
-        assert_eq!(targets.iter().filter(|t| t.sha256.is_none()).count(), MAX_TARGETS);
+        assert_eq!(targets.iter().filter(|t| t.sha256.is_none()).count(), MAX_MISSING);
     }
 
     #[test]

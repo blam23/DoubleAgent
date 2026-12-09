@@ -64,7 +64,10 @@ pub fn available() -> bool {
 
 /// The nearest folder at or above `start` holding `.git` (a folder, or a file in worktrees).
 pub fn repo_root(start: &Path) -> Option<PathBuf> {
-    start.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+    start
+        .ancestors()
+        .find(|d| crate::scanner::present(&d.join(".git")))
+        .map(Path::to_path_buf)
 }
 
 /// `root` joined with a repo-relative `/` path, with native separators.
@@ -267,10 +270,13 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
         let Ok(ReadOutcome::Read(fd)) = scanner::read_candidate(&p, scan) else {
             continue;
         };
-        let dir = p.parent().unwrap_or(root);
-        if crate::imports::referenced_paths(&fd.text, dir, root)
-            .iter()
-            .any(|r| touched.contains(&path_key(r)))
+        // A skill is its whole folder.
+        let skill = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"));
+        let folder = p.parent().filter(|d| skill && *d != root).map(path_key);
+        if folder.is_some_and(|d| touched.iter().any(|t| t.starts_with(&d)))
+            || crate::imports::referenced_paths(&fd.text, &p, root)
+                .iter()
+                .any(|r| touched.contains(&path_key(r)))
         {
             add(p, &mut out);
         }

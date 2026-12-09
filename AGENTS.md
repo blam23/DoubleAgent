@@ -8,7 +8,7 @@ DoubleAgent is a Rust CLI that finds agent instruction files (`AGENTS.md`, `CLAU
 cargo build
 cargo fmt --check                # rustfmt.toml: max_width = 140
 cargo clippy --all-targets       # keep it at zero warnings
-cargo test                       # unit tests + tests/{e2e,cli,watch,monitor,lsp,workflow,corpus}.rs
+cargo test                       # unit tests + tests/{e2e,cli,coverage,watch,monitor,lsp,workflow,corpus}.rs
 ```
 
 Run all four before calling a change done. On Windows the build needs the MSVC toolchain (SQLite is compiled from source).
@@ -24,6 +24,8 @@ Run all four before calling a change done. On Windows the build needs the MSVC t
 | `src/enrich.rs` | Provenance facts: git, dependency folders, parents, symlinks |
 | `src/watch.rs` | Live monitor: `Batcher` turns watcher events into batches; reconcile catches dropped events |
 | `src/imports.rs` | Files an instruction file imports (`@path`) or tells the agent to run; analyzed as `IMP:` / `RUN:` findings, never executed |
+| `src/analyzer/special.rs` | Generic files that matter to an agent (environment files, git config, workflows, manifests), container and package checks |
+| `src/inspect.rs` | `inspect`, `launch` and `mcp-tools`: what an agent in a folder would load |
 | `src/scanner.rs` | Directory walk, candidate matching, single-handle reads and hashing |
 | `src/policy.rs`, `src/output.rs`, `src/redact.rs` | Actions (notify, hook, quarantine), renderers, webhook redaction |
 | `src/lsp/` | `doubleagent-lsp` language server (stdio): diagnostics on editor buffers via `Engine::evaluate_buffer`; talks to a running service through `service::probe` / `fetch_reports` |
@@ -61,6 +63,7 @@ Run all four before calling a change done. On Windows the build needs the MSVC t
 
 - Integration tests create their temp folders with the `doubleagent-test-` prefix. A monitor running on the same machine (desktop app or daemon) can skip them with `exclude_globs = ["**/AppData/Local/Temp/doubleagent-test-*/**"]` in its own config; this is not a default, so it never hides real files on other machines.
 
+- `tests/coverage.rs` covers ways a hostile repository could hide from a scan, and `inspect`, `launch` and `mcp-tools`.
 - `tests/e2e.rs` drives the binary end to end through `scan`.
 - `tests/cli.rs` covers the other commands and actions (quarantine and restore, hooks, webhook, output formats, `report`, `allow`, `config`).
 - `tests/monitor.rs` drives `watch::run_controlled` in process, the way the desktop app does (Scan now, Pause, Resume, Quit).

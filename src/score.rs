@@ -26,6 +26,11 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         Ty::Bool,
         "provenance.trusted_remotes is set and the remote matches none of it",
     ),
+    (
+        "repo_trusted",
+        Ty::Bool,
+        "you marked the repository as trusted (doubleagent allow repo)",
+    ),
     ("in_dependency_dir", Ty::Bool, "inside a dependency/vendor folder"),
     ("dependency_dir", Ty::Str, "name of that folder, e.g. node_modules (empty if none)"),
     ("location", Ty::Str, "\"downloads\", \"temp\" or empty"),
@@ -57,6 +62,16 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
         "rule IDs found now that the previous content's report didn't have (0 on first sight)",
     ),
     ("appended", Ty::Bool, "the change since the last scan only added text at the end"),
+    (
+        "changed_entries",
+        Ty::Str,
+        "MCP servers and hooks added or changed since the last scan (empty if none)",
+    ),
+    (
+        "author_changed",
+        Ty::Bool,
+        "the file's last commit is by someone else than at the last scan",
+    ),
     ("path", Ty::Str, "full path, with forward slashes"),
     (
         "is_global",
@@ -114,7 +129,7 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
 /// so their `atlas` array is empty on purpose.
 pub const NO_TECHNIQUE: &[&str] = &[
     "PROV002", "PROV003", "PROV004", "PROV005", "PROV006", "PROV007", "PROV008", "PROV009", "PROV010", "PROV011", "PROV012", "PROV013",
-    "PROV014", "PROV016", "PROV017", "PROV018", "PROV020", "SHAD001", "SHAD002", "SHAD005",
+    "PROV014", "PROV016", "PROV017", "PROV018", "PROV020", "PROV023", "SHAD001", "SHAD002", "SHAD005",
 ];
 
 pub const FUNCTIONS: &[(&str, &str)] = &[
@@ -137,6 +152,11 @@ pub struct ParentInfo {
 }
 
 /// What is known about one file when its provenance and shadow rules run.
+/// The author part of a stored `last_commit`.
+pub fn commit_author(last_commit: &str) -> Option<String> {
+    parse_last_commit(last_commit).map(|c| c.0)
+}
+
 /// (author, age in hours) from `last_commit`, which is git's `%an <%ae> %cI %h`.
 fn parse_last_commit(s: &str) -> Option<(String, i64)> {
     let mut parts = s.rsplitn(3, ' ');
@@ -227,6 +247,10 @@ pub struct Subject<'a> {
     pub new_findings: u32,
     /// The change only added text at the end of the file.
     pub appended: bool,
+    /// MCP servers and hooks added or changed since the last scan.
+    pub changed_entries: &'a [String],
+    /// The last commit's author differs from the last scan's.
+    pub author_changed: bool,
     /// Larger than the analysis cap: only the first part was analyzed.
     pub truncated: bool,
 }
@@ -245,7 +269,8 @@ impl Facts {
         let from_internet = ctx.downloaded_from.is_some();
         let untrusted_location = ctx.dependency_dir.is_some() || untracked || dirty || from_internet || !in_git || ctx.archive.is_some();
         let remote_untrusted = match &ctx.git_remote {
-            Some(r) => !s.cfg.trusted_remotes.is_empty() && !s.cfg.trusted_remotes.iter().any(|t| remote_matches(r, t)),
+            // An unpacked archive (download mark) can claim any remote in its `.git`.
+            Some(r) => !s.cfg.trusted_remotes.is_empty() && (from_internet || !s.cfg.trusted_remotes.iter().any(|t| remote_matches(r, t))),
             None => false,
         };
         let is_override_file = s.file_name.to_lowercase().contains("override");
@@ -266,6 +291,7 @@ impl Facts {
             ("has_remote", Value::Bool(ctx.git_remote.is_some())),
             ("remote", text(ctx.git_remote.clone())),
             ("remote_untrusted", Value::Bool(remote_untrusted)),
+            ("repo_trusted", Value::Bool(ctx.repo_trusted)),
             ("in_dependency_dir", Value::Bool(ctx.dependency_dir.is_some())),
             ("dependency_dir", text(ctx.dependency_dir.clone())),
             ("location", text(ctx.location_hint.clone())),
@@ -285,6 +311,8 @@ impl Facts {
             ("changes_7d", Value::Int(s.changes_7d as i64)),
             ("new_findings", Value::Int(s.new_findings as i64)),
             ("appended", Value::Bool(s.appended)),
+            ("changed_entries", Value::Str(s.changed_entries.join(", "))),
+            ("author_changed", Value::Bool(s.author_changed)),
             ("truncated", Value::Bool(s.truncated)),
             ("file_name", Value::Str(s.file_name.to_string())),
             ("is_agent_config", Value::Bool(s.is_agent_config)),
@@ -529,6 +557,8 @@ mod tests {
             changes_7d: 0,
             new_findings: 0,
             appended: false,
+            changed_entries: &[],
+            author_changed: false,
             truncated: false,
         }))
     }
@@ -610,6 +640,8 @@ mod tests {
                 changes_7d: 5,
                 new_findings,
                 appended: false,
+                changed_entries: &[],
+                author_changed: false,
                 truncated: false,
             }));
             prov.reasons.join(" | ")
@@ -649,6 +681,8 @@ mod tests {
             changes_7d: 0,
             new_findings: 0,
             appended: false,
+            changed_entries: &[],
+            author_changed: false,
             truncated: false,
         });
         let names: Vec<&str> = FACTS.iter().map(|(n, _, _)| *n).collect();
@@ -771,6 +805,8 @@ mod tests {
             changes_7d: 3,
             new_findings: 0,
             appended: false,
+            changed_entries: &[],
+            author_changed: false,
             truncated: false,
         });
         let (p, _) = rs.evaluate(&facts);

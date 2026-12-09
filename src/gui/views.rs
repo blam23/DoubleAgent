@@ -509,8 +509,34 @@ impl DoubleAgentApp {
                 });
             });
 
+        let waiting = self.reports.iter().filter(|r| r.needs_review).count();
+        self.review_only &= waiting > 0;
+        if waiting > 0 {
+            egui::Panel::top("verdicts_review")
+                .show_separator_line(false)
+                .frame(Frame::new().inner_margin(Margin {
+                    left: 36,
+                    right: 36,
+                    top: 0,
+                    bottom: 12,
+                }))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = if self.review_only { "Show all" } else { "Show them" };
+                        if button(ui, None, label).clicked() {
+                            self.review_only = !self.review_only;
+                        }
+                        ui.label(semibold("Needs review after update", 14.0));
+                        caption(
+                            ui,
+                            format!("{waiting} unchanged file(s) rate higher under the new rules. Nothing was moved."),
+                        );
+                    });
+                });
+        }
+
         let now = chrono::Utc::now();
-        let shown = self.verdict_view.apply(
+        let mut shown = self.verdict_view.apply(
             self.reports.iter().map(|r| Entry {
                 ts: &r.scanned_at,
                 score: r.scores.final_score,
@@ -519,6 +545,7 @@ impl DoubleAgentApp {
             }),
             now,
         );
+        shown.retain(|&i| !self.review_only || self.reports[i].needs_review);
         let mut clicked = None;
         egui::Panel::left("verdict_list")
             .resizable(true)
@@ -630,7 +657,38 @@ impl DoubleAgentApp {
             {
                 self.quarantine_selected(report);
             }
+            if report.needs_review
+                && button(ui, None, "Allow file")
+                    .on_hover_text("Pin this file as it is now. Any later change is reviewed again.")
+                    .clicked()
+            {
+                self.allow_reviewed(report);
+            }
+            if let Some(root) = report.context.git_root.as_ref().filter(|_| !report.context.repo_trusted) {
+                if button(ui, None, "Trust repository")
+                    .on_hover_text(
+                        "Only for code you own or have reviewed. Its committed baseline then counts, and findings in its committed scripts count half.",
+                    )
+                    .clicked()
+                {
+                    self.trust_repository(root);
+                }
+            }
         });
+        if report.needs_review {
+            ui.add_space(4.0);
+            caption(
+                ui,
+                "This file hasn't changed; the updated rules rate it higher. Quarantine or allow it to clear it from the review list.",
+            );
+        }
+        if report.accepted > 0 {
+            ui.add_space(4.0);
+            caption(
+                ui,
+                format!("{} finding(s) left out: accepted by this repository's baseline", report.accepted),
+            );
+        }
         ui.add_space(12.0);
         score_tiles(ui, report);
         findings_view(ui, report);
@@ -702,6 +760,35 @@ impl DoubleAgentApp {
         if let Some(action) = action {
             self.run_options_action(action);
         }
+    }
+
+    fn allow_reviewed(&mut self, report: &Report) {
+        match Store::open(&self.db_path).and_then(|s| s.allow_reviewed(report)) {
+            Ok(()) => {
+                if let Some(r) = self.reports.iter_mut().find(|r| r.path == report.path) {
+                    r.needs_review = false;
+                }
+                self.status = format!("Allowed {}", report.path.display());
+            }
+            Err(error) => self.status = format!("Could not allow the file: {error:#}"),
+        }
+    }
+
+    /// Takes effect at the next scan, which re-rates the repository's files.
+    fn trust_repository(&mut self, root: &Path) {
+        let commit = doubleagent::enrich::head_commit(root);
+        let added = Store::open(&self.db_path).and_then(|s| {
+            s.add_allow(
+                "repo",
+                &root.to_string_lossy(),
+                commit.as_deref(),
+                Some("trusted in the desktop app"),
+            )
+        });
+        self.status = match added {
+            Ok(_) => format!("Trusted {}. Scan now to re-rate its files.", root.display()),
+            Err(error) => format!("Could not trust the repository: {error:#}"),
+        };
     }
 
     fn quarantine_selected(&mut self, report: &Report) {

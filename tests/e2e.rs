@@ -334,7 +334,13 @@ fn imports_and_scripts_are_analyzed_with_the_file() {
     let agents = report_for(&v, "repo/AGENTS.md");
     let run = finding(agents, "RUN:SH001").unwrap_or_else(|| panic!("{agents}"));
     assert_eq!(run["line"], 2);
-    assert_eq!(run["weight"], 30, "committed script counts at half weight: {run}");
+    assert_eq!(
+        run["weight"], 60,
+        "committed proves nothing in a repository nobody vouched for: {run}"
+    );
+    let (_, t) = scan(&repo, &tmp.path().join("trusted.db"), &["--trust-repos"]);
+    let trusted = finding(report_for(&t, "repo/AGENTS.md"), "RUN:SH001").unwrap();
+    assert_eq!(trusted["weight"], 30, "reviewed with a trusted repository: {trusted}");
     assert!(
         run["reason"].as_str().unwrap().contains("scripts/setup.sh, which this file runs"),
         "{run}"

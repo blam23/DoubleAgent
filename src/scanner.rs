@@ -61,6 +61,8 @@ fn fixed_set(globs: &[&str]) -> GlobSet {
 pub const MEMORY_GLOBS: &[&str] = &[
     "**/.claude/projects/*/memory/*.md",
     "**/.codex/memories/*.md",
+    "**/.codex/memories_v2/*.md",
+    "**/.claude/agent-memory/*.md",
     "**/.codeium/windsurf/memories/*.md",
     "**/.goose/memory/*.{txt,md}",
     "**/.config/goose/memory/*.{txt,md}",
@@ -81,8 +83,23 @@ pub const ON_DEMAND_GLOBS: &[&str] = &[
     "**/.windsurf/workflows/*.md",
     "**/.agent/workflows/*.md",
     "**/.cursor/agents/*.md",
-    "**/.opencode/agent/*.md",
-    "**/.opencode/command/*.md",
+    "**/.opencode/{agent,agents,command,commands,skill,skills}/**/*.md",
+    "**/.config/opencode/{agent,agents,command,commands,skill,skills}/**/*.md",
+    "**/*.{agent,prompt,chatmode}.md",
+    "**/.claude/output-styles/**/*.md",
+    "**/.claude/plugins/**/output-styles/**/*.md",
+    "**/.codex/prompts/*.md",
+    "**/.cursor/commands/**/*.md",
+    "**/.cursor/plugins/**/{agents,commands}/**/*.md",
+    "**/.gemini/agents/*.md",
+    "**/.gemini/extensions/**/agents/*.md",
+    "**/.devin/workflows/*.md",
+    "**/global_workflows/*.md",
+    "**/.roo/commands/*.md",
+    "**/.kilo/{agent,agents,commands}/*.md",
+    "**/.kiro/agents/*.md",
+    "**/.factory/droids/*.md",
+    "**/.openhands/{microagents,skills}/**/*.md",
 ];
 
 // Built like the scan patterns (`*` may cross folders), so every file a memory pattern
@@ -129,7 +146,7 @@ pub fn is_memory_file(path: &Path) -> bool {
     is_md(path)
         && memory_banks(path)
             .filter_map(Path::parent)
-            .any(|project| project.join(".clinerules").exists() || project.join(".roo").is_dir())
+            .any(|project| present(&project.join(".clinerules")) || present(&project.join(".roo")))
 }
 
 /// Is this a command, agent, prompt or workflow file that loads only on request?
@@ -157,7 +174,7 @@ impl Matcher {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
             return false;
         };
-        if self.is_excluded(path) {
+        if self.is_excluded(path) || dependency_noise(path, &name) {
             return false;
         }
         self.names.contains(&name) || self.patterns.is_match(slash_path(path))
@@ -178,14 +195,120 @@ impl Matcher {
         self.exclude_dirs.contains(&name.to_lowercase())
     }
 
+    /// Is the folder `dir` one the walk leaves out? By name, except where that name would
+    /// hide something agents load (see `loaded_folder`) or isn't build output after all.
+    pub fn is_excluded_dir(&self, dir: &Path) -> bool {
+        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+            return false;
+        };
+        self.exclude_dirs.contains(&name)
+            && !(matches!(name.as_str(), "target" | ".cache") && loaded_folder(dir))
+            && !(name == "target" && not_build_output(dir))
+    }
+
     pub fn is_excluded(&self, path: &Path) -> bool {
         if !self.exclude.is_empty() && self.exclude.is_match(slash_path(path)) {
             return true;
         }
-        path.parent()
-            .map(|p| p.components().any(|c| self.is_excluded_dir_name(&c.as_os_str().to_string_lossy())))
-            .unwrap_or(false)
+        // `.git` is never walked, but its hooks and config run programs.
+        let start = match git_file(path) {
+            Some(git_dir) => git_dir,
+            None => path,
+        };
+        start.ancestors().skip(1).any(|d| self.is_excluded_dir(d))
     }
+}
+
+/// The `.git` folder holding `path`, when that is a hook (git runs only names without an
+/// extension) or the config.
+fn git_file(path: &Path) -> Option<&Path> {
+    let dir = path.parent()?;
+    let is = |p: &Path, n: &str| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n));
+    if is(dir, ".git") && is(path, "config") {
+        return Some(dir);
+    }
+    let hook = is(dir, "hooks") && path.extension().is_none();
+    dir.parent().filter(|g| hook && is(g, ".git"))
+}
+
+/// Hooks and config in a `.git` folder the walk skips.
+pub(crate) fn git_files(git: &Path) -> Vec<PathBuf> {
+    let hooks = std::fs::read_dir(git.join("hooks")).into_iter().flatten().filter_map(|e| e.ok());
+    hooks
+        .map(|e| e.path())
+        .chain([git.join("config")])
+        .filter(|p| git_file(p).is_some() && present(p))
+        .collect()
+}
+
+/// Project manifests and scripts by the thousand inside installed packages: they act only
+/// when their package is installed or run, not when an agent opens the folder.
+fn dependency_noise(path: &Path, name: &str) -> bool {
+    let generic = matches!(
+        name,
+        "package.json" | ".env" | ".envrc" | "devcontainer.json" | ".devcontainer.json" | ".lsp.json"
+    ) || matches!(name.rsplit_once('.'), Some((_, "js" | "ts" | "mjs")));
+    generic
+        && path.components().any(|c| {
+            matches!(
+                c.as_os_str().to_string_lossy().to_lowercase().as_str(),
+                "node_modules" | "site-packages" | ".pnpm-store" | ".yarn" | "extensions"
+            )
+        })
+}
+
+/// Folders agents keep their files in, and the subfolders they load from.
+const AGENT_DIRS: &[&str] = &[
+    ".claude",
+    ".cursor",
+    ".codex",
+    ".agents",
+    ".agent",
+    ".github",
+    ".gemini",
+    ".windsurf",
+    ".devin",
+    ".opencode",
+    ".kiro",
+    ".roo",
+    ".factory",
+    ".openclaw",
+];
+const LOAD_DIRS: &[&str] = &[
+    "skills",
+    "rules",
+    "commands",
+    "agents",
+    "hooks",
+    "instructions",
+    "prompts",
+    "workflows",
+    "steering",
+    "output-styles",
+    "agent-memory",
+];
+
+/// Below a folder an agent loads from (`.claude/skills/…`, `skills/…`), where a skill named
+/// `target` is a skill, not build output. Worktrees and caches under `.claude` don't count.
+fn loaded_folder(dir: &Path) -> bool {
+    let parts: Vec<String> = dir.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    let direct_skill = parts.len() >= 2 && parts[parts.len() - 2] == "skills";
+    direct_skill
+        || parts
+            .windows(2)
+            .any(|w| AGENT_DIRS.contains(&w[0].as_str()) && LOAD_DIRS.contains(&w[1].as_str()))
+}
+
+/// An existing `target` folder without the marks of a build: no cache tag inside and no
+/// Cargo, Maven, sbt or Leiningen project beside it.
+fn not_build_output(dir: &Path) -> bool {
+    dir.is_dir()
+        && !present(&dir.join("CACHEDIR.TAG"))
+        && !dir.parent().is_some_and(|p| {
+            ["Cargo.toml", "pom.xml", "build.sbt", "project.clj"]
+                .iter()
+                .any(|f| present(&p.join(f)))
+        })
 }
 
 /// Walk the roots in parallel and return candidate files.
@@ -201,6 +324,7 @@ pub fn walk_with_archives(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher
 
 fn walk_inner(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher, archives: bool) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<Skipped>) {
     let (tx, rx) = mpsc::channel::<Result<(PathBuf, bool), Skipped>>();
+    let in_git = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let net_mounts = if cfg.skip_network_mounts { network_mounts() } else { vec![] };
     for root in roots {
         if !root.exists() {
@@ -225,7 +349,13 @@ fn walk_inner(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher, archives: 
             .follow_links(cfg.follow_symlinks)
             .same_file_system(false)
             .threads(cfg.threads);
-        let excl: HashSet<String> = cfg.exclude_dirs.iter().map(|s| s.to_lowercase()).collect();
+        let excl = Matcher {
+            names: HashSet::new(),
+            patterns: GlobSet::empty(),
+            exclude_dirs: matcher.exclude_dirs.clone(),
+            exclude: GlobSet::empty(),
+        };
+        let git_found = in_git.clone();
         let mounts = net_mounts.clone();
         let root_c = root.clone();
         wb.filter_entry(move |e| {
@@ -234,8 +364,10 @@ fn walk_inner(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher, archives: 
             }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir {
-                let n = e.file_name().to_string_lossy().to_lowercase();
-                if excl.contains(&n) {
+                if excl.is_excluded_dir(e.path()) {
+                    if e.file_name() == ".git" {
+                        git_found.lock().unwrap().extend(git_files(e.path()));
+                    }
                     return false;
                 }
                 if mounts.iter().any(|m| e.path() == m.as_path() && !root_c.starts_with(m)) {
@@ -292,6 +424,8 @@ fn walk_inner(roots: &[PathBuf], cfg: &ScanConfig, matcher: &Matcher, archives: 
             Err(s) => skipped.push(s),
         }
     }
+    let extra = std::mem::take(&mut *in_git.lock().unwrap());
+    found.extend(extra.into_iter().filter(|p| matcher.is_candidate(p) && seen.insert(p.clone())));
     found.sort();
     zips.sort();
     (found, zips, skipped)
@@ -338,6 +472,8 @@ fn network_mounts() -> Vec<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct FileData {
     pub path: PathBuf,
+    /// `text` was decoded from UTF-16, so its bytes aren't the file's.
+    pub transcoded: bool,
     pub text: String,
     pub sha256: String,
     pub size: u64,
@@ -392,7 +528,7 @@ pub fn buffer_file_data(path: &Path, text: &str, cfg: &ScanConfig) -> FileData {
         .as_ref()
         .filter(|m| m.file_type().is_symlink())
         .and_then(|_| std::fs::read_link(path).ok());
-    let meta = std::fs::metadata(path).ok();
+    let meta = (!links_to_network(path)).then(|| std::fs::metadata(path).ok()).flatten();
     let mtime = meta
         .as_ref()
         .and_then(|m| m.modified().ok())
@@ -402,6 +538,7 @@ pub fn buffer_file_data(path: &Path, text: &str, cfg: &ScanConfig) -> FileData {
     let (file_id, world_writable) = meta.as_ref().map(file_identity).unwrap_or_default();
     FileData {
         path: path.to_path_buf(),
+        transcoded: false,
         text: String::from_utf8_lossy(kept).into_owned(),
         sha256: sha256_bytes(bytes, cfg),
         size: bytes.len() as u64,
@@ -413,8 +550,56 @@ pub fn buffer_file_data(path: &Path, text: &str, cfg: &ScanConfig) -> FileData {
     }
 }
 
+/// The text of `bytes`: UTF-16 when a byte order mark says so (PowerShell's default for
+/// years), otherwise UTF-8 with replacement characters. True when it was UTF-16.
+fn decode_text(bytes: &[u8]) -> (String, bool) {
+    let units = |f: fn([u8; 2]) -> u16| -> Vec<u16> { bytes[2..].as_chunks::<2>().0.iter().map(|c| f(*c)).collect() };
+    match bytes {
+        [0xFF, 0xFE, ..] => (String::from_utf16_lossy(&units(u16::from_le_bytes)), true),
+        [0xFE, 0xFF, ..] => (String::from_utf16_lossy(&units(u16::from_be_bytes)), true),
+        _ => (String::from_utf8_lossy(bytes).into_owned(), false),
+    }
+}
+
+/// `\\server\share\…` (also as `//server/…` or `\\?\UNC\…`). Touching one makes Windows log in
+/// to that server, which hands it the user's password hash.
+pub fn is_network_path(p: &Path) -> bool {
+    let s = slash_path(p);
+    cfg!(windows)
+        && s.strip_prefix("//")
+            .is_some_and(|r| !r.starts_with("?/") && !r.starts_with("./") || r.to_lowercase().starts_with("?/unc/"))
+}
+
+/// Would opening `path` reach a network share through a symlink in it? Checked link by link
+/// without following any. A share the user scans on purpose isn't a link, so it stays readable.
+pub fn links_to_network(path: &Path) -> bool {
+    fn check(path: &Path, hops: u32) -> bool {
+        let mut up: Vec<&Path> = path.ancestors().collect();
+        up.reverse();
+        for p in up {
+            let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+            if !m.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(to) = std::fs::read_link(p) else { return true };
+            let to = p.parent().unwrap_or(p).join(to);
+            return is_network_path(&to) && !is_network_path(path) || hops == 0 || check(&to, hops - 1);
+        }
+        false
+    }
+    cfg!(windows) && check(path, 8)
+}
+
+/// Is there something at `path`? Never follows a link there.
+pub fn present(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Stat without opening, so cloud placeholders are never hydrated.
 pub fn quick_stat(path: &Path) -> Option<(u64, i64, String)> {
+    if links_to_network(path) {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
@@ -434,6 +619,9 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     };
     if cfg.skip_cloud_placeholders && cloud_placeholder(&lmeta) {
         return Ok(ReadOutcome::Skip("cloud placeholder (online-only); not hydrated".into()));
+    }
+    if links_to_network(path) {
+        return Ok(ReadOutcome::Skip("symlink to a network path; not followed".into()));
     }
     let is_symlink = lmeta.file_type().is_symlink();
     let symlink_target = if is_symlink { std::fs::read_link(path).ok() } else { None };
@@ -459,7 +647,7 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     }
     let capacity = meta.len().min(cfg.max_file_size) as usize;
     let (bytes, sha256, truncated) = read_hashed(&file, cfg.max_file_size, hash_limit(cfg), capacity)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let (text, transcoded) = decode_text(&bytes);
     let mtime = meta
         .modified()
         .ok()
@@ -469,6 +657,7 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     let (file_id, world_writable) = file_identity(&meta);
     Ok(ReadOutcome::Read(FileData {
         path: path.to_path_buf(),
+        transcoded,
         size: meta.len(),
         text,
         sha256,
