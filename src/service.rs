@@ -687,17 +687,20 @@ mod tests {
                     .unwrap_or_else(|| panic!("{text}"))
                     .to_owned()
             };
+            // Windows writes well-known accounts back as their SDDL alias: the built-in
+            // Administrator (RID 500, as on CI runners) comes back as `LA`.
             let sid = owner_only::user_sid().unwrap();
+            let user = |sddl: &str| sddl.contains(&format!(";;;{sid})")) || (sid.ends_with("-500") && sddl.contains(";;;LA)"));
             // The folder: protected from inheritance, granting only this user and SYSTEM.
             let sddl = sddl_of(&dir);
             assert!(sddl.starts_with("D:P"), "inheritance blocked: {sddl}");
             assert_eq!(sddl.matches("(A;").count(), 2, "{sddl}");
-            assert!(sddl.contains(";;;SY)") && sddl.contains(&format!(";;;{sid})")), "{sddl}");
+            assert!(sddl.contains(";;;SY)") && user(&sddl), "{sddl}");
             assert!(!sddl.contains("(D;"), "{sddl}");
             // The socket file inherits just those two entries.
             let sddl = sddl_of(&socket);
             assert_eq!(sddl.matches("(A;").count(), 2, "{sddl}");
-            assert!(sddl.contains(";;;SY)") && sddl.contains(&format!(";;;{sid})")), "{sddl}");
+            assert!(sddl.contains(";;;SY)") && user(&sddl), "{sddl}");
         }
     }
 

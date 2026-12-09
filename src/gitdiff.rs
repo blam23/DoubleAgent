@@ -501,7 +501,11 @@ mod tests {
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let root = tmp.path();
         let dir = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
-        std::fs::create_dir_all(&dir).unwrap();
+        // APFS (macOS) refuses names that aren't UTF-8.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("this file system rejects non-UTF-8 names ({e}); skipping");
+            return;
+        }
         std::fs::write(dir.join("AGENTS.md"), "# x\n").unwrap();
         let scan = ScanConfig::default();
         let matcher = Matcher::new(&scan).unwrap();
