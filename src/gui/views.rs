@@ -322,15 +322,29 @@ fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::
     ui.add_sized([120.0, 32.0], egui::DragValue::new(value).range(range).suffix(suffix))
 }
 
+/// Explorer's command line for showing `path`: select it, or else open its folder. Each is one
+/// quoted argument: Explorer splits its command line at commas, and Rust only quotes arguments
+/// with spaces. A path that can't sit inside quotes gets neither: a file name on a WSL share
+/// can hold `"`, and a quote would end the argument early and let the rest of the name add
+/// arguments of its own (Explorer opens any path it is given).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn explorer_command_line(path: &Path) -> Option<String> {
+    fn quotable(p: &Path) -> Option<&str> {
+        p.to_str().filter(|t| !t.is_empty() && !t.contains(['"', '\r', '\n']))
+    }
+    match quotable(path) {
+        Some(p) => Some(format!("/select,\"{p}\"")),
+        None => path.parent().and_then(quotable).map(|d| format!("\"{d}\"")),
+    }
+}
+
 fn open_path(path: &Path) -> Result<()> {
-    // One quoted argument: Explorer splits its command line at commas, and Rust only quotes
-    // arguments with spaces, so a folder named `a,b` would otherwise be read as two.
-    // Windows paths can't contain `"`.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let line = explorer_command_line(path).with_context(|| format!("can't show {} in Explorer", path.display()))?;
         std::process::Command::new("explorer")
-            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .raw_arg(line)
             .spawn()
             .context("starting Explorer")?;
     }
@@ -652,7 +666,8 @@ impl DoubleAgentApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if button(ui, Some(Icon::OpenFolder), "Show in folder").clicked() {
-                if let Err(error) = open_path(&report.path) {
+                // A finding inside an archive has a path that doesn't exist on disk: show the archive.
+                if let Err(error) = open_path(report.context.archive.as_deref().unwrap_or(&report.path)) {
                     self.status = format!("Could not open file: {error}");
                 }
             }
@@ -1010,7 +1025,8 @@ impl DoubleAgentApp {
                 else {
                     return Ok(String::new());
                 };
-                std::fs::write(&path, cfg.to_toml()?).with_context(|| format!("writing {}", path.display()))?;
+                doubleagent::config::write_private(&path, cfg.to_toml()?.as_bytes())
+                    .with_context(|| format!("writing {}", path.display()))?;
                 Ok(format!("Exported to {}", path.display()))
             }
             OptionsAction::Reset => {
@@ -1321,4 +1337,28 @@ fn options_form(ui: &mut Ui, draft: &mut Draft, action: &mut Option<OptionsActio
             draft.cfg.output.webhook_min_severity = severity;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Windows path rules: elsewhere `\` isn't a separator.
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_one_quoted_argument_or_nothing_it_could_misread() {
+        assert_eq!(
+            explorer_command_line(Path::new(r"C:\code\a,b\AGENTS.md")).as_deref(),
+            Some(r#"/select,"C:\code\a,b\AGENTS.md""#)
+        );
+        // A quote in the file's name (a WSL share, an archive entry): its folder instead.
+        assert_eq!(
+            explorer_command_line(Path::new(r#"C:\code\AGENTS".md"#)).as_deref(),
+            Some(r#""C:\code""#)
+        );
+        // A quote in the folder's name too: nothing.
+        assert_eq!(explorer_command_line(Path::new(r#"C:\x" C:\evil.exe "\AGENTS.md"#)), None);
+        // A line break would end the command line's argument too.
+        assert_eq!(explorer_command_line(Path::new("C:\\code\\a\nb\\AGENTS.md")), None);
+    }
 }

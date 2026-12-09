@@ -1075,6 +1075,33 @@ pub fn private_file() -> std::fs::OpenOptions {
     options
 }
 
+/// Set `path` to this user only (0700 for a folder, 0600 for a file) on Unix, whatever it
+/// was. Only for paths DoubleAgent owns: the app folder and what it keeps there.
+pub fn make_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if std::fs::metadata(path)?.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Write `data` to `path`, readable by this user only: created 0600 on Unix, and an existing
+/// file is set to 0600 too (the config file can hold `output.webhook_secret`).
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = private_file().write(true).create(true).truncate(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(data)
+}
+
 pub fn default_config_path() -> PathBuf {
     dirs::config_dir().unwrap_or_else(app_dir).join("DoubleAgent").join("config.toml")
 }
@@ -1143,6 +1170,17 @@ impl Config {
     /// Settings that load but probably don't mean what they used to.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = crate::score::retired_citations(&self.scoring);
+        // A warning, not an error: an unusable webhook shouldn't stop the monitor starting.
+        if let Some(url) = self
+            .output
+            .webhook_url
+            .as_deref()
+            .filter(|u| !crate::output::webhook_url_allowed(u))
+        {
+            out.push(format!(
+                "output.webhook_url {url} is not https and not on this machine; nothing will be sent to it"
+            ));
+        }
         out.extend(crate::score::remote_warnings(
             self.provenance.trusted_remotes.iter().map(String::as_str),
             "provenance.trusted_remotes entry",
@@ -1203,6 +1241,39 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_http_webhook_elsewhere_is_a_warning_not_an_error() {
+        let mut cfg = Config::default();
+        for (url, warned) in [
+            ("http://hooks.example/x", true),
+            ("https://hooks.example/x", false),
+            ("http://127.0.0.1:8080/x", false),
+            ("http://localhost@hooks.example/x", true),
+        ] {
+            cfg.output.webhook_url = Some(url.into());
+            assert!(cfg.validate().is_ok(), "{url}");
+            assert_eq!(cfg.warnings().iter().any(|w| w.contains("not https")), warned, "{url}");
+        }
+    }
+
+    #[test]
+    fn config_files_are_written_for_this_user_only() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "old").unwrap();
+        write_private(&path, b"[output]\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[output]\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "an existing file too"
+            );
+        }
+    }
 
     #[test]
     fn saved_config_keeps_only_changes_and_round_trips() {

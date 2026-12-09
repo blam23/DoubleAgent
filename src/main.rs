@@ -540,13 +540,14 @@ fn run_mcp_tools(file: &Path, server: Option<String>, store: &Store, cfg: &Confi
         let mut ids: Vec<&str> = t.findings.iter().map(|f| f.rule_id.as_str()).collect();
         ids.dedup();
         let new = if changed.contains(&t.name) { "  [new or changed]" } else { "" };
-        let name = doubleagent::text::clip(&doubleagent::text::escape_invisible(&t.name), 80);
+        let name = text::clip(&text::one_line(&t.name), 80);
         println!("{:<8} {name}{new}  {}", t.severity.as_str(), ids.join(" "));
     }
     store.set_entries(&source, &entries)?;
     println!(
-        "{} tool(s) from \"{server}\", {} new or changed since last time.",
+        "{} tool(s) from \"{}\", {} new or changed since last time.",
         tools.len(),
+        text::one_line(&server),
         changed.len()
     );
     Ok(i32::from(tools.iter().any(|t| t.severity >= Severity::Medium)))
@@ -562,6 +563,8 @@ fn run_git_hook(cmd: GitHookCmd) -> Result<i32> {
     let not_cloned = "Hooks are not cloned, so the first `git clone` of a repository is not covered: \
                       run `doubleagent watch` or `doubleagent daemon` to catch files as they arrive.";
     if let Some(hp) = gitdiff::hooks_path_setting(&root) {
+        // From the repository's own config: shown escaped.
+        let hp = text::one_line(&hp);
         println!("core.hooksPath is set to {hp} (Husky or similar), so nothing was written.");
         println!("Add these lines to the hooks in that folder:");
         for (name, blocking) in gitdiff::HOOKS {
@@ -743,7 +746,7 @@ fn run() -> Result<i32> {
                     if let Some(d) = cfg_path.parent() {
                         std::fs::create_dir_all(d)?;
                     }
-                    std::fs::write(&cfg_path, Config::default_toml())?;
+                    config::write_private(&cfg_path, Config::default_toml().as_bytes())?;
                     println!("Wrote {}", cfg_path.display());
                 }
                 ConfigCmd::Show => print!("{}", toml::to_string_pretty(&cfg)?),
@@ -1113,8 +1116,8 @@ fn run() -> Result<i32> {
                     q.id,
                     q.ts,
                     if q.restored { "[restored]" } else { "" },
-                    q.original_path,
-                    q.stored_path
+                    text::one_line(&q.original_path),
+                    text::one_line(&q.stored_path)
                 );
             }
             Ok(0)

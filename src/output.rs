@@ -446,7 +446,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
     Ok(())
 }
 
-fn is_local_url(u: &str) -> bool {
+pub(crate) fn is_local_url(u: &str) -> bool {
     let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit_once('@').map(|x| x.1).unwrap_or(host);
@@ -477,13 +477,18 @@ fn webhook_body(reports: &[&Report]) -> Result<String> {
     Ok(serde_json::to_string(&body)?)
 }
 
+/// Webhooks go out over https, or plain http only to this machine.
+pub(crate) fn webhook_url_allowed(url: &str) -> bool {
+    is_local_url(url) || url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
 pub fn post_webhook(url: &str, secret: Option<&str>, reports: &[&Report]) -> Result<()> {
     if reports.is_empty() {
         return Ok(());
     }
     let local = is_local_url(url);
     // Reports name files and quote them; only loopback may receive them unencrypted.
-    if !local && !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+    if !webhook_url_allowed(url) {
         anyhow::bail!("webhook: {url} is not https; reports are only sent unencrypted to this machine");
     }
     let proxy = if local { None } else { ureq::Proxy::try_from_env() };

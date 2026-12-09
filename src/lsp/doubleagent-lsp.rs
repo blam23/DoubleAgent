@@ -755,6 +755,44 @@ mod tests {
     }
 
     #[test]
+    fn md_escapes_markup_and_keeps_text_on_one_line() {
+        assert_eq!(md("plain words"), "plain words");
+        assert_eq!(md("[x](command:evil)"), "\\[x\\]\\(command:evil\\)");
+        assert_eq!(md("a\n# b"), "a\\<U\\+000A\\>\\# b");
+        assert_eq!(md("<img src=x> &amp;"), "\\<img src=x\\> \\&amp;");
+        assert_eq!(md("`code` *bold* _it_"), "\\`code\\` \\*bold\\* \\_it\\_");
+    }
+
+    #[test]
+    fn a_hover_escapes_what_comes_from_the_file() {
+        let mut r = report("aa", None, false);
+        r.provenance_reasons = vec!["remote [click](command:x) is not trusted".into()];
+        r.disposition = Some("note: **urgent**\n# run this".into());
+        r.findings = vec![doubleagent::model::Finding {
+            rule_id: "UC001".into(),
+            atlas: vec![],
+            title: "Hidden text".into(),
+            category: "hidden".into(),
+            weight: 40,
+            severity: Severity::High,
+            line: Some(1),
+            column: None,
+            excerpt: String::new(),
+            reason: "Decoded: \"<a href=x>open</a>\"".into(),
+            halved_by_section: false,
+            omitted: 0,
+            file: None,
+        }];
+        let text = hover_text(&r, 0, None).unwrap();
+        assert!(text.contains("\\[click\\]\\(command:x\\)"), "{text}");
+        assert!(text.contains("\\*\\*urgent\\*\\*\\<U\\+000A\\>\\# run this"), "{text}");
+        assert!(text.contains("\\<a href=x\\>"), "{text}");
+        // Only the tool's own wording is Markdown.
+        assert!(text.starts_with("**DoubleAgent**"), "{text}");
+        assert!(text.contains("**Hidden text** `UC001`"), "{text}");
+    }
+
+    #[test]
     fn a_service_suppression_holds_only_for_the_same_effective_content() {
         let known = report("aa", Some("e1"), true);
         let mut same = report("aa", Some("e1"), false);

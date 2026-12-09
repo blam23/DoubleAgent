@@ -242,6 +242,11 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
     }
     let dir = quarantine_dir(cfg);
     crate::config::create_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // The default folder is ours, so it is made private even if an older version created it;
+    // a folder the user chose keeps its mode.
+    if cfg.policy.quarantine_dir.is_none() {
+        crate::config::make_private(&dir)?;
+    }
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
     let name = path
         .file_name()
@@ -261,6 +266,10 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         let _ = std::fs::remove_file(&dest);
         return Err(e);
     }
+    // The move brings the file's own mode (a rename keeps the inode, a copy copies it).
+    if !is_link {
+        let _ = crate::config::make_private(&dest);
+    }
     // The move goes by path, so a folder swapped for a link since the hash could have moved
     // another file. Check what arrived. Something else is kept here and recorded under its
     // own hash, not copied back: it may be a file from elsewhere the swap pointed at. (A moved
@@ -273,7 +282,7 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         expected_sha
     };
     let meta = serde_json::json!({"original_path": path, "sha256": sha, "quarantined_at": crate::store::now(), "manual": manual});
-    let _ = write_private(&dest.with_extension("json"), serde_json::to_string_pretty(&meta)?.as_bytes());
+    let _ = crate::config::write_private(&dest.with_extension("json"), serde_json::to_string_pretty(&meta)?.as_bytes());
     let id = store.add_quarantine(path, &dest, sha, manual, Some(report))?;
     store.audit("quarantine", &format!("#{id} {} -> {}", path.display(), dest.display()))?;
     if changed {
@@ -315,17 +324,6 @@ fn restore_link(stored: &Path, orig: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Write a new file readable by this user only (0600 on Unix).
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    crate::config::private_file()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?
-        .write_all(data)
 }
 
 pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {

@@ -49,6 +49,8 @@ jobs:
       run: cargo clippy --all-targets --locked -- -D warnings
     - name: Run tests
       run: cargo test --locked --verbose
+    - name: Codex plugin tests
+      run: node --test plugins/doubleagent-project-scan/test/server.test.mjs
 
   # The same build, lints and tests on macOS (Apple silicon) and Windows, where sockets,
   # file times, permissions, access lists and symlinks behave differently. Formatting is
@@ -72,6 +74,8 @@ jobs:
       run: cargo clippy --all-targets --locked -- -D warnings
     - name: Run tests
       run: cargo test --locked --verbose
+    - name: Codex plugin tests
+      run: node --test plugins/doubleagent-project-scan/test/server.test.mjs
 
   # Known vulnerabilities in the locked dependencies (RustSec) and in what the extension ships.
   advisories:

@@ -38,7 +38,7 @@ pub struct RepoTrust {
 impl RepoTrust {
     pub fn new(repos: impl IntoIterator<Item = (PathBuf, Option<String>)>, all: bool) -> RepoTrust {
         RepoTrust {
-            repos: repos.into_iter().map(|(p, c)| (crate::gitdiff::path_key(&p), c)).collect(),
+            repos: repos.into_iter().map(|(p, c)| (trust_key(&p), c)).collect(),
             all,
             verified: Mutex::default(),
         }
@@ -50,7 +50,7 @@ impl RepoTrust {
         if self.all {
             return true;
         }
-        let key = crate::gitdiff::path_key(root);
+        let key = trust_key(root);
         let Some(commit) = self.repos.get(&key) else { return false };
         let Some(commit) = commit else { return true };
         if let Some(&v) = self.verified.lock().unwrap().get(&key) {
@@ -60,6 +60,24 @@ impl RepoTrust {
         self.verified.lock().unwrap().insert(key, ok);
         ok
     }
+}
+
+/// Is `path` under the system's temp folder? Its name doesn't always say so: macOS's is
+/// `/var/folders/<id>/T` (and `/var` is `/private/var`, so both sides are resolved).
+fn in_temp_dir(path: &Path) -> bool {
+    static TEMP: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let Some(temp) = TEMP.get_or_init(|| std::fs::canonicalize(std::env::temp_dir()).ok()) else {
+        return false;
+    };
+    let resolved = path.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    resolved.is_some_and(|d| d.starts_with(temp))
+}
+
+/// How trusted repositories are compared: resolved, so one reached through a symlinked folder
+/// (macOS's `/var` is `/private/var`; a working directory is reported resolved) is the same
+/// repository; the path as given when it can't be resolved.
+fn trust_key(root: &Path) -> PathBuf {
+    crate::gitdiff::path_key(&std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
 }
 
 /// The commit HEAD points at, if there is one.
@@ -580,7 +598,7 @@ impl<'a> Enricher<'a> {
         ctx.dependency_dir = lower.iter().find(|c| deps.contains(c)).cloned();
         if lower.iter().any(|c| c == "downloads") {
             ctx.location_hint = Some("downloads".into());
-        } else if lower.iter().any(|c| c == "temp" || c == "tmp") {
+        } else if lower.iter().any(|c| c == "temp" || c == "tmp") || in_temp_dir(path) {
             ctx.location_hint = Some("temp".into());
         }
     }
@@ -703,6 +721,29 @@ mod tests {
     use super::*;
     use crate::config::ScanConfig;
     use crate::scanner::{read_candidate, ReadOutcome};
+
+    #[test]
+    fn a_trusted_repository_is_the_same_through_a_symlinked_folder() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("repo")).unwrap();
+        let via = tmp.path().join("via");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&real, &via);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&real, &via);
+        if let Err(e) = made {
+            eprintln!("can't create symlinks here ({e}); skipping");
+            return;
+        }
+        // Trusted under one spelling (as `baseline create` records it from the working
+        // directory), looked up under the other (as a scan of the linked path finds it).
+        let trust = RepoTrust::new([(real.join("repo"), None)], false);
+        assert!(trust.trusted(&via.join("repo")));
+        let trust = RepoTrust::new([(via.join("repo"), None)], false);
+        assert!(trust.trusted(&real.join("repo")));
+        assert!(!trust.trusted(&real));
+    }
 
     #[test]
     fn rule_folders_in_ancestors_are_parents() {

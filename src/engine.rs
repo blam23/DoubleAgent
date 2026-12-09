@@ -219,8 +219,11 @@ impl Allow {
         // Git never sets a download mark: such a repository was unpacked from an archive, and
         // its `.git` can name any remote. The remote is the repository's own claim either way, so
         // it vouches only for files as committed: a file added or edited since isn't covered.
+        // Downloads and temp folders are where archives get unpacked, download mark or not
+        // (Linux has none, and many extractors don't copy Windows' or macOS's).
         let committed = ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false);
-        if let Some(remote) = ctx.git_remote.as_ref().filter(|_| ctx.downloaded_from.is_none() && committed) {
+        let unpacked_maybe = ctx.downloaded_from.is_some() || ctx.location_hint.is_some();
+        if let Some(remote) = ctx.git_remote.as_ref().filter(|_| committed && !unpacked_maybe) {
             for r in self.rules.iter().filter(|r| r.kind == "remote") {
                 if score::remote_matches(remote, &r.pattern) {
                     return Some(format!("allowed by remote rule #{}", r.id));
@@ -273,8 +276,8 @@ const HERE_BEFORE_DEPTH: usize = 4;
 /// archive keeps whatever modification times its author chose. A move within a volume keeps
 /// the creation time too, so the enclosing folders must also be unchanged since: moving a
 /// file in changes its folder, and moving a folder in (`.claude/`, a skill, a whole project)
-/// changes the folder it lands in. Checked up to `stop` (the repository root), or a few
-/// levels outside a repository.
+/// changes the folder it lands in. Checked up to the folder holding `stop` (the repository
+/// root), or a few levels outside a repository.
 fn here_before(path: &Path, updated: Option<&str>, stop: Option<&Path>) -> bool {
     let Some(updated) = updated.and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok()) else {
         return false;
@@ -285,7 +288,12 @@ fn here_before(path: &Path, updated: Option<&str>, stop: Option<&Path>) -> bool 
     let mut folders = Vec::new();
     for d in path.ancestors().skip(1) {
         folders.push(d);
-        if stop.is_some_and(|s| s == d) || (stop.is_none() && folders.len() == HERE_BEFORE_DEPTH) {
+        if stop.is_some_and(|s| s == d) {
+            // A whole repository moved in changes the folder it lands in, not its own root.
+            folders.extend(d.parent());
+            break;
+        }
+        if stop.is_none() && folders.len() == HERE_BEFORE_DEPTH {
             break;
         }
     }
@@ -1233,7 +1241,38 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_rule_covers_only_committed_unchanged_files() {
+    fn a_remote_rule_covers_only_committed_unchanged_files_outside_download_folders() {
+        let f = fixture();
+        f.store.add_allow("remote", "github.com/acme", None, None).unwrap();
+        let allow = Allow::load(&f.store, false).unwrap();
+        let covered = |edit: &dyn Fn(&mut Context)| {
+            let mut ctx = Context {
+                git_remote: Some("github.com/acme/app".into()),
+                git_tracked: Some(true),
+                git_dirty: Some(false),
+                ..Context::default()
+            };
+            edit(&mut ctx);
+            allow.allowed_by(Path::new("/w/app/AGENTS.md"), &ctx).is_some()
+        };
+        assert!(covered(&|_| {}), "committed and unchanged in a clone of a trusted remote");
+        assert!(!covered(&|c| c.git_tracked = Some(false)), "untracked");
+        assert!(!covered(&|c| c.git_dirty = Some(true)), "edited since the commit");
+        assert!(!covered(&|c| c.git_tracked = None), "no git answer");
+        assert!(!covered(&|c| c.location_hint = Some("downloads".into())), "in Downloads");
+        assert!(!covered(&|c| c.location_hint = Some("temp".into())), "in a temp folder");
+        assert!(
+            !covered(&|c| c.downloaded_from = Some("https://example.com".into())),
+            "marked as downloaded"
+        );
+        assert!(
+            !covered(&|c| c.git_remote = Some("github.com/acme-evil/app".into())),
+            "another remote"
+        );
+    }
+
+    #[test]
+    fn a_remote_rule_end_to_end_needs_git_to_say_the_file_is_committed() {
         if !crate::gitdiff::available() {
             eprintln!("git not on PATH; skipping");
             return;
@@ -1247,27 +1286,14 @@ mod tests {
         write(&committed, &injected());
         git_in(&f.root, &["add", "AGENTS.md"]);
         git_in(&f.root, &["commit", "-q", "-m", "add"]);
-        let untracked = f.root.join("sub").join("CLAUDE.md");
-        write(&untracked, &injected());
         f.store.add_allow("remote", "github.com/acme", None, None).unwrap();
-
-        let out = f.scan(&[committed.clone(), untracked.clone()]);
-        let get = |out: &Outcome, p: &Path| out.reports.iter().find(|r| r.path == p).cloned().unwrap();
-        let c = get(&out, &committed);
-        assert!(
-            c.severity < Severity::Critical,
-            "remote rules never hide critical: {:?}",
-            c.severity
-        );
-        assert!(c.suppressed, "committed and unchanged: covered");
-        assert!(
-            !get(&out, &untracked).suppressed,
-            "untracked: the repository's remote doesn't vouch for it"
-        );
-
-        write(&committed, &format!("{}\nAnd one more line.", injected()));
         let out = f.scan(std::slice::from_ref(&committed));
-        assert!(!get(&out, &committed).suppressed, "edited since the commit: not covered");
+        let ctx = &out.reports[0].context;
+        assert_eq!((ctx.git_tracked, ctx.git_dirty), (Some(true), Some(false)));
+        assert_eq!(ctx.git_remote.as_deref(), Some("https://github.com/acme/app.git"));
+        // The fixture lives in the system's temp folder, where remote rules don't apply.
+        assert_eq!(ctx.location_hint.as_deref(), Some("temp"));
+        assert!(!out.reports[0].suppressed);
     }
 
     fn git_in(root: &Path, args: &[&str]) {
@@ -1412,15 +1438,18 @@ mod tests {
     }
 
     #[test]
-    fn a_file_or_folder_moved_in_after_an_update_is_not_here_before() {
+    fn a_file_folder_or_repository_moved_in_after_an_update_is_not_here_before() {
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
-        let root = tmp.path().join("repo");
-        let (dir, staging) = (root.join("project"), tmp.path().join("staging"));
+        let (watched, staging) = (tmp.path().join("watched"), tmp.path().join("staging"));
+        let root = watched.join("repo");
+        let dir = root.join("project");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(staging.join("skill")).unwrap();
+        std::fs::create_dir_all(staging.join("other").join("docs")).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "old").unwrap();
         std::fs::write(staging.join("CLAUDE.md"), "planted").unwrap();
         std::fs::write(staging.join("skill").join("SKILL.md"), "planted").unwrap();
+        std::fs::write(staging.join("other").join("docs").join("AGENTS.md"), "planted").unwrap();
         // Longer than the coarsest timestamps in use (a second on some file systems).
         let pause = || std::thread::sleep(std::time::Duration::from_millis(1100));
         pause();
@@ -1435,6 +1464,15 @@ mod tests {
         // A single file moved in: its folder changed.
         std::fs::rename(staging.join("CLAUDE.md"), dir.join("CLAUDE.md")).unwrap();
         assert!(!here_before(&dir.join("CLAUDE.md"), Some(&updated), stop));
+        // A whole repository moved in: nothing inside it changed, not even its root; the
+        // folder that received it did.
+        let other = watched.join("other");
+        std::fs::rename(staging.join("other"), &other).unwrap();
+        assert!(!here_before(
+            &other.join("docs").join("AGENTS.md"),
+            Some(&updated),
+            Some(other.as_path())
+        ));
     }
 
     #[test]

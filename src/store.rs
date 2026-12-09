@@ -110,6 +110,21 @@ impl Store {
         if !path.exists() {
             let _ = crate::config::private_file().write(true).create_new(true).open(path);
         }
+        // The default database and its folder are ours: made private even if an older version
+        // created them readable by others (SQLite gives -wal and -shm the database's mode
+        // when it creates them, so those follow).
+        if path == crate::config::default_db_path() {
+            for p in [path.parent(), Some(path)].into_iter().flatten() {
+                let _ = crate::config::make_private(p);
+            }
+            for side in ["-wal", "-shm"] {
+                let mut name = path.as_os_str().to_owned();
+                name.push(side);
+                if Path::new(&name).exists() {
+                    let _ = crate::config::make_private(Path::new(&name));
+                }
+            }
+        }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         enable_wal(&conn)?;

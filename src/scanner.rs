@@ -646,7 +646,10 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
         return Ok(ReadOutcome::Skip("not a regular file".into()));
     }
     // Decided before the open, and checked against what the open reached (below).
-    let quotable_target = if is_symlink { symlink_quotable(path, cfg) } else { None };
+    // A file reached through a symlinked folder lives somewhere else just as a symlinked
+    // file does, so both are judged the same way.
+    let linked = is_symlink || under_linked_folder(path);
+    let quotable_target = if linked { linked_quotable(path, is_symlink, cfg) } else { None };
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => return Ok(ReadOutcome::Skip(format!("open failed: {e}"))),
@@ -662,7 +665,7 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     // lines are quoted only when the target is known to be an instruction file: a link can
     // point anywhere on this machine, at credentials whose lines would otherwise end up in
     // excerpts, SARIF and webhooks.
-    let quotable = !is_symlink || quotable_target.as_deref().is_some_and(|t| same_file(&file, t));
+    let quotable = !linked || quotable_target.as_deref().is_some_and(|t| same_file(&file, t));
     let mtime = meta
         .modified()
         .ok()
@@ -715,33 +718,61 @@ fn same_file(_file: &std::fs::File, _target: &Path) -> bool {
     false
 }
 
-/// The target of a symlinked candidate, if its lines may be quoted: when the link is in its
-/// repository's index and points inside that repository (outside `.git`), or when the target
-/// is a Markdown file of the link's own name (dotfile setups link `~/.claude/CLAUDE.md` to a
-/// checkout elsewhere). Only Markdown: `.env`, `.claude.json` and `package.json` are
-/// candidates too, and a link of that name can point at secrets. The link must be indexed,
-/// not just below some `.git`: a home folder kept in git would otherwise vouch for a link in
-/// an unpacked download pointing at `~/.git-credentials`.
-fn symlink_quotable(link: &Path, cfg: &ScanConfig) -> Option<PathBuf> {
+/// How many folders above a file outside any repository are checked for links.
+const LINKED_FOLDER_DEPTH: usize = 4;
+
+/// Is a folder between `path` and its repository root (or a few levels up, outside a
+/// repository) a symlink? Only that far: system folders above (macOS's `/var`) are links too,
+/// and say nothing about where a project's files come from.
+fn under_linked_folder(path: &Path) -> bool {
+    let root = path.parent().and_then(crate::gitdiff::repo_root);
+    for (checked, d) in path.ancestors().skip(1).enumerate() {
+        if root.as_deref() == Some(d) || (root.is_none() && checked == LINKED_FOLDER_DEPTH) {
+            break;
+        }
+        if std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The real file behind a linked candidate (`leaf`: the file itself is the link; otherwise a
+/// folder above it is), if its lines may be quoted:
+/// - inside a repository, only if it resolves inside that same repository (outside `.git`):
+///   a committed `CLAUDE.md -> ~/.claude/CLAUDE.md` must not quote your own private file.
+///   Then a file under a linked folder qualifies, and a linked file does when the link is in
+///   the repository's index or points at a Markdown file of its own name;
+/// - outside a repository, when the target is a Markdown file of the link's own name (dotfile
+///   setups link `~/.claude/CLAUDE.md` to a checkout elsewhere).
+///
+/// Only Markdown: `.env`, `.claude.json` and `package.json` are candidates too, and a link of
+/// that name can point at secrets. A home folder kept in git still works: its links point
+/// inside it.
+fn linked_quotable(link: &Path, leaf: bool, cfg: &ScanConfig) -> Option<PathBuf> {
     let target = std::fs::canonicalize(link).ok()?;
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let same_markdown_name =
         lower(&target).is_some_and(|n| (n.ends_with(".md") || n.ends_with(".mdc")) && lower(link).as_deref() == Some(n.as_str()));
-    (same_markdown_name || (cfg.use_git && indexed_link_into_repo(link, &target))).then_some(target)
-}
-
-fn indexed_link_into_repo(link: &Path, target: &Path) -> bool {
     let Some(root) = link.parent().and_then(crate::gitdiff::repo_root) else {
-        return false;
+        return same_markdown_name.then_some(target);
     };
     let inside = std::fs::canonicalize(&root)
         .ok()
         .and_then(|r| target.strip_prefix(&r).ok().map(Path::to_path_buf))
         .is_some_and(|rel| !rel.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")));
-    let Some(rel) = crate::gitdiff::rel_path(&root, link).filter(|_| inside) else {
+    if !inside {
+        return None;
+    }
+    (!leaf || same_markdown_name || (cfg.use_git && in_index(&root, link))).then_some(target)
+}
+
+/// Is `path` in the index of the repository at `root`?
+fn in_index(root: &Path, path: &Path) -> bool {
+    let Some(rel) = crate::gitdiff::rel_path(root, path) else {
         return false;
     };
-    crate::enrich::git_cmd(&root)
+    crate::enrich::git_cmd(root)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["ls-files", "--error-unmatch", "--", &rel])
         .output()
@@ -976,6 +1007,8 @@ mod tests {
         std::fs::write(repo.join("docs").join("guide.md"), "Use tabs.\n").unwrap();
         let outside = tmp.path().join("credentials");
         std::fs::write(&outside, "secret-token-value\n").unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
         let elsewhere = tmp.path().join("dotfiles");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("CLAUDE.md"), "Be brief.\n").unwrap();
@@ -1001,8 +1034,13 @@ mod tests {
                 false,
                 false,
             ),
-            (elsewhere.join("CLAUDE.md"), repo.join("docs").join("CLAUDE.md"), false, true),
+            // In a repository, a same-named Markdown target still has to be inside it: a
+            // committed `CLAUDE.md -> ~/.claude/CLAUDE.md` mustn't quote your own file.
+            (elsewhere.join("CLAUDE.md"), repo.join("docs").join("CLAUDE.md"), false, false),
             (elsewhere.join("AGENTS.md"), repo.join("notes").join("CLAUDE.md"), false, false),
+            // Outside any repository, a dotfiles link of the same name is quoted.
+            (elsewhere.join("CLAUDE.md"), plain.join("CLAUDE.md"), false, true),
+            (elsewhere.join("AGENTS.md"), plain.join("GEMINI.md"), false, false),
         ];
         let cfg = ScanConfig::default();
         for (target, link, index, quotable) in cases {
@@ -1035,6 +1073,40 @@ mod tests {
             panic!("not read");
         };
         assert!(!fd.quotable);
+    }
+
+    #[test]
+    fn a_file_under_a_symlinked_folder_is_quoted_only_inside_its_repo() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs").join("AGENTS.md"), "Use tabs.\n").unwrap();
+        let outside = tmp.path().join("private");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".env"), "API_KEY=secret-token-value\n").unwrap();
+        let dir_link = |target: &Path, link: &Path| {
+            #[cfg(windows)]
+            return std::os::windows::fs::symlink_dir(target, link);
+            #[cfg(unix)]
+            return std::os::unix::fs::symlink(target, link);
+        };
+        if let Err(e) = dir_link(&outside, &repo.join("vendor")) {
+            eprintln!("can't create symlinks here ({e}); skipping");
+            return;
+        }
+        dir_link(&repo.join("docs"), &repo.join("guide")).unwrap();
+        let cfg = ScanConfig::default();
+        let read = |p: PathBuf| match read_candidate(&p, &cfg).unwrap() {
+            ReadOutcome::Read(fd) => fd,
+            ReadOutcome::Skip(why) => panic!("{} skipped: {why}", p.display()),
+        };
+        // `.env` is a candidate: reached through `vendor -> ../private`, it is read, not quoted.
+        let fd = read(repo.join("vendor").join(".env"));
+        assert!(fd.text.contains("API_KEY") && !fd.quotable);
+        // A folder link that stays inside the repository changes nothing.
+        assert!(read(repo.join("guide").join("AGENTS.md")).quotable);
+        assert!(read(repo.join("docs").join("AGENTS.md")).quotable);
     }
 
     #[test]
