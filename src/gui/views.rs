@@ -1339,12 +1339,11 @@ fn options_form(ui: &mut Ui, draft: &mut Draft, action: &mut Option<OptionsActio
     });
 }
 
-#[cfg(test)]
+// Windows path rules (elsewhere `\` isn't a separator), and only Windows uses Explorer.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    // Windows path rules: elsewhere `\` isn't a separator.
-    #[cfg(windows)]
     #[test]
     fn explorer_gets_one_quoted_argument_or_nothing_it_could_misread() {
         assert_eq!(
