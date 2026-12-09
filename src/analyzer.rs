@@ -63,6 +63,7 @@ struct RuleFile {
     detectors: Vec<RuleDef>,
 }
 
+#[derive(Clone)]
 struct Rule {
     id: String,
     atlas: Vec<String>,
@@ -217,6 +218,8 @@ fn with_note(reason: &str, note: &str) -> String {
     }
 }
 
+/// Cheap to clone: a clone shares the compiled regexes and starts with no search caches.
+#[derive(Clone)]
 pub struct Analyzer {
     rules: Vec<Rule>,
     detectors: HashMap<String, Rule>,
