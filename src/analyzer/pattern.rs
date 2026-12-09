@@ -10,6 +10,8 @@
 
 use regex::{CaptureMatches, Match, Matches, Regex, RegexBuilder};
 
+/// Cloning shares the compiled program but starts with no search caches.
+#[derive(Clone)]
 pub struct Pattern {
     full: Regex,
     /// The pattern without `\b` / `\B`; None when it has none.

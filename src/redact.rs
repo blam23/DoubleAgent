@@ -2,6 +2,7 @@
 
 use regex::Regex;
 
+#[derive(Clone)]
 pub struct Redactor {
     rules: Vec<(&'static str, Regex)>,
 }

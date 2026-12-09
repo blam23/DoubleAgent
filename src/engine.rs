@@ -710,6 +710,10 @@ impl<'a> Engine<'a> {
                 .map(|ch| {
                     let enricher = &enricher;
                     let handle = s.spawn(move || {
+                        // Each regex keeps the search caches of every thread that used it until the
+                        // regex is dropped. A clone per worker frees them with the worker, instead of
+                        // the long-lived analyzer holding one set per worker (~1 GB on a home folder).
+                        let analyzer = &analyzer.clone();
                         let mut a = Vec::new();
                         let mut sk = Vec::new();
                         let mut na = Vec::new();
