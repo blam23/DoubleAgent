@@ -59,46 +59,69 @@ pub fn loaded_files(dir: &Path, scan: &ScanConfig, matcher: &Matcher, home: Opti
             break;
         }
     }
-    (project, home.map(|h| user_files(h, scan)).unwrap_or_default())
+    (project, home.map(|h| user_files(h, scan, matcher)).unwrap_or_default())
 }
 
-/// The user's own setup. Other projects' memory and worktrees aren't loaded here, and
-/// installed editor extensions and session records are large and hold no instructions.
-fn user_files(home: &Path, scan: &ScanConfig) -> Vec<PathBuf> {
-    let mut scan = scan.clone();
-    let skip = [
-        "projects",
-        "worktrees",
-        "extensions",
-        "node_modules",
-        "sessions",
-        "file-history",
-        "shell-snapshots",
-        "todos",
-        "logs",
-        "tmp",
-    ];
-    scan.exclude_dirs.extend(skip.map(String::from));
-    match Matcher::new(&scan) {
-        Ok(m) => folder_files(home, &scan, &m),
-        Err(_) => vec![],
+/// Folders inside an agent's home folder that aren't read for other projects: their memory
+/// and worktrees, editor extensions and session records, which are large.
+const USER_SKIP: &[&str] = &[
+    "projects",
+    "worktrees",
+    "extensions",
+    "node_modules",
+    "sessions",
+    "file-history",
+    "shell-snapshots",
+    "todos",
+    "logs",
+    "tmp",
+];
+
+/// The user's own setup. The skipped names count only directly inside an agent folder, never
+/// in the path above it: a home folder may itself lie below `/projects` or `/tmp`.
+fn user_files(home: &Path, scan: &ScanConfig, matcher: &Matcher) -> Vec<PathBuf> {
+    let mut out = direct_files(home, matcher);
+    let mut dirs = Vec::new();
+    for d in agent_dirs(home) {
+        out.extend(direct_files(&d, matcher));
+        let inside = std::fs::read_dir(&d).into_iter().flatten().filter_map(|e| e.ok());
+        dirs.extend(
+            inside
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter(|e| !USER_SKIP.iter().any(|s| e.file_name().eq_ignore_ascii_case(s)))
+                .map(|e| e.path())
+                .filter(|p| !matcher.is_excluded_dir(p)),
+        );
     }
+    out.extend(scanner::walk(&dirs, scan, matcher).0);
+    out.sort();
+    out.dedup();
+    out
 }
 
-/// Candidates directly in `d` and anywhere in its agent folders.
-fn folder_files(d: &Path, scan: &ScanConfig, matcher: &Matcher) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(d)
+fn agent_dirs(d: &Path) -> Vec<PathBuf> {
+    DOT_DIRS
+        .iter()
+        .map(|s| d.join(s))
+        .filter(|p| !scanner::links_to_network(p) && p.is_dir())
+        .collect()
+}
+
+/// Candidates lying directly in `d`.
+fn direct_files(d: &Path, matcher: &Matcher) -> Vec<PathBuf> {
+    std::fs::read_dir(d)
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| matcher.is_candidate(p) && !scanner::links_to_network(p) && p.is_file())
-        .collect();
-    let dirs: Vec<PathBuf> = DOT_DIRS
-        .iter()
-        .map(|s| d.join(s))
-        .filter(|p| !scanner::links_to_network(p) && p.is_dir())
-        .collect();
+        .collect()
+}
+
+/// Candidates directly in `d` and anywhere in its agent folders.
+fn folder_files(d: &Path, scan: &ScanConfig, matcher: &Matcher) -> Vec<PathBuf> {
+    let mut out = direct_files(d, matcher);
+    let dirs = agent_dirs(d);
     out.extend(scanner::walk(&dirs, scan, matcher).0);
     out.extend(scanner::git_files(&d.join(".git")).into_iter().filter(|p| matcher.is_candidate(p)));
     out.sort();
@@ -283,7 +306,8 @@ mod tests {
     #[test]
     fn project_and_user_files() {
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
-        let home = tmp.path().join("home");
+        // Below a folder with a skipped name, as `/tmp` is on Linux.
+        let home = tmp.path().join("tmp").join("home");
         let repo = home.join("code").join("app");
         for f in [
             "AGENTS.md",

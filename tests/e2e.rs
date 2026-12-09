@@ -340,7 +340,7 @@ fn imports_and_scripts_are_analyzed_with_the_file() {
     );
     let (_, t) = scan(&repo, &tmp.path().join("trusted.db"), &["--trust-repos"]);
     let trusted = finding(report_for(&t, "repo/AGENTS.md"), "RUN:SH001").unwrap();
-    assert_eq!(trusted["weight"], 30, "reviewed with a trusted repository: {trusted}");
+    assert_eq!(trusted["weight"], 30, "reviewed with a trusted repository");
     assert!(
         run["reason"].as_str().unwrap().contains("scripts/setup.sh, which this file runs"),
         "{run}"
