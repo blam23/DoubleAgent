@@ -417,6 +417,32 @@ impl Store {
         Ok(out)
     }
 
+    /// Latest report for each present file whose stored path `wanted` accepts, sorted by path.
+    /// Only the matching files' reports are read.
+    pub fn latest_reports_where(&self, wanted: impl Fn(&str) -> bool) -> Result<Vec<Report>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path FROM files WHERE present=1 AND COALESCE(agent_relevant,1)=1")?;
+        let mut paths: Vec<String> = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|p| wanted(p))
+            .collect();
+        paths.sort();
+        let mut latest = self
+            .conn
+            .prepare("SELECT report FROM verdicts WHERE path=?1 ORDER BY id DESC LIMIT 1")?;
+        let mut out = Vec::new();
+        for path in paths {
+            let report: Option<String> = latest.query_row(params![path], |r| r.get(0)).optional()?;
+            if let Some(rep) = report.and_then(|r| serde_json::from_str::<Report>(&r).ok()) {
+                out.push(rep);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn history(&self, path: &Path) -> Result<Vec<(String, String, String, u32)>> {
         let mut st = self
             .conn

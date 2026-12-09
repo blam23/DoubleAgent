@@ -14,10 +14,10 @@ use doubleagent::config::{app_dir, default_db_path, Config};
 use doubleagent::engine::{Engine, RunOptions};
 use doubleagent::model::{Report, Severity};
 use doubleagent::scanner::{self, Matcher};
-use doubleagent::service;
+use doubleagent::service::{self, path_key, Lookup};
 use doubleagent::store::Store;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -65,6 +65,9 @@ struct Server<'a> {
     reports: HashMap<String, (Report, String)>,
     queue: VecDeque<PathBuf>,
     service_reports: HashMap<String, Report>,
+    /// Paths (by `path_key`) the last lookup asked for, and the ETag of its answer.
+    service_asked: HashSet<String>,
+    service_etag: Option<String>,
     service_up: bool,
     next_poll: Instant,
     events: Sender<Event>,
@@ -79,15 +82,6 @@ fn severity_code(severity: Severity) -> u8 {
         Severity::Medium => 2,
         Severity::Low => 3,
         Severity::Info => 4,
-    }
-}
-
-fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) {
-        text.to_lowercase()
-    } else {
-        text
     }
 }
 
@@ -381,7 +375,12 @@ impl<'a> Server<'a> {
                 return;
             }
         };
-        inherit_suppression(&mut report, self.service_reports.get(&path_key(path)));
+        let key = path_key(path);
+        inherit_suppression(&mut report, self.service_reports.get(&key));
+        if self.service_up && !self.service_asked.contains(&key) {
+            // Not in the last lookup: ask about it as soon as the queue is empty.
+            self.next_poll = Instant::now();
+        }
         let mut params = json!({"uri": uri_text, "diagnostics": diagnostics(&report, text)});
         if let Some(version) = version {
             params["version"] = json!(version);
@@ -439,17 +438,58 @@ impl<'a> Server<'a> {
         }
     }
 
+    /// Ask the service only about the files shown here; an unchanged answer has no body.
     fn poll_service(&mut self) {
         let up = service::probe(service::DEFAULT_ADDR);
-        if up {
-            if let Ok(reports) = service::fetch_reports(service::DEFAULT_ADDR) {
-                self.service_reports = reports.into_iter().map(|r| (path_key(&r.path), r)).collect();
-            }
-        } else {
+        let paths: Vec<PathBuf> = self.reports.values().map(|(r, _)| r.path.clone()).collect();
+        if !up || paths.is_empty() {
             self.service_reports.clear();
+            self.service_asked.clear();
+            self.service_etag = None;
+        } else {
+            let asked: HashSet<String> = paths.iter().map(|p| path_key(p)).collect();
+            let reports = match service::lookup_reports(service::DEFAULT_ADDR, &paths, self.service_etag.as_deref()) {
+                Ok(Lookup::Unchanged) => None,
+                Ok(Lookup::Reports { reports, etag }) => {
+                    self.service_etag = etag;
+                    Some(reports)
+                }
+                // An older service: the whole list, as before.
+                Ok(Lookup::Unsupported) => service::fetch_reports(service::DEFAULT_ADDR).ok(),
+                Err(_) => None,
+            };
+            self.service_asked = asked;
+            if let Some(reports) = reports {
+                self.service_reports = reports.into_iter().map(|r| (path_key(&r.path), r)).collect();
+                self.apply_service_verdicts();
+            }
         }
         if up != self.service_up {
             self.service_up = up;
+            self.send_summary();
+        }
+    }
+
+    /// Files already shown that the service has since pinned or allowed: clear their diagnostics.
+    fn apply_service_verdicts(&mut self) {
+        let mut changed = Vec::new();
+        for (uri, (report, _)) in self.reports.iter_mut() {
+            if !report.suppressed {
+                inherit_suppression(report, self.service_reports.get(&path_key(&report.path)));
+                if report.suppressed {
+                    changed.push(uri.clone());
+                }
+            }
+        }
+        for uri in &changed {
+            let (report, text) = &self.reports[uri];
+            let mut params = json!({"uri": uri, "diagnostics": diagnostics(report, text)});
+            if let Some(doc) = self.docs.get(uri) {
+                params["version"] = json!(doc.version);
+            }
+            self.notify("textDocument/publishDiagnostics", params);
+        }
+        if !changed.is_empty() {
             self.send_summary();
         }
     }
@@ -644,6 +684,8 @@ fn main() -> Result<()> {
         reports: HashMap::new(),
         queue: VecDeque::new(),
         service_reports: HashMap::new(),
+        service_asked: HashSet::new(),
+        service_etag: None,
         service_up: false,
         next_poll: Instant::now(),
         events: tx,
