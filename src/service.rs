@@ -9,25 +9,29 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
 
-/// Requests served at once; the rest are closed unanswered.
+/// Requests served at once; the rest are told the service is busy.
 const MAX_CONNECTIONS: usize = 16;
 /// Lookups name the files an editor has open or analyzed: a few hundred paths at most.
 const MAX_REQUEST: u64 = 4 << 20;
 const MAX_ANSWER: u64 = 256 << 20;
-const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time a client gets to send its whole request, and the service to write its answer.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Socket paths are limited to 104 bytes on macOS, 108 elsewhere (with the closing NUL).
+const MAX_SOCKET_PATH: usize = 100;
+const BUSY: &[u8] = b"{\"status\":\"busy\"}\n";
 
 /// Where the service listens: `ipc/service.sock` in the app folder.
 pub fn default_socket() -> PathBuf {
@@ -48,7 +52,7 @@ enum Request {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Answer {
-    /// "ok", "unchanged" or "error".
+    /// "ok", "unchanged", "busy" or "error".
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
@@ -62,38 +66,84 @@ struct Answer {
 /// of its own (not inherited), so it holds even where the app folder's doesn't.
 fn private_socket_dir(dir: &Path) -> Result<()> {
     crate::config::create_private_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Ours alone, so made private even when it already existed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     #[cfg(windows)]
     owner_only::restrict(dir).with_context(|| format!("restricting {} to this user", dir.display()))?;
     Ok(())
 }
 
-/// Bind `path`. A socket file left by a service that stopped is replaced; one that a running
-/// service answers on is not.
-pub fn bind(path: &Path) -> Result<UnixListener> {
+/// A bound socket, with the lock that says this process owns it.
+pub struct Listener {
+    socket: UnixListener,
+    _lock: std::fs::File,
+}
+
+/// Bind `path`. Only the holder of `<path>.lock` may replace or create the socket file: a
+/// second service fails here, and the file a stopped service left behind is replaced.
+pub fn bind(path: &Path) -> Result<Listener> {
+    anyhow::ensure!(
+        path.as_os_str().len() <= MAX_SOCKET_PATH,
+        "the socket path {} is too long for a local socket (at most {MAX_SOCKET_PATH} characters)",
+        path.display()
+    );
     if let Some(dir) = path.parent() {
         private_socket_dir(dir)?;
     }
+    let lock_path = path.with_extension("lock");
+    let lock = crate::config::private_file()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    if lock.try_lock().is_err() {
+        bail!("a DoubleAgent service is already listening at {}", path.display());
+    }
     if std::fs::symlink_metadata(path).is_ok() {
-        if UnixStream::connect(path).is_ok() {
-            bail!("a DoubleAgent service is already listening at {}", path.display());
-        }
         std::fs::remove_file(path).with_context(|| format!("removing the stale socket {}", path.display()))?;
     }
-    UnixListener::bind(path).with_context(|| format!("listening at {}", path.display()))
+    let socket = UnixListener::bind(path).with_context(|| format!("listening at {}", path.display()))?;
+    Ok(Listener { socket, _lock: lock })
 }
 
-pub fn serve(listener: UnixListener, db_path: PathBuf) -> Result<()> {
+pub fn serve(listener: Listener, db_path: PathBuf) -> Result<()> {
+    serve_with(listener, db_path, MAX_CONNECTIONS, REQUEST_DEADLINE)
+}
+
+fn serve_with(listener: Listener, db_path: PathBuf, max_connections: usize, deadline: Duration) -> Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
+    let turned_away = Arc::new(AtomicUsize::new(0));
+    for incoming in listener.socket.incoming() {
         match incoming {
             Ok(stream) => {
-                if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                if active.fetch_add(1, Ordering::SeqCst) >= max_connections {
                     active.fetch_sub(1, Ordering::SeqCst);
+                    // Told it's busy, so the client keeps the service as running. The request is
+                    // read first: closing with it unread resets the connection on Windows, and the
+                    // answer would be lost. Past a second cap, connections are just closed.
+                    if turned_away.fetch_add(1, Ordering::SeqCst) < 4 * MAX_CONNECTIONS {
+                        let turned_away = turned_away.clone();
+                        thread::spawn(move || {
+                            if read_request(&stream, Instant::now() + Duration::from_secs(1)).is_ok() {
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                                let _ = (&stream).write_all(BUSY);
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                            }
+                            turned_away.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    } else {
+                        turned_away.fetch_sub(1, Ordering::SeqCst);
+                    }
                     continue;
                 }
                 let (db, active) = (db_path.clone(), active.clone());
                 thread::spawn(move || {
-                    if let Err(e) = handle(stream, &db) {
+                    if let Err(e) = handle(stream, &db, deadline) {
                         eprintln!("service request: {e:#}");
                     }
                     active.fetch_sub(1, Ordering::SeqCst);
@@ -105,11 +155,37 @@ pub fn serve(listener: UnixListener, db_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn handle(stream: UnixStream, db_path: &Path) -> Result<()> {
-    stream.set_read_timeout(Some(SERVER_TIMEOUT))?;
-    stream.set_write_timeout(Some(SERVER_TIMEOUT))?;
+/// The request line, read within `deadline` in all (not per read).
+fn read_request(stream: &UnixStream, deadline: Instant) -> Result<Vec<u8>> {
+    read_line(stream, deadline, MAX_REQUEST)
+}
+
+/// One line (without its `\n`), read within `deadline` in all, up to `limit` bytes. Both
+/// sides read to the newline rather than to the end of the stream: on Windows, AF_UNIX
+/// sometimes doesn't report the end of a connection closed right after a send.
+fn read_line(stream: &UnixStream, deadline: Instant, limit: u64) -> Result<Vec<u8>> {
     let mut line = Vec::new();
-    BufReader::new((&stream).take(MAX_REQUEST)).read_until(b'\n', &mut line)?;
+    let mut chunk = [0u8; 65536];
+    loop {
+        anyhow::ensure!((line.len() as u64) < limit, "line longer than {limit} bytes");
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), "nothing complete received in time");
+        stream.set_read_timeout(Some(left))?;
+        let n = (&*stream).read(&mut chunk)?;
+        if n == 0 {
+            return Ok(line);
+        }
+        if let Some(end) = chunk[..n].iter().position(|&b| b == b'\n') {
+            line.extend_from_slice(&chunk[..end]);
+            return Ok(line);
+        }
+        line.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn handle(stream: UnixStream, db_path: &Path, deadline: Duration) -> Result<()> {
+    let line = read_request(&stream, Instant::now() + deadline)?;
+    stream.set_write_timeout(Some(deadline))?;
     let answer = match serde_json::from_slice::<Request>(&line) {
         Ok(request) => answer(request, db_path).unwrap_or_else(|e| Answer {
             status: "error".into(),
@@ -125,6 +201,7 @@ fn handle(stream: UnixStream, db_path: &Path) -> Result<()> {
     let mut out = serde_json::to_vec(&answer)?;
     out.push(b'\n');
     (&stream).write_all(&out)?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
 
@@ -191,11 +268,7 @@ fn call(socket: &Path, request: &Request) -> Result<Answer> {
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
     (&stream).write_all(&line)?;
-    let mut answer = Vec::new();
-    (&stream)
-        .take(MAX_ANSWER)
-        .read_to_end(&mut answer)
-        .context("reading the service's answer")?;
+    let answer = read_line(&stream, Instant::now() + CLIENT_TIMEOUT, MAX_ANSWER).context("reading the service's answer")?;
     let answer: Answer = serde_json::from_slice(&answer).context("reading the service's answer")?;
     if answer.status == "error" {
         bail!("the DoubleAgent service: {}", answer.message.unwrap_or_default());
@@ -203,14 +276,24 @@ fn call(socket: &Path, request: &Request) -> Result<Answer> {
     Ok(answer)
 }
 
+/// `call`, for requests that need an answer now: a busy service is an error to retry later.
+fn call_now(socket: &Path, request: &Request) -> Result<Answer> {
+    let answer = call(socket, request)?;
+    if answer.status == "busy" {
+        bail!("the DoubleAgent service is busy");
+    }
+    Ok(answer)
+}
+
 /// Client side: is a DoubleAgent service (daemon or desktop app) listening at `socket`?
+/// A busy one is still running.
 pub fn probe(socket: &Path) -> bool {
-    call(socket, &Request::Health).is_ok_and(|a| a.status == "ok")
+    call(socket, &Request::Health).is_ok_and(|a| a.status == "ok" || a.status == "busy")
 }
 
 /// Latest verdicts held by a running service.
 pub fn fetch_reports(socket: &Path) -> Result<Vec<crate::model::Report>> {
-    Ok(call(socket, &Request::Reports)?.reports.unwrap_or_default())
+    Ok(call_now(socket, &Request::Reports)?.reports.unwrap_or_default())
 }
 
 /// The answer to [`lookup_reports`].
@@ -230,7 +313,7 @@ pub fn lookup_reports(socket: &Path, paths: &[PathBuf], etag: Option<&str>) -> R
         paths: paths.to_vec(),
         etag: etag.map(str::to_owned),
     };
-    let answer = call(socket, &request)?;
+    let answer = call_now(socket, &request)?;
     Ok(if answer.status == "unchanged" {
         Lookup::Unchanged
     } else {
@@ -262,7 +345,7 @@ mod owner_only {
     }
 
     /// The current user's SID as text (`S-1-5-21-…`).
-    fn user_sid() -> Result<String> {
+    pub(super) fn user_sid() -> Result<String> {
         // SAFETY: every out-pointer is valid for the call; the token handle and the string the
         // SID conversion allocates are released below; the buffer is u64-aligned for TOKEN_USER.
         unsafe {
@@ -390,6 +473,31 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_clients_all_get_their_answers_promptly() {
+        let servers: Vec<_> = (0..2).map(|_| running()).collect();
+        let sockets: Vec<PathBuf> = servers.iter().map(|s| s.1.clone()).collect();
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let socket = sockets[t % 2].clone();
+                thread::spawn(move || {
+                    let mut slow = Vec::new();
+                    for i in 0..150 {
+                        let start = Instant::now();
+                        let ok = probe(&socket);
+                        let took = start.elapsed();
+                        if !ok || took > Duration::from_millis(500) {
+                            slow.push(format!("thread {t} call {i}: ok={ok} took={took:?}"));
+                        }
+                    }
+                    slow
+                })
+            })
+            .collect();
+        let slow: Vec<String> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        assert!(slow.is_empty(), "{slow:#?}");
+    }
+
+    #[test]
     fn client_detects_and_reads_a_running_service() {
         let (temp, socket, _store) = running();
         assert!(probe(&socket));
@@ -406,6 +514,61 @@ mod tests {
         (&stream).read_to_string(&mut answer).unwrap();
         assert!(answer.contains("\"status\":\"error\""), "{answer}");
         assert!(probe(&socket), "the service keeps serving");
+    }
+
+    #[test]
+    fn over_the_cap_a_client_hears_busy_and_the_service_still_counts_as_running() {
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let db = temp.path().join("state.db");
+        crate::store::Store::open(&db).unwrap();
+        let socket = temp.path().join("ipc").join("s.sock");
+        let listener = bind(&socket).unwrap();
+        thread::spawn(move || serve_with(listener, db, 0, REQUEST_DEADLINE));
+        assert!(probe(&socket), "busy is still running");
+        let err = fetch_reports(&socket).unwrap_err().to_string();
+        assert!(err.contains("busy"), "{err}");
+    }
+
+    #[test]
+    fn a_request_must_arrive_within_the_deadline_in_all() {
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let db = temp.path().join("state.db");
+        crate::store::Store::open(&db).unwrap();
+        let socket = temp.path().join("ipc").join("s.sock");
+        let listener = bind(&socket).unwrap();
+        thread::spawn(move || serve_with(listener, db, 4, Duration::from_millis(300)));
+        // A byte at a time, each well inside the deadline, never finishing the line.
+        let stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let started = Instant::now();
+        let mut closed = false;
+        for _ in 0..40 {
+            if (&stream).write_all(b" ").is_err() {
+                closed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+            let mut buf = [0u8; 16];
+            stream.set_nonblocking(true).unwrap();
+            let read = (&stream).read(&mut buf);
+            stream.set_nonblocking(false).unwrap();
+            if matches!(read, Ok(0)) || matches!(&read, Err(e) if e.kind() != std::io::ErrorKind::WouldBlock) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "the trickling client was not cut off");
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_socket_path_too_long_for_the_os_is_a_clear_error() {
+        let temp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let socket = temp.path().join("x".repeat(120)).join("s.sock");
+        let Err(err) = bind(&socket) else {
+            panic!("bound a socket path the OS would truncate");
+        };
+        assert!(err.to_string().contains("too long"), "{err}");
     }
 
     #[test]
@@ -469,13 +632,25 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            // The access list is not inherited and names only this user and SYSTEM.
-            let out = std::process::Command::new("icacls").arg(&dir).output().unwrap();
-            let text = String::from_utf8_lossy(&out.stdout);
-            let entries: Vec<&str> = text.lines().filter(|l| l.contains(":(")).collect();
-            assert_eq!(entries.len(), 2, "{text}");
-            assert!(text.contains("NT AUTHORITY\\SYSTEM"), "{text}");
-            assert!(!text.contains("(I)"), "nothing inherited: {text}");
+            // The access list, as SDDL (not translated, unlike icacls' account names): protected
+            // from inheritance, and granting only this user and SYSTEM.
+            let saved = temp.path().join("acl.txt");
+            let out = std::process::Command::new("icacls")
+                .arg(&dir)
+                .arg("/save")
+                .arg(&saved)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            let raw = std::fs::read(&saved).unwrap();
+            let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            let text = String::from_utf16_lossy(&units);
+            let sddl = text.lines().find(|l| l.starts_with("D:")).unwrap_or_else(|| panic!("{text}"));
+            assert!(sddl.starts_with("D:P"), "inheritance blocked: {sddl}");
+            assert_eq!(sddl.matches("(A;").count(), 2, "{sddl}");
+            assert!(sddl.contains(";;;SY)"), "{sddl}");
+            assert!(sddl.contains(&format!(";;;{})", owner_only::user_sid().unwrap())), "{sddl}");
+            assert!(!sddl.contains("(D;"), "{sddl}");
         }
     }
 

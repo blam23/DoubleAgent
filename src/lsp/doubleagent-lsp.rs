@@ -162,7 +162,7 @@ fn diagnostics(report: &Report, text: &str) -> Vec<Value> {
 fn md(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in doubleagent::text::one_line(s).chars() {
-        if "\\`*_{}[]()<>#+-.!|~".contains(c) {
+        if "\\`*_{}[]()<>#+-.!|~&".contains(c) {
             out.push('\\');
         }
         out.push(c);
@@ -182,7 +182,7 @@ fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<
             report.scores.shadow
         );
         if let Some(d) = &report.disposition {
-            head.push_str(&format!("\n\n_{d}_"));
+            head.push_str(&format!("\n\n_{}_", md(d)));
         }
         for note in report.provenance_reasons.iter().chain(&report.shadow_reasons) {
             head.push_str(&format!("\n- {}", md(note)));

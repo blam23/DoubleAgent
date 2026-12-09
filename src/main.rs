@@ -54,8 +54,8 @@ enum Cmd {
         /// Don't run notify / hook / quarantine actions.
         #[arg(long)]
         no_actions: bool,
-        /// Change nothing: no actions, and no verdicts recorded, JSONL lines appended or
-        /// webhooks posted. Only the report is written.
+        /// Record and send nothing: no actions, and no verdicts recorded, JSONL lines appended
+        /// or webhooks posted. Only the report is written.
         #[arg(long)]
         read_only: bool,
         /// List files that were skipped (unreadable, cloud placeholders, loops).

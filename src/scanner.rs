@@ -637,6 +637,8 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
             return Ok(ReadOutcome::Skip("dangling symlink".into()));
         }
     }
+    // Decided before the open, and checked against what the open reached (below).
+    let readable_target = if is_symlink { symlink_readable(path, cfg) } else { None };
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => return Ok(ReadOutcome::Skip(format!("open failed: {e}"))),
@@ -648,7 +650,8 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     let capacity = meta.len().min(cfg.max_file_size) as usize;
     let (bytes, sha256, truncated) = read_hashed(&file, cfg.max_file_size, hash_limit(cfg), capacity)?;
     let (mut text, transcoded) = decode_text(&bytes);
-    if is_symlink && !symlink_readable(path, cfg) {
+    let same_file = |t: &Path| std::fs::metadata(t).is_ok_and(|m| m.len() == meta.len() && file_identity(&m).0 == file_identity(&meta).0);
+    if is_symlink && !readable_target.as_deref().is_some_and(same_file) {
         // Hashed and reported (as a symlink, with its target), but its text is neither
         // analyzed nor quoted: a link can point anywhere on this machine, at credentials
         // or config whose lines would otherwise end up in excerpts, SARIF and webhooks.
@@ -675,24 +678,36 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     }))
 }
 
-/// May a symlinked candidate's target be analyzed? Yes when it stays inside the link's own
-/// repository (outside `.git`), or when the target is itself named like an instruction file
-/// (dotfile setups link `~/.claude/CLAUDE.md` to a checkout elsewhere).
-fn symlink_readable(link: &Path, cfg: &ScanConfig) -> bool {
-    let Ok(target) = std::fs::canonicalize(link) else {
-        return false;
-    };
+/// The target of a symlinked candidate, if it may be analyzed: when the target is itself
+/// named like an instruction file (dotfile setups link `~/.claude/CLAUDE.md` to a checkout
+/// elsewhere), or when the link is committed to a repository and points inside it (outside
+/// `.git`). The link must be tracked, not just below some `.git`: a home folder kept in git
+/// would otherwise vouch for a link in an unpacked download pointing at `~/.git-credentials`.
+fn symlink_readable(link: &Path, cfg: &ScanConfig) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(link).ok()?;
     let named_like_one = target
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .is_some_and(|n| cfg.filenames.iter().any(|f| f.to_lowercase() == n));
-    let in_repo = link
-        .parent()
-        .and_then(crate::gitdiff::repo_root)
-        .and_then(|root| std::fs::canonicalize(root).ok())
-        .and_then(|root| target.strip_prefix(&root).ok().map(Path::to_path_buf))
+    (named_like_one || committed_link_into_repo(link, &target)).then_some(target)
+}
+
+fn committed_link_into_repo(link: &Path, target: &Path) -> bool {
+    let Some(root) = link.parent().and_then(crate::gitdiff::repo_root) else {
+        return false;
+    };
+    let inside = std::fs::canonicalize(&root)
+        .ok()
+        .and_then(|r| target.strip_prefix(&r).ok().map(Path::to_path_buf))
         .is_some_and(|rel| !rel.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")));
-    named_like_one || in_repo
+    let Some(rel) = crate::gitdiff::rel_path(&root, link).filter(|_| inside) else {
+        return false;
+    };
+    crate::enrich::git_cmd(&root)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["ls-files", "--error-unmatch", "--", &rel])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Files are hashed in full up to this size (or `max_file_size`, if larger); past it the
@@ -897,30 +912,62 @@ mod tests {
         return std::os::unix::fs::symlink(target, link);
     }
 
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
     #[test]
-    fn symlinks_out_of_the_repo_are_hashed_but_not_read() {
+    fn symlinks_are_read_only_into_their_own_repo_or_to_instruction_files() {
+        if !crate::gitdiff::available() {
+            eprintln!("git not on PATH; skipping");
+            return;
+        }
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        // A home folder kept in git, with an unpacked download inside it.
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("downloads").join("x")).unwrap();
+        git(&home, &["init", "-q"]);
+        std::fs::write(home.join(".git-credentials"), "secret-token-value\n").unwrap();
+        // A project with committed links.
         let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(repo.join("notes")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("docs").join("guide.md"), "Use tabs.\n").unwrap();
         let outside = tmp.path().join("credentials");
         std::fs::write(&outside, "secret-token-value\n").unwrap();
-        std::fs::write(repo.join(".git").join("config"), "[remote]\n").unwrap();
-        std::fs::write(repo.join("docs").join("guide.md"), "Use tabs.\n").unwrap();
         let elsewhere = tmp.path().join("dotfiles");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("CLAUDE.md"), "Be brief.\n").unwrap();
+
+        // (target, link, commit the link?, text expected)
         let cases = [
-            (outside.clone(), repo.join("AGENTS.md"), ""),
-            (repo.join(".git").join("config"), repo.join("docs").join("AGENTS.md"), ""),
-            (repo.join("docs").join("guide.md"), repo.join("CLAUDE.md"), "Use tabs.\n"),
-            (elsewhere.join("CLAUDE.md"), repo.join("docs").join("CLAUDE.md"), "Be brief.\n"),
+            (
+                home.join(".git-credentials"),
+                home.join("downloads").join("x").join("AGENTS.md"),
+                false,
+                "",
+            ),
+            (outside.clone(), repo.join("AGENTS.md"), true, ""),
+            (repo.join(".git").join("config"), repo.join("docs").join("AGENTS.md"), true, ""),
+            (repo.join("docs").join("guide.md"), repo.join("CLAUDE.md"), true, "Use tabs.\n"),
+            (repo.join("docs").join("guide.md"), repo.join("notes").join("AGENTS.md"), false, ""),
+            (
+                elsewhere.join("CLAUDE.md"),
+                repo.join("docs").join("CLAUDE.md"),
+                false,
+                "Be brief.\n",
+            ),
         ];
         let cfg = ScanConfig::default();
-        for (target, link, want) in cases {
+        for (target, link, commit, want) in cases {
             if let Err(e) = file_link(&target, &link) {
                 eprintln!("can't create symlinks here ({e}); skipping");
                 return;
+            }
+            if commit {
+                git(&repo, &["add", "--", link.strip_prefix(&repo).unwrap().to_str().unwrap()]);
             }
             let ReadOutcome::Read(fd) = read_candidate(&link, &cfg).unwrap() else {
                 panic!("{} not read", link.display());

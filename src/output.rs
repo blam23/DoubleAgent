@@ -513,6 +513,35 @@ mod tests {
         assert!(is_local_url("http://[::1]:8000/v1"));
         assert!(!is_local_url("https://api.openai.com/v1"));
         assert!(!is_local_url("http://localhost.evil.com/v1"));
+        // The host is what follows the last `@`: a user name that looks local doesn't count.
+        assert!(!is_local_url("http://localhost@evil.com/x"));
+        assert!(!is_local_url("http://127.0.0.1:80@evil.com/x"));
+        assert!(is_local_url("http://evil.com@127.0.0.1:9/x"));
+        assert!(!is_local_url("http://127.0.0.1.evil.com/x"));
+    }
+
+    #[test]
+    fn a_webhook_redirect_is_not_followed() {
+        use std::io::Read;
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let elsewhere = format!("http://{}/stolen", target.local_addr().unwrap());
+        let hook = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hook", hook.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = hook.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut buf = [0u8; 65536];
+            let _ = stream.read(&mut buf);
+            let reply =
+                format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let r = report("/r/AGENTS.md", Severity::High, vec![]);
+        let _ = post_webhook(&url, None, &[&r]);
+        server.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(target.accept().is_err(), "the redirect target was contacted");
     }
 
     fn finding(rule_id: &str, weight: u32, line: Option<usize>) -> crate::model::Finding {

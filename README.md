@@ -212,7 +212,7 @@ doubleagent allow remove 3
 * A **pin** hides the file only while its effective hash matches (its own content plus the files it imports or runs). Any change marks it `pin-mismatch`, adds provenance risk and brings it back for review.
 * **Path and remote rules** hide everything except **critical** results. A remote rule covers only files that are committed and unchanged in a repository whose remote matches; an untracked or edited file is still reported. The remote is read from the repository's own `.git/config`, so it says where a repository claims to come from, not where it did: a folder unpacked from an archive can name any remote. A remote rule matches the host and whole leading path segments: `github.com/acme` matches `github.com/acme/app` but not `github.com/acme-evil` or `evil.com/github.com/acme`. The same applies to `provenance.trusted_remotes`.
 * `--all` shows suppressed files.
-* `scan --read-only` changes nothing: no actions, and no verdicts recorded, JSONL lines appended or webhooks posted.
+* `scan --read-only` records and sends nothing: no actions, and no verdicts recorded, JSONL lines appended or webhooks posted (a missing state database is still created, empty).
 * `launch` checks the files an agent loads when it starts: the current folder, the folders above it up to the repository root, and the agent folders. Instruction files in subfolders, which some agents load once they work there, aren't part of that check; `scan .` covers them.
 
 ## Policy (report-only by default)

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
@@ -49,7 +50,9 @@ async function scannerPath(target) {
     found = configured;
   } else {
     const names = process.platform === "win32" ? ["doubleagent.exe", "doubleagent.com"] : ["doubleagent"];
-    search: for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    search: for (const entry of (process.env.PATH ?? "").split(path.delimiter)) {
+      // Windows allows quoted entries ("C:\Program Files\x").
+      const dir = entry.trim().replace(/^"(.*)"$/, "$1");
       if (!dir || !path.isAbsolute(dir)) continue;
       for (const name of names) {
         if (await isFile(path.join(dir, name))) {
@@ -61,7 +64,13 @@ async function scannerPath(target) {
     if (!found) throw new Error("doubleagent was not found on PATH; set DOUBLEAGENT_PATH to its full path");
   }
   const resolved = await realpath(found);
-  if (isInside(resolved, target)) throw new Error("refusing to run a doubleagent executable from inside the folder being scanned");
+  // A scanner inside a project being scanned could be that project's own. Scanning the home
+  // folder (or above) is different: that is where the real one is installed (~/.cargo/bin,
+  // %LOCALAPPDATA%\Programs), and the working-folder lookup this guards against is gone anyway.
+  const home = await realpath(os.homedir()).catch(() => os.homedir());
+  if (isInside(resolved, target) && !isInside(home, target)) {
+    throw new Error("refusing to run a doubleagent executable from inside the folder being scanned");
+  }
   return resolved;
 }
 
@@ -144,7 +153,7 @@ async function handle(message) {
       result: {
         tools: [{
           name: "scan_project_directory",
-          description: "Recursively scan one explicitly selected local project directory with DoubleAgent. Reads only configured agent instruction files and changes nothing: no actions, nothing recorded or sent. Pass the exact directory selected by the user; this cannot access ChatGPT cloud Project storage.",
+          description: "Recursively scan one explicitly selected local project directory with DoubleAgent. Reads only configured agent instruction files and records and sends nothing: no actions are taken. Pass the exact directory selected by the user; this cannot access ChatGPT cloud Project storage.",
           inputSchema: {
             type: "object",
             properties: { directory: { type: "string", description: "Absolute path to the local project directory to scan." } },

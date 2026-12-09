@@ -1043,15 +1043,20 @@ pub fn app_dir() -> PathBuf {
         .join("DoubleAgent")
 }
 
-/// Create `dir` (and its parents) for this user only: mode 0700 on Unix. On Windows the
-/// per-user profile folders this is used under already keep other users out.
+/// Create `dir` (and any missing parents) for this user only: mode 0700 on Unix for each
+/// folder created here. A folder that already exists keeps its mode: it may be one the user
+/// chose (a quarantine folder in their documents). On Windows the per-user profile folders
+/// this is used under already keep other users out.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.as_os_str().is_empty() && !d.exists()).collect();
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
-    {
+    for d in missing {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    let _ = missing;
     Ok(())
 }
 

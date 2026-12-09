@@ -54,7 +54,9 @@ function isInside(child: string, parent: string): boolean {
  */
 function onPath(exe: string): string | undefined {
   const workspaces = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    // Windows allows quoted entries ("C:\Program Files\x").
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
     if (!dir || !path.isAbsolute(dir)) continue;
     const candidate = path.join(dir, exe);
     if (workspaces.some((w) => isInside(candidate, w))) continue;
@@ -67,16 +69,19 @@ function onPath(exe: string): string | undefined {
   return undefined;
 }
 
-/** The configured binary, else the one shipped in this extension, else PATH. */
-function serverCommand(context: vscode.ExtensionContext): string {
+/**
+ * The configured binary, else the one shipped in this extension, else one on PATH outside
+ * the workspace folders. Undefined when there is none: the bare name would be looked up
+ * by the system again, through PATH entries `onPath` skipped.
+ */
+function serverCommand(context: vscode.ExtensionContext): string | undefined {
   const exe = process.platform === 'win32' ? 'doubleagent-lsp.exe' : 'doubleagent-lsp';
   const configured = vscode.workspace.getConfiguration('doubleagent').get<string>('serverPath', '').trim();
   if (configured) return configured;
   const target = `${process.platform}-${process.arch}`;
   const bundled = context.asAbsolutePath(path.join('server', target, exe));
   if (fs.existsSync(bundled)) return bundled;
-  // Not found: the bare name, which startClient resolves from the extension's folder, never a workspace.
-  return onPath(exe) ?? exe;
+  return onPath(exe);
 }
 
 function serverArgs(): string[] {
@@ -90,6 +95,15 @@ function serverArgs(): string[] {
 
 async function startClient(context: vscode.ExtensionContext): Promise<void> {
   const command = serverCommand(context);
+  if (!command) {
+    setStatus('$(shield) DoubleAgent: not running', 'No language server found. Click for details.');
+    const pick = await vscode.window.showErrorMessage(
+      'DoubleAgent found no language server: this build bundles none for your platform, doubleagent.serverPath is not set, and there is no doubleagent-lsp on your PATH outside the open folders. Build it with "cargo build --release --bin doubleagent-lsp" and set doubleagent.serverPath.',
+      'Show log',
+    );
+    if (pick) log.show();
+    return;
+  }
   // Run from the extension's folder: the client would otherwise start the server in the first
   // workspace folder, where a relative or bare command could resolve to a file the workspace ships.
   const serverOptions: ServerOptions = { command, args: serverArgs(), options: { cwd: context.extensionPath } };
