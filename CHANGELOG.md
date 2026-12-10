@@ -2,7 +2,7 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.2.0
 
 ### Security
 - **The Codex plugin could run a program shipped in the folder it scanned (Windows).** It started `doubleagent` by name with the scanned folder as its working folder, and Windows looks there before `PATH`, so a project with its own `doubleagent.exe` got it run. The plugin now resolves the scanner to an absolute path itself (skipping relative `PATH` entries), refuses one inside the folder being scanned (unless that folder holds your home folder, where the scanner is normally installed), and runs from its own folder. A folder whose name merely starts with `..` no longer counts as outside. A scanner inside the scanned folder is passed over for the next one on `PATH`.
@@ -24,6 +24,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - CI: workflow actions are pinned to commit SHAs (kept current by Dependabot), builds, clippy and tests use `--locked` and now also run on macOS and Windows, VSIX packages get build provenance attestations, and a new job runs `cargo audit` (pinned version) and `npm audit`, on every push and weekly. The Codex plugin has tests (`node --test`), run in CI.
 
 ### Fixed
+- macOS: the language server could briefly take the local service for not running. macOS refuses a socket connection outright while the service's queue is momentarily full (Linux waits); the client now tries twice more, after 10 and 50 ms.
 - **macOS: the monitor saw each file twice under a symlinked root.** File events arrive under the resolved path (`/private/var/…` for a root under `/var`, or wherever a symlinked root points), while scans and stored verdicts use the root as given, so a changed file was rated again as a new one and its own path reported as removed. Events are now mapped back to the root as given.
 - **macOS: a committed baseline could be ignored.** Trusted repositories were matched by path as written, so a repository trusted from inside it (`baseline create`, `allow repo`; the working directory comes back resolved, `/private/var/…`) didn't match a scan of the same folder through a symlink (`/var/…`, or `~/code` linked elsewhere on any system): its baseline counted as untrusted. Paths are now resolved before they are compared.
 - **The desktop app no longer holds on to ~1–2 GB in the tray.** After a scan that rated many files (the first start after an update, or a reconcile after many changes), every analyzer regex kept a search cache for each of up to 16 worker threads for as long as the app ran. Each worker now uses its own copy, freed when it finishes: after a full re-rating of a home folder, memory drops from about 1 GB to about 120 MB in use (about 300 MB committed). The `watch` command benefits the same way.
@@ -38,6 +39,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - `tray-icon` 0.26.1 → 0.28.0 (desktop app), which moves `glib` 0.18.5 → 0.22.11 and fixes [GHSA-wrw7-89jp-8q8g](https://github.com/advisories/GHSA-wrw7-89jp-8q8g). `glib` is only built on Linux and BSD, for the tray icon.
 - VS Code extension packaging: `minimatch` under `@vscode/vsce` is overridden to `^11.0.8` ([GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)), and `@azure/msal-node` 6.0.1 → 7.2.4 (through `@azure/identity` 4.14.0 → 4.14.1). Both are build tools only and not part of the published extension; the `minimatch` 5.x the extension ships (through `vscode-languageclient`) is unchanged.
 - `cookie` 0.18.2 → 0.18.3 in `Cargo.lock`. It is an optional dependency of `ureq` that DoubleAgent doesn't enable, so no binary changes.
+- CI and release workflows: `actions/checkout` 4.4.0 → 7.0.1, `actions/upload-artifact` 4.6.2 → 7.0.2, `actions/download-artifact` 4.3.0 → 8.0.2 (a download whose hash doesn't match now fails), `actions/setup-node` 4.4.0 → 7.2.0 and `softprops/action-gh-release` 2.6.2 → 3.0.5, all pinned to commit SHAs; they move from the retiring Node 20 runtime to Node 24.
 - `uds_windows` 1.2.1 is now a direct dependency on Windows (AF_UNIX sockets for the local service); it was already in `Cargo.lock` through another crate. `windows-sys` gains the `Win32_Security`, `Win32_Security_Authorization`, `Win32_Storage_FileSystem` and `Win32_System_Threading` features (the service folder's access list, file identity).
 
 ### Upgrading
