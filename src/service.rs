@@ -292,8 +292,33 @@ pub fn start(db_path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Connect, trying again briefly when the service is up but momentarily can't take the
+/// connection: macOS refuses an AF_UNIX connect outright (instead of waiting, as Linux does)
+/// while the listener's queue is busy.
+fn connect(socket: &Path) -> Result<UnixStream> {
+    let mut last = None;
+    for wait in [0, 10, 50] {
+        if wait > 0 {
+            thread::sleep(Duration::from_millis(wait));
+        }
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                last = Some(e)
+            }
+            Err(e) => return Err(e).with_context(|| format!("connecting to {}", socket.display())),
+        }
+    }
+    Err(last.expect("tried at least once")).with_context(|| format!("connecting to {}", socket.display()))
+}
+
 fn call(socket: &Path, request: &Request) -> Result<Answer> {
-    let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
+    let stream = connect(socket)?;
     stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
     let mut line = serde_json::to_vec(request)?;
@@ -518,10 +543,11 @@ mod tests {
                     let mut slow = Vec::new();
                     for i in 0..150 {
                         let start = Instant::now();
-                        let ok = probe(&socket);
+                        // The answer itself, so a failure says what went wrong.
+                        let answer = call(&socket, &Request::Health).map(|a| a.status);
                         let took = start.elapsed();
-                        if !ok || took > Duration::from_secs(2) {
-                            slow.push(format!("thread {t} call {i}: ok={ok} took={took:?}"));
+                        if answer.as_deref().ok() != Some("ok") || took > Duration::from_secs(2) {
+                            slow.push(format!("thread {t} call {i}: {answer:?} took={took:?}"));
                         }
                     }
                     slow
