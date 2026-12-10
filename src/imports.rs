@@ -481,6 +481,10 @@ fn opaque(path: &Path, ext: &str) -> Option<(&'static str, bool)> {
         _ => {}
     }
     use std::io::Read;
+    // Only regular files: opening a named pipe or device would block the scan.
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut head = [0u8; 4];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
     let program = head.starts_with(b"MZ\x90")

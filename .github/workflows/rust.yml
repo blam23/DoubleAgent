@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install system dependencies
       # A stalled mirror used to hold this step for 10-18 minutes: give up on a slow
       # connection and retry instead. Skip recommended packages and the man-db rebuild.
@@ -44,8 +44,48 @@ jobs:
     - name: Check formatting
       run: cargo fmt --check
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --locked --verbose
     - name: Clippy
-      run: cargo clippy --all-targets -- -D warnings
+      run: cargo clippy --all-targets --locked -- -D warnings
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --locked --verbose
+    - name: Codex plugin tests
+      run: node --test plugins/doubleagent-project-scan/test/server.test.mjs
+
+  # The same build, lints and tests on macOS (Apple silicon) and Windows, where sockets,
+  # file times, permissions, access lists and symlinks behave differently. Formatting is
+  # checked once, on Linux.
+  build-other:
+    name: build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      with:
+        components: clippy
+    - name: Build
+      run: cargo build --locked --verbose
+    - name: Clippy
+      run: cargo clippy --all-targets --locked -- -D warnings
+    - name: Run tests
+      run: cargo test --locked --verbose
+    - name: Codex plugin tests
+      run: node --test plugins/doubleagent-project-scan/test/server.test.mjs
+
+  # Known vulnerabilities in the locked dependencies (RustSec) and in what the extension ships.
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - name: cargo audit
+      run: |
+        cargo install cargo-audit --locked --version 0.23.0
+        cargo audit
+    - name: npm audit (extension runtime dependencies)
+      working-directory: vscode-extension
+      run: npm audit --omit=dev --audit-level=high

@@ -376,6 +376,9 @@ poll_interval_secs = 30
 
 [output]
 webhook_min_severity = "high"
+# webhook_url must be https unless it is on this machine. With webhook_secret set, requests carry
+# X-DoubleAgent-Timestamp and X-DoubleAgent-Signature: sha256=<HMAC-SHA256 of "<timestamp>.<body>">.
+# webhook_secret = "..."
 
 [gui]
 run_on_startup = true

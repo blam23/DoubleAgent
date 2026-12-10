@@ -65,7 +65,7 @@ doubleagent report                       # latest stored verdicts, no rescan
 doubleagent report --history .\AGENTS.md # every verdict one file has had
 doubleagent explain .\AGENTS.md          # how one file's score was reached
 doubleagent inspect .                    # everything an agent started here would load
-doubleagent launch -- claude             # check the project, then start the agent
+doubleagent launch -- claude             # check what the agent loads at start, then start it
 doubleagent mcp-tools tools.json         # rate a saved MCP tools/list reply
 doubleagent config init                  # write a config file with every default
 doubleagent config path                  # where the config, database and quarantine folder are
@@ -210,8 +210,10 @@ doubleagent allow remove 3
 ```
 
 * A **pin** hides the file only while its effective hash matches (its own content plus the files it imports or runs). Any change marks it `pin-mismatch`, adds provenance risk and brings it back for review.
-* **Path and remote rules** hide everything except **critical** results. A remote rule matches the host and whole leading path segments: `github.com/acme` matches `github.com/acme/app` but not `github.com/acme-evil` or `evil.com/github.com/acme`. The same applies to `provenance.trusted_remotes`.
+* **Path and remote rules** hide everything except **critical** results. A remote rule covers only files that are committed and unchanged in a repository whose remote matches; an untracked or edited file is still reported. The remote is read from the repository's own `.git/config`, so it says where a repository claims to come from, not where it did: a folder unpacked from an archive can name any remote. A remote rule matches the host and whole leading path segments: `github.com/acme` matches `github.com/acme/app` but not `github.com/acme-evil` or `evil.com/github.com/acme`. The same applies to `provenance.trusted_remotes`.
 * `--all` shows suppressed files.
+* `scan --read-only` records and sends nothing: no actions, and no verdicts recorded, JSONL lines appended or webhooks posted (a missing state database is still created, empty).
+* `launch` checks the files an agent loads when it starts: the current folder, the folders above it up to the repository root, and the agent folders. Instruction files in subfolders, which some agents load once they work there, aren't part of that check; `scan .` covers them.
 
 ## Policy (report-only by default)
 
@@ -243,9 +245,9 @@ The `doubleagent-gui` executable is a separate native desktop app built with efr
 
 ### VS Code extension
 
-`vscode-extension/` is a VS Code client for `doubleagent-lsp`, a language server built from this repository. It rates instruction files from the editor buffer as you type, shows diagnostics, hovers and a "trust this exact content" quick fix, and lists every instruction file in the workspace. The server is bundled into the extension, so no separate install is needed, and it uses a running daemon or desktop app (loopback IPC on `127.0.0.1:47831`) when there is one but works without. See `vscode-extension/README.md`.
+`vscode-extension/` is a VS Code client for `doubleagent-lsp`, a language server built from this repository. It rates instruction files from the editor buffer as you type, shows diagnostics, hovers and a "trust this exact content" quick fix, and lists every instruction file in the workspace. The server is bundled into the extension, so no separate install is needed, and it uses a running daemon or desktop app (through its local socket, below) when there is one but works without. See `vscode-extension/README.md`.
 
-Run `doubleagent daemon [paths...]` for headless monitoring plus a local read-only JSON interface at `http://127.0.0.1:47831/`. `GET /api/reports` returns the latest stored verdicts and `GET /health` reports whether the daemon is responding. The listener binds only to IPv4 loopback and serves no HTML or mutation commands. `doubleagent tui` remains available as a keyboard-driven terminal view (`↑`/`↓`, `q`).
+Run `doubleagent daemon [paths...]` for headless monitoring plus a local read-only interface for the language server: a Unix domain socket (AF_UNIX, also on Windows 10 and later) at `ipc/service.sock` in the app folder. Each connection sends one JSON line, `{"op":"health"}`, `{"op":"reports"}` or `{"op":"lookup","paths":[...]}`, and gets one JSON line back. The `ipc` folder is open to your user only (0700 on Unix; on Windows an access list for your user and SYSTEM, not inherited), so the operating system keeps other users and web pages from connecting or from taking the socket's place (a sandboxed process running as you, with access to your home folder, can still connect). There is no network port and no mutation command. The desktop app serves the same socket. `doubleagent tui` remains available as a keyboard-driven terminal view (`↑`/`↓`, `q`).
 
 To prepare automatic user-session startup, run `doubleagent service files [directory]`. This writes the platform's startup definition or task registration script without elevating privileges: a systemd user unit on Linux, a LaunchAgent plist on macOS, and a PowerShell logon scheduled-task script and hidden VBScript runner on Windows. The Windows task runs under the logged-in user and launches the daemon without opening a console window. Install or enable the generated file with the platform's user-service mechanism. For Linux, copy the unit into `~/.config/systemd/user/`, then run `systemctl --user daemon-reload` and `systemctl --user enable --now doubleagent.service`; for macOS, install the plist under `~/Library/LaunchAgents/` and load it with `launchctl`; on Windows, run the generated PowerShell script in the user session. The daemon uses configured roots, or the home folder when no roots are configured.
 
@@ -257,7 +259,7 @@ To prepare automatic user-session startup, run `doubleagent service files [direc
 * The walker doesn't follow symlinks or junctions by default.
 * OneDrive online-only placeholders are skipped without being downloaded.
 * Network mounts (NFS, SMB, sshfs, WSL drvfs) are skipped on Linux.
-* The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries.
+* The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries. The chain has no secret key, so it shows edits made without rebuilding it, not edits by someone who can write the database and recompute every hash after them (or drop the newest entries); keep a copy of `audit show` elsewhere if you need that.
 
 Open decisions, settled as defaults that are easy to change: report-only (quarantine is opt-in) and scanning only the roots you give it (home folder by default).
 

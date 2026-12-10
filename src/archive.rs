@@ -133,6 +133,7 @@ impl Reader<'_> {
             file_id: format!("{}#{i}", self.stat.2),
             symlink_target: None,
             world_writable: false,
+            quotable: true,
         });
     }
 }

@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
@@ -42,14 +43,60 @@ let log: vscode.OutputChannel;
 let status: vscode.StatusBarItem;
 let tree: FindingsProvider;
 
-/** The configured binary, else the one shipped in this extension, else PATH. */
-function serverCommand(context: vscode.ExtensionContext): string {
+function isInside(child: string, parent: string): boolean {
+  const rel = path.relative(parent, child);
+  // `..` as a whole segment: a folder named `..bin` inside `parent` is still inside.
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/**
+ * `exe` in an absolute PATH folder outside every workspace folder. Spawning the bare name
+ * instead would let Windows look in the working folder first, and relative PATH entries
+ * point into whatever folder is open, so a workspace could supply its own server.
+ */
+function onPath(exe: string): string | undefined {
+  const real = (p: string): string => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  // A workspace that holds the home folder (`~` opened as a folder) is where servers are
+  // installed (~/.cargo/bin), so it doesn't rule them out; any other workspace does.
+  const home = real(os.homedir());
+  const workspaces = (vscode.workspace.workspaceFolders ?? []).map((f) => real(f.uri.fsPath)).filter((w) => !isInside(home, w));
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    // Windows allows quoted entries ("C:\Program Files\x").
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, exe);
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      // Resolved, so a link elsewhere on PATH can't point into a workspace.
+      const resolved = real(candidate);
+      if (workspaces.some((w) => isInside(resolved, w))) continue;
+      return resolved;
+    } catch {
+      // not in this folder
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The configured binary, else the one shipped in this extension, else one on PATH outside
+ * the workspace folders. Undefined when there is none: the bare name would be looked up
+ * by the system again, through PATH entries `onPath` skipped.
+ */
+function serverCommand(context: vscode.ExtensionContext): string | undefined {
   const exe = process.platform === 'win32' ? 'doubleagent-lsp.exe' : 'doubleagent-lsp';
   const configured = vscode.workspace.getConfiguration('doubleagent').get<string>('serverPath', '').trim();
   if (configured) return configured;
   const target = `${process.platform}-${process.arch}`;
   const bundled = context.asAbsolutePath(path.join('server', target, exe));
-  return fs.existsSync(bundled) ? bundled : 'doubleagent-lsp';
+  if (fs.existsSync(bundled)) return bundled;
+  return onPath(exe);
 }
 
 function serverArgs(): string[] {
@@ -63,7 +110,18 @@ function serverArgs(): string[] {
 
 async function startClient(context: vscode.ExtensionContext): Promise<void> {
   const command = serverCommand(context);
-  const serverOptions: ServerOptions = { command, args: serverArgs() };
+  if (!command) {
+    setStatus('$(shield) DoubleAgent: not running', 'No language server found. Click for details.');
+    const pick = await vscode.window.showErrorMessage(
+      'DoubleAgent found no language server: this build bundles none for your platform, doubleagent.serverPath is not set, and there is no doubleagent-lsp on your PATH outside the open folders. Build it with "cargo build --release --bin doubleagent-lsp" and set doubleagent.serverPath.',
+      'Show log',
+    );
+    if (pick) log.show();
+    return;
+  }
+  // Run from the extension's folder: the client would otherwise start the server in the first
+  // workspace folder, where a relative or bare command could resolve to a file the workspace ships.
+  const serverOptions: ServerOptions = { command, args: serverArgs(), options: { cwd: context.extensionPath } };
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: 'file' }],
     outputChannel: log,

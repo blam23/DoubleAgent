@@ -102,8 +102,28 @@ fn enable_wal(conn: &Connection) -> Result<()> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+        // Reports quote the files they rate: a new database (and the folder made for it) is
+        // readable by this user only. SQLite gives its -wal and -shm files the same mode.
+        if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+            crate::config::create_private_dir(d).with_context(|| format!("creating {}", d.display()))?;
+        }
+        if !path.exists() {
+            let _ = crate::config::private_file().write(true).create_new(true).open(path);
+        }
+        // The default database and its folder are ours: made private even if an older version
+        // created them readable by others (SQLite gives -wal and -shm the database's mode
+        // when it creates them, so those follow).
+        if path == crate::config::default_db_path() {
+            for p in [path.parent(), Some(path)].into_iter().flatten() {
+                let _ = crate::config::make_private(p);
+            }
+            for side in ["-wal", "-shm"] {
+                let mut name = path.as_os_str().to_owned();
+                name.push(side);
+                if Path::new(&name).exists() {
+                    let _ = crate::config::make_private(Path::new(&name));
+                }
+            }
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -564,18 +584,37 @@ impl Store {
 
     // ---------- audit log (hash chained) ----------
     pub fn audit(&self, action: &str, detail: &str) -> Result<()> {
-        let prev: String = self
-            .conn
-            .query_row("SELECT hash FROM audit ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
-            .optional()?
-            .unwrap_or_else(|| "0".repeat(64));
-        let ts = now();
-        let hash = chain_hash(&prev, &ts, action, detail);
-        self.conn.execute(
-            "INSERT INTO audit(ts,action,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5)",
-            params![ts, action, detail, prev, hash],
-        )?;
-        Ok(())
+        // Reading the last hash and appending must be one write transaction: the daemon and a
+        // CLI run appending at once would otherwise both chain onto the same entry.
+        let own = self.conn.is_autocommit();
+        if own {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
+        let append = || -> Result<()> {
+            let prev: String = self
+                .conn
+                .query_row("SELECT hash FROM audit ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| "0".repeat(64));
+            let ts = now();
+            let hash = chain_hash(&prev, &ts, action, detail);
+            self.conn.execute(
+                "INSERT INTO audit(ts,action,detail,prev_hash,hash) VALUES(?1,?2,?3,?4,?5)",
+                params![ts, action, detail, prev, hash],
+            )?;
+            Ok(())
+        };
+        let result = append();
+        if own {
+            if result.is_ok() {
+                self.conn.execute_batch("COMMIT")?;
+            } else {
+                // SQLite may have rolled back already (disk full, I/O error); the append's own
+                // error is the one worth reporting.
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+        }
+        result
     }
 
     pub fn audit_entries(&self, limit: usize) -> Result<Vec<(i64, String, String, String)>> {
@@ -660,6 +699,44 @@ mod tests {
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let store = Store::open(&tmp.path().join("state.db")).unwrap();
         (tmp, store)
+    }
+
+    #[test]
+    fn concurrent_writers_keep_the_audit_chain_whole() {
+        let (tmp, store) = temp_store();
+        store.audit("start", "x").unwrap();
+        let db = tmp.path().join("state.db");
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&db).unwrap();
+                    for i in 0..25 {
+                        store.audit("test", &format!("writer {w} entry {i}")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(store.audit_verify().unwrap(), 101);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_and_its_folder_are_private_and_existing_folders_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let existing = tmp.path().join("mine");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = existing.join("new").join("state.db");
+        Store::open(&db).unwrap();
+        assert_eq!(mode(&db), 0o600);
+        assert_eq!(mode(db.parent().unwrap()), 0o700);
+        assert_eq!(mode(&existing), 0o755, "a folder that was already there keeps its mode");
     }
 
     #[test]

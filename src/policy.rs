@@ -171,6 +171,45 @@ fn move_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Move `src` to `dst` without ever replacing something at `dst` (a file or link that
+/// appeared since it was checked): a hard link where the volume allows, else a copy into a
+/// newly created file.
+fn place_new(src: &Path, dst: &Path) -> Result<()> {
+    if std::fs::hard_link(src, dst).is_err() {
+        let mut from = std::fs::File::open(src)?;
+        let meta = from.metadata()?;
+        let mut to = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .with_context(|| format!("creating {}", dst.display()))?;
+        // Keep what a move would keep: permissions (the executable bit) and the modified time.
+        let copied = std::io::copy(&mut from, &mut to)
+            .and_then(|_| to.set_permissions(meta.permissions()))
+            .and_then(|_| meta.modified().and_then(|t| to.set_modified(t)))
+            .and_then(|_| to.sync_all());
+        if let Err(e) = copied {
+            drop(to);
+            let _ = std::fs::remove_file(dst);
+            return Err(e.into());
+        }
+        if sha256_whole_file(src)? != sha256_whole_file(dst)? {
+            let _ = std::fs::remove_file(dst);
+            bail!("copy verification failed");
+        }
+    }
+    std::fs::remove_file(src)?;
+    Ok(())
+}
+
+/// Is the stored copy what was quarantined? The recorded hash covers the whole file, or its
+/// first part for a file larger than the hash limit in use then (64 MB by default, more if
+/// `max_file_size` was raised), so try the whole file and then the default limit.
+fn matches_quarantined(stored: &Path, sha256: &str) -> bool {
+    sha256_whole_file(stored).ok().as_deref() == Some(sha256)
+        || sha256_file(stored, &crate::config::ScanConfig::default()).ok().as_deref() == Some(sha256)
+}
+
 /// Claim a free `<stem>[-n].quarantined` name in `dir` by creating it empty. The same file
 /// found in two folders in the same second gets the same stem; creating the name with
 /// `create_new` (rather than checking it exists) means two quarantines running at once can't
@@ -183,7 +222,7 @@ fn reserve(dir: &Path, stem: &str) -> Result<PathBuf> {
         } else {
             dir.join(format!("{stem}-{n}.quarantined"))
         };
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+        match crate::config::private_file().write(true).create_new(true).open(&dest) {
             Ok(_) => return Ok(dest),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("creating {}", dest.display())),
@@ -202,7 +241,12 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         bail!("file changed since it was scanned; will re-evaluate on the next scan");
     }
     let dir = quarantine_dir(cfg);
-    std::fs::create_dir_all(&dir)?;
+    crate::config::create_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // The default folder is ours, so it is made private even if an older version created it;
+    // a folder the user chose keeps its mode.
+    if cfg.policy.quarantine_dir.is_none() {
+        crate::config::make_private(&dir)?;
+    }
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
     let name = path
         .file_name()
@@ -210,15 +254,76 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         .unwrap_or_else(|| "file".into());
     let stem = format!("{stamp}-{}-{name}", &expected_sha[..12]);
     let dest = reserve(&dir, &stem)?;
-    if let Err(e) = move_file(path, &dest) {
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    // A link is moved as a link, which only a rename does: the cross-volume copy would store
+    // its target's bytes instead.
+    let moved = if is_link {
+        std::fs::rename(path, &dest).context("a symlink is only quarantined to a folder on the same volume")
+    } else {
+        move_file(path, &dest)
+    };
+    if let Err(e) = moved {
         let _ = std::fs::remove_file(&dest);
         return Err(e);
     }
-    let meta = serde_json::json!({"original_path": path, "sha256": expected_sha, "quarantined_at": crate::store::now(), "manual": manual});
-    let _ = std::fs::write(dest.with_extension("json"), serde_json::to_string_pretty(&meta)?);
-    let id = store.add_quarantine(path, &dest, expected_sha, manual, Some(report))?;
+    // The move brings the file's own mode (a rename keeps the inode, a copy copies it).
+    if !is_link {
+        let _ = crate::config::make_private(&dest);
+    }
+    // The move goes by path, so a folder swapped for a link since the hash could have moved
+    // another file. Check what arrived. Something else is kept here and recorded under its
+    // own hash, not copied back: it may be a file from elsewhere the swap pointed at. (A moved
+    // link may no longer resolve, so links are taken as they are.)
+    let arrived = if is_link { None } else { sha256_file(&dest, &cfg.scan).ok() };
+    let changed = arrived.as_deref().is_some_and(|h| h != expected_sha);
+    let sha = if changed {
+        arrived.as_deref().unwrap_or(expected_sha)
+    } else {
+        expected_sha
+    };
+    let meta = serde_json::json!({"original_path": path, "sha256": sha, "quarantined_at": crate::store::now(), "manual": manual});
+    let _ = crate::config::write_private(&dest.with_extension("json"), serde_json::to_string_pretty(&meta)?.as_bytes());
+    let id = store.add_quarantine(path, &dest, sha, manual, Some(report))?;
     store.audit("quarantine", &format!("#{id} {} -> {}", path.display(), dest.display()))?;
+    if changed {
+        store.audit(
+            "quarantine",
+            &format!("#{id} held content other than what was rated; kept for review"),
+        )?;
+        bail!("file changed while being quarantined; what was moved is kept as #{id} for review");
+    }
     Ok((id, dest))
+}
+
+/// Put a quarantined link back as the same link. Creating a link fails if anything is at
+/// `orig`, so nothing that appeared there since the check is replaced. Where Windows won't let
+/// this user create links (no Developer Mode), the link is moved back instead, after checking
+/// the path is still free.
+fn restore_link(stored: &Path, orig: &Path) -> Result<()> {
+    let to = std::fs::read_link(stored).with_context(|| format!("reading the link {}", stored.display()))?;
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&to, orig);
+    #[cfg(windows)]
+    let made = {
+        use std::os::windows::fs::FileTypeExt;
+        let is_dir = std::fs::symlink_metadata(stored).is_ok_and(|m| m.file_type().is_symlink_dir());
+        if is_dir {
+            std::os::windows::fs::symlink_dir(&to, orig)
+        } else {
+            std::os::windows::fs::symlink_file(&to, orig)
+        }
+    };
+    match made {
+        Ok(()) => std::fs::remove_file(stored).with_context(|| format!("removing {}", stored.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("{} already exists; move it aside first", orig.display()),
+        Err(_) => {
+            if std::fs::symlink_metadata(orig).is_ok() {
+                bail!("{} already exists; move it aside first", orig.display());
+            }
+            std::fs::rename(stored, orig).with_context(|| format!("moving the link back to {}", orig.display()))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
@@ -231,13 +336,25 @@ pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
         bail!("entry #{id} was already restored");
     }
     let orig = PathBuf::from(&row.original_path);
-    if orig.exists() {
+    let stored = Path::new(&row.stored_path);
+    // `symlink_metadata`, so a dangling link at the original path counts as something there.
+    if std::fs::symlink_metadata(&orig).is_ok() {
         bail!("{} already exists; move it aside first", orig.display());
+    }
+    // A quarantined symlink was moved as a link: its target may not resolve from the
+    // quarantine folder, so there is no content to check, and it goes back as a link.
+    let is_link = std::fs::symlink_metadata(stored).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link && !matches_quarantined(stored, &row.sha256) {
+        bail!("the quarantined copy {} no longer matches what was quarantined", stored.display());
     }
     if let Some(p) = orig.parent() {
         std::fs::create_dir_all(p)?;
     }
-    move_file(Path::new(&row.stored_path), &orig)?;
+    if is_link {
+        restore_link(stored, &orig)?;
+    } else {
+        place_new(stored, &orig)?;
+    }
     let _ = std::fs::remove_file(Path::new(&row.stored_path).with_extension("json"));
     store.mark_restored(id)?;
     store.audit("restore", &format!("#{id} -> {}", orig.display()))?;
@@ -446,5 +563,69 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "as scanned\n");
         assert!(!dest.exists() && !dest.with_extension("json").exists());
         assert!(f.store.audit_verify().is_ok());
+    }
+
+    #[test]
+    fn restore_checks_the_stored_copy_and_never_replaces_anything() {
+        let f = fixture();
+        let r = report(&f, Severity::High);
+        let (id, dest) = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+
+        // Something (here a file) appeared at the original path: left alone.
+        std::fs::write(&f.file, "newer\n").unwrap();
+        assert!(restore(id, &f.store).unwrap_err().to_string().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "newer\n");
+        std::fs::remove_file(&f.file).unwrap();
+
+        // The stored copy was changed after it was quarantined: not put back.
+        std::fs::write(&dest, "tampered\n").unwrap();
+        let err = restore(id, &f.store).unwrap_err().to_string();
+        assert!(err.contains("no longer matches"), "{err}");
+        assert!(!f.file.exists());
+        std::fs::write(&dest, "as scanned\n").unwrap();
+        assert_eq!(restore(id, &f.store).unwrap(), f.file);
+        assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "as scanned\n");
+    }
+
+    #[test]
+    fn a_quarantined_symlink_is_restored_as_the_same_link() {
+        let f = fixture();
+        let link = f.file.with_file_name("CLAUDE.md");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file("AGENTS.md", &link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink("AGENTS.md", &link);
+        if let Err(e) = made {
+            eprintln!("can't create symlinks here ({e}); skipping");
+            return;
+        }
+        let mut r = report(&f, Severity::High);
+        r.path = link.clone();
+        let (id, dest) = quarantine(&link, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&dest).unwrap().file_type().is_symlink(),
+            "moved as a link"
+        );
+        assert!(f.file.exists(), "the link's target stays where it was");
+
+        // From the quarantine folder the relative link no longer resolves; restore still works.
+        assert_eq!(restore(id, &f.store).unwrap(), link);
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("AGENTS.md"));
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "as scanned\n");
+    }
+
+    #[test]
+    fn place_new_never_replaces() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        assert!(place_new(&a, &b).is_err());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+        assert!(a.exists());
+        std::fs::remove_file(&b).unwrap();
+        place_new(&a, &b).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "a");
     }
 }

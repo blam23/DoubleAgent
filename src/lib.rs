@@ -9,6 +9,7 @@ pub mod engine;
 pub mod enrich;
 pub mod expr;
 pub mod gitdiff;
+pub mod hmac;
 pub mod imports;
 pub mod inspect;
 pub mod model;

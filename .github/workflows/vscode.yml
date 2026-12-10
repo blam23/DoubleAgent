@@ -18,7 +18,7 @@ jobs:
   guard:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       if: startsWith(github.ref, 'refs/tags/vscode-v')
       with:
         fetch-depth: 0
@@ -47,9 +47,9 @@ jobs:
           - { os: macos-15-intel, target: darwin-x64, exe: doubleagent-lsp }
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
     - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
     - name: Install Linux system dependencies
       if: runner.os == 'Linux'
       run: |
@@ -70,8 +70,8 @@ jobs:
           libfontconfig1-dev \
           libssl-dev
     - name: Build the language server
-      run: cargo build --release --bin doubleagent-lsp
-    - uses: actions/setup-node@v4
+      run: cargo build --release --locked --bin doubleagent-lsp
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
       with:
         node-version: 22
     - name: Package
@@ -80,11 +80,11 @@ jobs:
         npm ci
         node scripts/bundle-server.mjs ../target/release/${{ matrix.exe }} ${{ matrix.target }}
         npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders --allow-missing-repository
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: doubleagent-vsix-${{ matrix.target }}
         path: vscode-extension/*.vsix
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: doubleagent-lsp-${{ matrix.target }}
         path: target/release/${{ matrix.exe }}
@@ -99,12 +99,12 @@ jobs:
       contents: read
       id-token: write
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-node@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
       with:
         node-version: 22
     - name: Download platform language servers
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
         pattern: doubleagent-lsp-*
         path: artifacts
@@ -127,8 +127,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
         fetch-depth: 0
     - name: Release notes from CHANGELOG.md
@@ -151,13 +153,17 @@ jobs:
           echo "found=false" >> "$GITHUB_OUTPUT"
         fi
     - name: Download platform VSIX packages
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
         pattern: doubleagent-vsix-*
         path: release-assets
         merge-multiple: false
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+      with:
+        subject-path: release-assets/**/*.vsix
     - name: Attach VSIX packages to the GitHub Release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
       with:
         tag_name: ${{ github.ref_name }}
         name: DoubleAgent VS Code ${{ github.ref_name }}

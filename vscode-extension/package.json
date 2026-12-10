@@ -69,7 +69,7 @@
         "doubleagent.useService": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Use a running DoubleAgent daemon or desktop app (on `127.0.0.1:47831`) when there is one. Never required."
+          "markdownDescription": "Use a running DoubleAgent daemon or desktop app (same user, this machine) when there is one. Never required."
         }
       }
     }

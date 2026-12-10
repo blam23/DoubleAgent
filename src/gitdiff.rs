@@ -341,6 +341,10 @@ pub enum HookOutcome {
 }
 
 fn write_hook(path: &Path, text: &str) -> Result<()> {
+    // A hook that is a link (planted in a shared or copied `.git`) would make us write elsewhere.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a symlink; not writing through it", path.display());
+    }
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     #[cfg(unix)]
     {
@@ -388,6 +392,31 @@ pub fn install_hooks(dir: &Path, exe: &Path) -> Result<Vec<HookOutcome>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_that_is_a_symlink_is_not_written_through() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let dir = tmp.path().join("hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let elsewhere = tmp.path().join("elsewhere.sh");
+        std::fs::write(&elsewhere, "#!/bin/sh\necho mine\n").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&elsewhere, dir.join("pre-commit"));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&elsewhere, dir.join("pre-commit"));
+        if let Err(e) = made {
+            eprintln!("can't create symlinks here ({e}); skipping");
+            return;
+        }
+        // pre-commit is a link to a file that isn't ours: we write next to it, never through it.
+        let _ = install_hooks(&dir, Path::new("/opt/doubleagent"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "#!/bin/sh\necho mine\n");
+        assert!(write_hook(&dir.join("pre-commit"), "x")
+            .unwrap_err()
+            .to_string()
+            .contains("symlink"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "#!/bin/sh\necho mine\n");
+    }
 
     #[test]
     fn hooks_never_clobber() {
@@ -472,7 +501,11 @@ mod tests {
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
         let root = tmp.path();
         let dir = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
-        std::fs::create_dir_all(&dir).unwrap();
+        // APFS (macOS) refuses names that aren't UTF-8.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("this file system rejects non-UTF-8 names ({e}); skipping");
+            return;
+        }
         std::fs::write(dir.join("AGENTS.md"), "# x\n").unwrap();
         let scan = ScanConfig::default();
         let matcher = Matcher::new(&scan).unwrap();

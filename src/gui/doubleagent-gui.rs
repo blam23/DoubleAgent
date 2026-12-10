@@ -233,7 +233,8 @@ impl DoubleAgentApp {
         if let Some(dir) = self.config_path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        std::fs::write(&self.config_path, cfg.to_toml()?).with_context(|| format!("writing {}", self.config_path.display()))?;
+        doubleagent::config::write_private(&self.config_path, cfg.to_toml()?.as_bytes())
+            .with_context(|| format!("writing {}", self.config_path.display()))?;
         startup::set_enabled(cfg.gui.run_on_startup, &std::env::current_exe()?)?;
         let roots = roots(&self.cli_paths, &cfg)?;
         let monitor = spawn_monitor(&cfg, &self.db_path, roots)?;

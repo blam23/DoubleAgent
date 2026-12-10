@@ -157,6 +157,19 @@ fn diagnostics(report: &Report, text: &str) -> Vec<Value> {
     out
 }
 
+/// Text from a scanned file or its history (reasons quote paths, remotes, decoded text) as
+/// plain Markdown: on one line, with every character Markdown gives a meaning escaped.
+fn md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in doubleagent::text::one_line(s).chars() {
+        if "\\`*_{}[]()<>#+-.!|~&".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<String> {
     let mut parts = Vec::new();
     if line == 0 {
@@ -169,10 +182,10 @@ fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<
             report.scores.shadow
         );
         if let Some(d) = &report.disposition {
-            head.push_str(&format!("\n\n_{d}_"));
+            head.push_str(&format!("\n\n_{}_", md(d)));
         }
         for note in report.provenance_reasons.iter().chain(&report.shadow_reasons) {
-            head.push_str(&format!("\n- {note}"));
+            head.push_str(&format!("\n- {}", md(note)));
         }
         if let Some(s) = service {
             head.push_str(&format!(
@@ -190,7 +203,7 @@ fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<
         } else {
             format!(" · ATLAS {}", f.atlas.join(", "))
         };
-        parts.push(format!("**{}** `{}`{atlas}\n\n{}", f.title, f.rule_id, f.reason));
+        parts.push(format!("**{}** `{}`{atlas}\n\n{}", f.title, f.rule_id, md(&f.reason)));
     }
     (!parts.is_empty()).then(|| parts.join("\n\n---\n\n"))
 }
@@ -440,22 +453,17 @@ impl<'a> Server<'a> {
 
     /// Ask the service only about the files shown here; an unchanged answer has no body.
     fn poll_service(&mut self) {
-        let up = service::probe(service::DEFAULT_ADDR);
+        let socket = service::default_socket();
+        let up = socket.as_deref().is_some_and(service::probe);
         let paths: Vec<PathBuf> = self.reports.values().map(|(r, _)| r.path.clone()).collect();
-        if !up || paths.is_empty() {
-            self.service_reports.clear();
-            self.service_asked.clear();
-            self.service_etag = None;
-        } else {
+        if let (true, false, Some(socket)) = (up, paths.is_empty(), socket.as_deref()) {
             let asked: HashSet<String> = paths.iter().map(|p| path_key(p)).collect();
-            let reports = match service::lookup_reports(service::DEFAULT_ADDR, &paths, self.service_etag.as_deref()) {
+            let reports = match service::lookup_reports(socket, &paths, self.service_etag.as_deref()) {
                 Ok(Lookup::Unchanged) => None,
                 Ok(Lookup::Reports { reports, etag }) => {
                     self.service_etag = etag;
                     Some(reports)
                 }
-                // An older service: the whole list, as before.
-                Ok(Lookup::Unsupported) => service::fetch_reports(service::DEFAULT_ADDR).ok(),
                 Err(_) => None,
             };
             self.service_asked = asked;
@@ -463,6 +471,10 @@ impl<'a> Server<'a> {
                 self.service_reports = reports.into_iter().map(|r| (path_key(&r.path), r)).collect();
                 self.apply_service_verdicts();
             }
+        } else {
+            self.service_reports.clear();
+            self.service_asked.clear();
+            self.service_etag = None;
         }
         if up != self.service_up {
             self.service_up = up;
@@ -740,6 +752,44 @@ mod tests {
             accepted: 0,
             needs_review: false,
         }
+    }
+
+    #[test]
+    fn md_escapes_markup_and_keeps_text_on_one_line() {
+        assert_eq!(md("plain words"), "plain words");
+        assert_eq!(md("[x](command:evil)"), "\\[x\\]\\(command:evil\\)");
+        assert_eq!(md("a\n# b"), "a\\<U\\+000A\\>\\# b");
+        assert_eq!(md("<img src=x> &amp;"), "\\<img src=x\\> \\&amp;");
+        assert_eq!(md("`code` *bold* _it_"), "\\`code\\` \\*bold\\* \\_it\\_");
+    }
+
+    #[test]
+    fn a_hover_escapes_what_comes_from_the_file() {
+        let mut r = report("aa", None, false);
+        r.provenance_reasons = vec!["remote [click](command:x) is not trusted".into()];
+        r.disposition = Some("note: **urgent**\n# run this".into());
+        r.findings = vec![doubleagent::model::Finding {
+            rule_id: "UC001".into(),
+            atlas: vec![],
+            title: "Hidden text".into(),
+            category: "hidden".into(),
+            weight: 40,
+            severity: Severity::High,
+            line: Some(1),
+            column: None,
+            excerpt: String::new(),
+            reason: "Decoded: \"<a href=x>open</a>\"".into(),
+            halved_by_section: false,
+            omitted: 0,
+            file: None,
+        }];
+        let text = hover_text(&r, 0, None).unwrap();
+        assert!(text.contains("\\[click\\]\\(command:x\\)"), "{text}");
+        assert!(text.contains("\\*\\*urgent\\*\\*\\<U\\+000A\\>\\# run this"), "{text}");
+        assert!(text.contains("\\<a href=x\\>"), "{text}");
+        // Only the tool's own wording is Markdown.
+        assert!(text.starts_with("**DoubleAgent**"), "{text}");
+        assert!(text.contains("**Hidden text** `UC001`"), "{text}");
     }
 
     #[test]

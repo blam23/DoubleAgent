@@ -3,7 +3,7 @@
 use anyhow::{bail, Context as _, Result};
 use clap::{Parser, Subcommand};
 use doubleagent::{
-    analyzer, atlas, baseline, config, engine, gitdiff, inspect, model, output, policy, scanner, score, service, store, tui, watch,
+    analyzer, atlas, baseline, config, engine, gitdiff, inspect, model, output, policy, scanner, score, service, store, text, tui, watch,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,10 @@ enum Cmd {
         /// Don't run notify / hook / quarantine actions.
         #[arg(long)]
         no_actions: bool,
+        /// Record and send nothing: no actions, and no verdicts recorded, JSONL lines appended
+        /// or webhooks posted. Only the report is written.
+        #[arg(long)]
+        read_only: bool,
         /// List files that were skipped (unreadable, cloud placeholders, loops).
         #[arg(long, short)]
         verbose: bool,
@@ -133,7 +137,9 @@ enum Cmd {
         project_only: bool,
     },
     /// Inspect the current folder, then start a command only if nothing in the project is too risky:
-    /// `doubleagent launch -- claude`.
+    /// `doubleagent launch -- claude`. Checks what an agent loads at start (this folder, the folders
+    /// above it up to the repository root, agent folders); instruction files in subfolders, which
+    /// some agents load once they work there, are not checked: run `doubleagent scan .` for those.
     Launch {
         /// Don't start the command at or above this severity.
         #[arg(long, default_value = "high")]
@@ -413,6 +419,10 @@ fn run_baseline(cmd: BaselineCmd, engine: &Engine, matcher: &Matcher, cfg: &Conf
     let (found, _) = scanner::walk(std::slice::from_ref(&root), &cfg.scan, matcher);
     let outcome = engine.process(found)?;
     let next = baseline::Baseline::from_reports(&root, &outcome.reports);
+    // Written in place, never through a link a checkout could plant there.
+    if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a symlink; not writing through it", file.display());
+    }
     std::fs::write(&file, next.to_json()?).with_context(|| format!("writing {}", file.display()))?;
     let files: std::collections::HashSet<&str> = next.entries.iter().map(|e| e.path.as_str()).collect();
     match old {
@@ -468,7 +478,7 @@ fn run_inspect(dir: &Path, project_only: bool, engine: &Engine, matcher: &Matche
             println!(
                 "  {:<8} {kind:<10} {}{hidden}  {}",
                 r.severity.as_str(),
-                r.path.display(),
+                doubleagent::text::shown(&r.path),
                 ids.join(" ")
             );
             if is_project && !r.suppressed {
@@ -476,7 +486,7 @@ fn run_inspect(dir: &Path, project_only: bool, engine: &Engine, matcher: &Matche
             }
         }
         for s in &outcome.skipped {
-            println!("  skipped  {} ({})", s.path.display(), s.reason);
+            println!("  skipped  {} ({})", text::shown(&s.path), text::one_line(&s.reason));
         }
         if hushed > 0 {
             println!("  ({hushed} more below medium)");
@@ -530,13 +540,14 @@ fn run_mcp_tools(file: &Path, server: Option<String>, store: &Store, cfg: &Confi
         let mut ids: Vec<&str> = t.findings.iter().map(|f| f.rule_id.as_str()).collect();
         ids.dedup();
         let new = if changed.contains(&t.name) { "  [new or changed]" } else { "" };
-        let name = doubleagent::text::clip(&doubleagent::text::escape_invisible(&t.name), 80);
+        let name = text::clip(&text::one_line(&t.name), 80);
         println!("{:<8} {name}{new}  {}", t.severity.as_str(), ids.join(" "));
     }
     store.set_entries(&source, &entries)?;
     println!(
-        "{} tool(s) from \"{server}\", {} new or changed since last time.",
+        "{} tool(s) from \"{}\", {} new or changed since last time.",
         tools.len(),
+        text::one_line(&server),
         changed.len()
     );
     Ok(i32::from(tools.iter().any(|t| t.severity >= Severity::Medium)))
@@ -552,6 +563,8 @@ fn run_git_hook(cmd: GitHookCmd) -> Result<i32> {
     let not_cloned = "Hooks are not cloned, so the first `git clone` of a repository is not covered: \
                       run `doubleagent watch` or `doubleagent daemon` to catch files as they arrive.";
     if let Some(hp) = gitdiff::hooks_path_setting(&root) {
+        // From the repository's own config: shown escaped.
+        let hp = text::one_line(&hp);
         println!("core.hooksPath is set to {hp} (Husky or similar), so nothing was written.");
         println!("Add these lines to the hooks in that folder:");
         for (name, blocking) in gitdiff::HOOKS {
@@ -733,7 +746,7 @@ fn run() -> Result<i32> {
                     if let Some(d) = cfg_path.parent() {
                         std::fs::create_dir_all(d)?;
                     }
-                    std::fs::write(&cfg_path, Config::default_toml())?;
+                    config::write_private(&cfg_path, Config::default_toml().as_bytes())?;
                     println!("Wrote {}", cfg_path.display());
                 }
                 ConfigCmd::Show => print!("{}", toml::to_string_pretty(&cfg)?),
@@ -764,6 +777,7 @@ fn run() -> Result<i32> {
             fail_on,
             all,
             no_actions,
+            read_only,
             verbose,
             diff,
             no_baseline,
@@ -820,6 +834,9 @@ fn run() -> Result<i32> {
             if trust_repos {
                 engine = engine.with_trusted_repos();
             }
+            if read_only {
+                engine = engine.read_only();
+            }
             let mut outcome = engine.process(found)?;
             outcome.skipped.extend(skipped);
             if outcome.accepted > 0 {
@@ -831,7 +848,7 @@ fn run() -> Result<i32> {
             }
             if verbose {
                 for s in &outcome.skipped {
-                    eprintln!("skipped: {} ({})", s.path.display(), s.reason);
+                    eprintln!("skipped: {} ({})", text::shown(&s.path), text::one_line(&s.reason));
                 }
             }
             let summary = output::summarize(&outcome.reports, outcome.skipped.len());
@@ -954,8 +971,11 @@ fn run() -> Result<i32> {
         }
         Cmd::Daemon { paths, no_actions } => {
             let roots = resolve_roots(paths, &cfg)?;
-            let addr = service::start(db_path.clone())?;
-            eprintln!("Read-only local IPC listening at http://{addr}/");
+            // The service is for editors; monitoring goes on without it.
+            match service::start(db_path.clone()) {
+                Ok(socket) => eprintln!("Read-only local service listening at {}", socket.display()),
+                Err(e) => eprintln!("warning: local service not started, monitoring anyway: {e:#}"),
+            }
             let opts = RunOptions {
                 apply_actions: !no_actions,
                 skip_unchanged: true,
@@ -1096,8 +1116,8 @@ fn run() -> Result<i32> {
                     q.id,
                     q.ts,
                     if q.restored { "[restored]" } else { "" },
-                    q.original_path,
-                    q.stored_path
+                    text::one_line(&q.original_path),
+                    text::one_line(&q.stored_path)
                 );
             }
             Ok(0)
@@ -1111,7 +1131,7 @@ fn run() -> Result<i32> {
             match cmd {
                 AuditCmd::Show { limit } => {
                     for (id, ts, action, detail) in store.audit_entries(limit)? {
-                        println!("{id:>6} {ts} {action:<12} {detail}");
+                        println!("{id:>6} {ts} {action:<12} {}", text::one_line(&detail));
                     }
                 }
                 AuditCmd::Verify => {

@@ -1,0 +1,24 @@
+name: Advisories
+
+# Known vulnerabilities are published every day: check the locked dependencies weekly too,
+# not only when a change is pushed. The same checks run on every push in rust.yml.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+    - name: cargo audit
+      run: |
+        cargo install cargo-audit --locked --version 0.23.0
+        cargo audit
+    - name: npm audit (extension runtime dependencies)
+      working-directory: vscode-extension
+      run: npm audit --omit=dev --audit-level=high

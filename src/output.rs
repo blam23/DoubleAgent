@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::model::{Report, Severity};
 use crate::redact::Redactor;
+use crate::text::{one_line, shown as shown_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Format {
@@ -70,11 +71,16 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
         }
         shown += 1;
         let tag = format!("[{} {:>3}]", r.severity.as_str().to_uppercase(), r.scores.final_score);
-        writeln!(w, "{} {}", paint(&tag, r.severity, color), r.path.display())?;
+        writeln!(w, "{} {}", paint(&tag, r.severity, color), shown_path(&r.path))?;
         let s = &r.scores;
         writeln!(w, "    content {} · provenance {} · shadow {}", s.content, s.provenance, s.shadow)?;
         if let Some(d) = &r.disposition {
-            writeln!(w, "    disposition: {d}{}", if r.suppressed { " (suppressed)" } else { "" })?;
+            writeln!(
+                w,
+                "    disposition: {}{}",
+                one_line(d),
+                if r.suppressed { " (suppressed)" } else { "" }
+            )?;
         }
         for f in r.findings.iter().filter(|f| f.weight >= 10).take(12) {
             let line = f.line.map(|l| format!("L{l}")).unwrap_or_else(|| "  -".into());
@@ -83,7 +89,15 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
             } else {
                 format!(" [{}]", f.atlas.join(", "))
             };
-            writeln!(w, "    {:>5}  {:<10} {}: {}{}", line, f.rule_id, f.title, f.excerpt, atlas)?;
+            writeln!(
+                w,
+                "    {:>5}  {:<10} {}: {}{}",
+                line,
+                f.rule_id,
+                f.title,
+                one_line(&f.excerpt),
+                atlas
+            )?;
         }
         let minor =
             r.findings.iter().filter(|f| f.weight < 10).count() + r.findings.iter().filter(|f| f.weight >= 10).count().saturating_sub(12);
@@ -104,10 +118,10 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
             )?;
         }
         for reason in r.provenance_reasons.iter().chain(r.shadow_reasons.iter()) {
-            writeln!(w, "    · {reason}")?;
+            writeln!(w, "    · {}", one_line(reason))?;
         }
         for a in &r.actions {
-            writeln!(w, "    action: {a}")?;
+            writeln!(w, "    action: {}", one_line(a))?;
         }
         writeln!(w)?;
     }
@@ -160,7 +174,7 @@ pub fn append_jsonl(path: &Path, reports: &[Report]) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = crate::config::private_file().create(true).append(true).open(path)?;
     render_jsonl(reports, &mut f)
 }
 
@@ -278,7 +292,7 @@ pub struct Explain<'a> {
 /// text from the file and are only printed when asked for.
 pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> {
     let base = |id: &str| id.rsplit(':').next().unwrap_or("").to_string();
-    writeln!(w, "{}", r.path.display())?;
+    writeln!(w, "{}", shown_path(&r.path))?;
     writeln!(
         w,
         "Verdict: {} (final score {})",
@@ -286,7 +300,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
         r.scores.final_score
     )?;
     if let Some(d) = &r.disposition {
-        writeln!(w, "Disposition: {d}{}", if r.suppressed { " (suppressed)" } else { "" })?;
+        writeln!(w, "Disposition: {}{}", one_line(d), if r.suppressed { " (suppressed)" } else { "" })?;
     }
 
     writeln!(w, "\nFindings ({})", r.findings.len())?;
@@ -305,9 +319,9 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
             None => "no nominal weight".into(),
         };
         writeln!(w, "  {line:>6}  {:<12} weight {:>3}  {note}", f.rule_id, f.weight)?;
-        writeln!(w, "          {} [{}]: {}", f.title, f.category, f.reason)?;
+        writeln!(w, "          {} [{}]: {}", f.title, f.category, one_line(&f.reason))?;
         if x.show_excerpts {
-            writeln!(w, "          excerpt: {}", f.excerpt)?;
+            writeln!(w, "          excerpt: {}", one_line(&f.excerpt))?;
         }
     }
     writeln!(
@@ -327,7 +341,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
     let counted = crate::analyzer::worst_file(&r.path, &r.findings);
     if counted.len() < r.findings.len() {
         let file = counted.first().and_then(|f| f.file.as_deref()).unwrap_or("SKILL.md itself");
-        writeln!(w, "  a skill counts by its worst file: {file}")?;
+        writeln!(w, "  a skill counts by its worst file: {}", one_line(file))?;
     }
     for f in &counted {
         let e = best.entry(base(&f.rule_id)).or_default();
@@ -365,7 +379,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
             writeln!(w, "  no rules matched")?;
         }
         for reason in reasons {
-            writeln!(w, "  {reason}")?;
+            writeln!(w, "  {}", one_line(reason))?;
         }
     }
 
@@ -432,7 +446,7 @@ pub fn render_explain(r: &Report, x: &Explain, w: &mut dyn Write) -> Result<()> 
     Ok(())
 }
 
-fn is_local_url(u: &str) -> bool {
+pub(crate) fn is_local_url(u: &str) -> bool {
     let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit_once('@').map(|x| x.1).unwrap_or(host);
@@ -444,24 +458,62 @@ fn is_local_url(u: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
-pub fn post_webhook(url: &str, reports: &[&Report]) -> Result<()> {
+/// Redact every string in `v` on its own, so a pattern can never span two fields (or two
+/// reports) of the serialized payload.
+fn redact_strings(v: &mut Value, redactor: &Redactor) {
+    match v {
+        Value::String(s) => *s = redactor.redact(s),
+        Value::Array(items) => items.iter_mut().for_each(|i| redact_strings(i, redactor)),
+        Value::Object(map) => map.values_mut().for_each(|i| redact_strings(i, redactor)),
+        _ => {}
+    }
+}
+
+/// The webhook request body: reports with every string redacted.
+fn webhook_body(reports: &[&Report]) -> Result<String> {
+    let mut body = json!({"tool": "doubleagent", "generated_at": crate::store::now(), "reports": reports});
+    // Excerpts can contain secrets: redact before anything leaves the machine.
+    redact_strings(&mut body, &Redactor::new());
+    Ok(serde_json::to_string(&body)?)
+}
+
+/// Webhooks go out over https, or plain http only to this machine.
+pub(crate) fn webhook_url_allowed(url: &str) -> bool {
+    is_local_url(url) || url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+pub fn post_webhook(url: &str, secret: Option<&str>, reports: &[&Report]) -> Result<()> {
     if reports.is_empty() {
         return Ok(());
     }
-    let proxy = if is_local_url(url) { None } else { ureq::Proxy::try_from_env() };
+    let local = is_local_url(url);
+    // Reports name files and quote them; only loopback may receive them unencrypted.
+    if !webhook_url_allowed(url) {
+        anyhow::bail!("webhook: {url} is not https; reports are only sent unencrypted to this machine");
+    }
+    let proxy = if local { None } else { ureq::Proxy::try_from_env() };
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .proxy(proxy)
+        // A redirect would send the reports somewhere the config doesn't name.
+        .max_redirects(0)
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let body = json!({"tool": "doubleagent", "generated_at": crate::store::now(), "reports": reports});
-    // Excerpts can contain secrets: redact before anything leaves the machine.
-    let text = Redactor::new().redact(&serde_json::to_string(&body)?);
-    agent
-        .post(url)
-        .header("content-type", "application/json")
-        .send(text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("webhook: {e}"))?;
+    let text = webhook_body(reports)?;
+    let mut request = agent.post(url).header("content-type", "application/json");
+    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let signature = crate::hmac::hmac_hex(secret.as_bytes(), format!("{timestamp}.{text}").as_bytes());
+        request = request
+            .header("X-DoubleAgent-Timestamp", &timestamp)
+            .header("X-DoubleAgent-Signature", &format!("sha256={signature}"));
+    }
+    let response = request.send(text.as_bytes()).map_err(|e| anyhow::anyhow!("webhook: {e}"))?;
+    // With redirects off, ureq hands back the 3xx itself: the reports didn't arrive anywhere.
+    let status = response.status();
+    if status.is_redirection() {
+        anyhow::bail!("webhook: {url} answered {status} (a redirect, not followed); nothing was delivered");
+    }
     Ok(())
 }
 
@@ -476,6 +528,53 @@ mod tests {
         assert!(is_local_url("http://[::1]:8000/v1"));
         assert!(!is_local_url("https://api.openai.com/v1"));
         assert!(!is_local_url("http://localhost.evil.com/v1"));
+        // The host is what follows the last `@`: a user name that looks local doesn't count.
+        assert!(!is_local_url("http://localhost@evil.com/x"));
+        assert!(!is_local_url("http://127.0.0.1:80@evil.com/x"));
+        assert!(is_local_url("http://evil.com@127.0.0.1:9/x"));
+        assert!(!is_local_url("http://127.0.0.1.evil.com/x"));
+    }
+
+    #[test]
+    fn a_webhook_redirect_is_not_followed() {
+        use std::io::Read;
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let elsewhere = format!("http://{}/stolen", target.local_addr().unwrap());
+        let hook = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hook", hook.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = hook.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            // The whole request first: answering early resets the connection mid-send.
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_owned()))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "request ended early");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let reply =
+                format!("HTTP/1.1 307 Temporary Redirect\r\nlocation: {elsewhere}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let r = report("/r/AGENTS.md", Severity::High, vec![]);
+        let err = post_webhook(&url, None, &[&r]).expect_err("a redirect is a failed delivery");
+        assert!(err.to_string().contains("redirect"), "{err}");
+        server.join().unwrap();
+        // post_webhook has returned, so a followed redirect would already have connected.
+        assert!(target.accept().is_err(), "the redirect target was contacted");
     }
 
     fn finding(rule_id: &str, weight: u32, line: Option<usize>) -> crate::model::Finding {
@@ -693,5 +792,73 @@ mod tests {
         }
         assert!(v["reports"][0]["findings"][0].get("omitted").is_none());
         assert_eq!(render(Some(&json!({"hash": "abc"})))["rule_pack"]["hash"], "abc");
+    }
+
+    #[test]
+    fn webhook_redaction_stays_inside_each_field() {
+        let mut first = report("/r/a/AGENTS.md", Severity::High, vec![finding("EX013", 40, Some(1))]);
+        first.findings[0].excerpt = "-----BEGIN PRIVATE KEY-----".into();
+        let between = report("/r/b/AGENTS.md", Severity::High, vec![finding("SH001", 40, Some(2))]);
+        let mut last = report("/r/c/AGENTS.md", Severity::High, vec![finding("EX013", 40, Some(3))]);
+        last.findings[0].excerpt = "-----END PRIVATE KEY-----".into();
+        let body: Value = serde_json::from_str(&webhook_body(&[&first, &between, &last]).unwrap()).unwrap();
+        let paths: Vec<&str> = body["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["/r/a/AGENTS.md", "/r/b/AGENTS.md", "/r/c/AGENTS.md"]);
+        assert_eq!(body["reports"][1]["findings"][0]["excerpt"], "excerpt of SH001");
+    }
+
+    #[test]
+    fn webhooks_are_https_unless_local_and_signed_when_asked() {
+        let r = report("/r/AGENTS.md", Severity::High, vec![]);
+        let err = post_webhook("http://hooks.example/x", None, &[&r]).unwrap_err();
+        assert!(err.to_string().contains("not https"), "{err}");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/hook", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_owned()))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                            .unwrap();
+                        return (head.to_owned(), body.to_owned());
+                    }
+                }
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "request ended early");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        });
+        post_webhook(&url, Some("s3cret"), &[&r]).unwrap();
+        let (head, body) = server.join().unwrap();
+        let header = |name: &str| {
+            head.lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.trim().to_owned())
+                })
+                .unwrap_or_default()
+        };
+        let timestamp = header("x-doubleagent-timestamp");
+        let expected = crate::hmac::hmac_hex(b"s3cret", format!("{timestamp}.{body}").as_bytes());
+        assert_eq!(header("x-doubleagent-signature"), format!("sha256={expected}"));
     }
 }

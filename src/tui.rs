@@ -24,11 +24,11 @@ pub fn run(reports: &[crate::model::Report]) -> Result<()> {
                     "{mark} {:<8} {:>3}  {}",
                     report.severity,
                     report.scores.final_score,
-                    report.path.display()
+                    crate::text::shown(&report.path)
                 )?;
                 if idx == selected {
                     for finding in &report.findings {
-                        writeln!(stdout, "       {}  {}", finding.rule_id, finding.reason)?;
+                        writeln!(stdout, "       {}  {}", finding.rule_id, crate::text::one_line(&finding.reason))?;
                     }
                 }
             }
