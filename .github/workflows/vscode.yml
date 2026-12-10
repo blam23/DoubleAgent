@@ -80,11 +80,11 @@ jobs:
         npm ci
         node scripts/bundle-server.mjs ../target/release/${{ matrix.exe }} ${{ matrix.target }}
         npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders --allow-missing-repository
-    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: doubleagent-vsix-${{ matrix.target }}
         path: vscode-extension/*.vsix
-    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: doubleagent-lsp-${{ matrix.target }}
         path: target/release/${{ matrix.exe }}
