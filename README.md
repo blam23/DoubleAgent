@@ -261,8 +261,6 @@ To prepare automatic user-session startup, run `doubleagent service files [direc
 * Network mounts (NFS, SMB, sshfs, WSL drvfs) are skipped on Linux.
 * The audit log is hash-chained: `doubleagent audit show` lists it and `doubleagent audit verify` detects edited or removed entries. The chain has no secret key, so it shows edits made without rebuilding it, not edits by someone who can write the database and recompute every hash after them (or drop the newest entries); keep a copy of `audit show` elsewhere if you need that.
 
-Open decisions, settled as defaults that are easy to change: report-only (quarantine is opt-in) and scanning only the roots you give it (home folder by default).
-
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
