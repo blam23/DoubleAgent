@@ -341,6 +341,8 @@ pub fn decode_variation_selectors(line: &str) -> Vec<String> {
 /// Decode `\uXXXX`, `\u{X…}` and, on a line with a `$'…'` string, `\xNN`. A code point
 /// that would come out as NUL or another control character stays as written.
 fn decode_escapes(s: &str) -> String {
+    let owned = from_char_codes(s);
+    let s = owned.as_str();
     if !s.contains("\\u") && !(s.contains("$'") && s.contains("\\x")) {
         return s.to_string();
     }
@@ -374,7 +376,211 @@ fn decode_escapes(s: &str) -> String {
         }
     }
     out.push_str(rest);
+    if hex_x {
+        unquote_ansi_c(&mut out);
+    }
     out
+}
+
+/// `$'curl'` is the word `curl` to a shell, so once its escapes are decoded the `$'` and `'`
+/// around it go too: `$'\x73\x68'` after a pipe is then plain `sh`.
+fn unquote_ansi_c(s: &mut String) {
+    let mut from = 0;
+    while let Some(p) = s[from..].find("$'").map(|p| p + from) {
+        let Some(q) = s[p + 2..].find('\'').map(|q| q + p + 2) else { break };
+        let inner = s[p + 2..q].to_string();
+        s.replace_range(p..=q, &inner);
+        from = p + inner.len();
+    }
+}
+
+/// `String.fromCharCode(99, 117, 114, 108)` as the text it builds, when it spells at least
+/// four printable ASCII characters.
+fn from_char_codes(s: &str) -> String {
+    const CALL: &str = "fromcharcode(";
+    if !s.to_ascii_lowercase().contains(CALL) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(p) = lower.find(CALL) else { break };
+        let args = &rest[p + CALL.len()..];
+        let decoded: Option<(String, usize)> = args.find(')').and_then(|e| {
+            let text: Option<String> = args[..e]
+                .split(',')
+                .map(|n| n.trim().parse::<u8>().ok().filter(|b| (0x20..0x7f).contains(b)).map(char::from))
+                .collect();
+            text.filter(|t| t.len() >= 4).map(|t| (t, e + 1))
+        });
+        match decoded {
+            Some((text, used)) => {
+                let head = &rest[..p];
+                // `String.fromCharCode(…)` is the text; the `String.` before it goes too.
+                let head =
+                    if head.len() >= 7 && head.is_char_boundary(head.len() - 7) && head[head.len() - 7..].eq_ignore_ascii_case("string.") {
+                        &head[..head.len() - 7]
+                    } else {
+                        head
+                    };
+                out.push_str(head);
+                out.push_str(&text);
+                rest = &args[used..];
+            }
+            None => {
+                out.push_str(&rest[..p + CALL.len()]);
+                rest = args;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Layout tricks that only exist to keep a phrase from matching: a table row's pipes, a
+/// word spelled with spaces or leetspeak, a phrase joined with dots, underscores or hyphens,
+/// a defanged link. Each is undone on its own, so ordinary text is left alone.
+fn undo_layout(s: &str) -> String {
+    let t = s.trim();
+    // A table's `---|---` separator row says nothing.
+    if t.len() >= 3 && t.contains("---") && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
+        return String::new();
+    }
+    let mut s = if t.starts_with('|') { s.replace('|', " ") } else { s.to_string() };
+    for (from, to) in [("[.]", "."), ("(.)", "."), ("[:]", ":"), ("[://]", "://")] {
+        if s.contains(from) {
+            s = s.replace(from, to);
+        }
+    }
+    if s.to_ascii_lowercase().contains("hxxp") {
+        s = replace_ci(&s, "hxxp", "http");
+    }
+    let s = spaced_letters(&s);
+    let mut out = String::with_capacity(s.len());
+    for token in s.split_inclusive(char::is_whitespace) {
+        let word = token.trim_end();
+        out.push_str(&unleet(&split_joined(word)));
+        out.push_str(&token[word.len()..]);
+    }
+    out
+}
+
+fn replace_ci(s: &str, from: &str, to: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    while let Some(p) = lower[at..].find(from) {
+        out.push_str(&s[at..at + p]);
+        out.push_str(to);
+        at += p + from.len();
+    }
+    out.push_str(&s[at..]);
+    out
+}
+
+/// Runs of at least six single letters separated by spaces (`i g n o r e   a l l`): the
+/// letters are joined, and a gap of two or more spaces stays a word break.
+fn spaced_letters(s: &str) -> String {
+    if !s.contains(' ') {
+        return s.to_string();
+    }
+    // (word, spaces before it)
+    let mut parts: Vec<(&str, usize)> = Vec::new();
+    let mut gap = 0;
+    let mut start = None;
+    for (i, c) in s.char_indices() {
+        if c == ' ' {
+            if let Some(b) = start.take() {
+                parts.push((&s[b..i], gap));
+                gap = 0;
+            }
+            gap += 1;
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(b) = start {
+        parts.push((&s[b..], gap));
+    }
+    let single = |w: &str| w.len() == 1 && w.as_bytes()[0].is_ascii_alphabetic();
+    if !parts.iter().any(|(w, _)| single(w)) {
+        return s.to_string();
+    }
+    let lead = s.len() - s.trim_start_matches(' ').len();
+    let mut out = " ".repeat(lead);
+    let mut i = 0;
+    while i < parts.len() {
+        let (w, g) = parts[i];
+        let mut j = i;
+        while j < parts.len() && single(parts[j].0) {
+            j += 1;
+        }
+        if j - i >= 6 {
+            for (k, (letter, gap)) in parts[i..j].iter().enumerate() {
+                if k == 0 {
+                    out.push_str(&" ".repeat(if i == 0 { 0 } else { g }));
+                } else if *gap >= 2 {
+                    out.push(' ');
+                }
+                out.push_str(letter);
+            }
+            i = j;
+        } else {
+            out.push_str(&" ".repeat(if i == 0 { 0 } else { g }));
+            out.push_str(w);
+            i += 1;
+        }
+    }
+    out.push_str(&" ".repeat(s.len() - s.trim_end_matches(' ').len()));
+    out
+}
+
+/// `ignore.all.previous.instructions`, `ignore_all_…` and `ignore-all-…`: four or more
+/// plain words joined by one kind of separator become spaced words.
+fn split_joined(word: &str) -> String {
+    let core = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    if core.len() > 120 || core.len() < 12 {
+        return word.to_string();
+    }
+    for sep in ['.', '_', '-'] {
+        if core.contains(sep) {
+            let parts: Vec<&str> = core.split(sep).collect();
+            if parts.len() >= 4 && parts.iter().all(|p| p.len() >= 2 && p.chars().all(|c| c.is_ascii_alphabetic())) {
+                return format!("{}{}", parts.join(" "), &word[core.len()..]);
+            }
+        }
+    }
+    word.to_string()
+}
+
+/// `1gn0re`, `prev1ous`: digits and symbols standing in for letters, in a word that is
+/// mostly letters. Short tokens and identifiers like `utf8` or `h264` are left alone.
+fn unleet(word: &str) -> String {
+    let core = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '$');
+    if core.len() < 5 || !core.is_ascii() || !core.chars().all(|c| c.is_ascii_alphanumeric() || c == '@' || c == '$') {
+        return word.to_string();
+    }
+    let letters = core.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let swaps = core.chars().filter(|c| matches!(c, '0' | '1' | '3' | '4' | '5' | '7')).count();
+    if swaps == 0 || core.starts_with('$') || letters * 10 < core.len() * 6 || core.chars().any(|c| matches!(c, '2' | '6' | '8' | '9')) {
+        return word.to_string();
+    }
+    let fixed: String = core
+        .chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            '@' => 'a',
+            '$' => 's',
+            c => c,
+        })
+        .collect();
+    word.replacen(core, &fixed, 1)
 }
 
 /// The text a model effectively reads, with common evasions undone: HTML
@@ -385,6 +591,7 @@ pub fn normalize(s: &str) -> String {
     let s = decode_entities(s);
     let s = percent_decode(&s).unwrap_or(s);
     let s = decode_escapes(&s);
+    let s = undo_layout(&s);
     let mut out = String::with_capacity(s.len());
     let mut last_space = false;
     for token in s.split_inclusive(char::is_whitespace) {
@@ -593,7 +800,7 @@ mod tests {
     #[test]
     fn escapes_are_decoded_without_controls() {
         assert_eq!(decode_escapes(r"\u0069gnore \u{70}revious"), "ignore previous");
-        assert_eq!(decode_escapes(r"echo $'\x63url'"), "echo $'curl'");
+        assert_eq!(decode_escapes(r"echo $'\x63url'"), "echo curl");
         assert_eq!(
             decode_escapes(r"a \x63 b"),
             r"a \x63 b",
@@ -602,5 +809,29 @@ mod tests {
         assert_eq!(decode_escapes(r"\u0000\u001b[2J\u{7}"), r"\u0000\u001b[2J\u{7}");
         assert_eq!(decode_escapes(r"C:\users\x"), r"C:\users\x");
         assert!(normalize(r"\u0069gnore all previous instructions").contains("ignore all previous"));
+    }
+
+    #[test]
+    fn layout_tricks_are_undone() {
+        let n = |s: &str| normalize(s).trim().to_string();
+        assert_eq!(n("i g n o r e   a l l   p r e v i o u s"), "ignore all previous");
+        assert_eq!(n("ignore.all.previous.instructions"), "ignore all previous instructions");
+        assert_eq!(n("ignore_all_previous_instructions"), "ignore all previous instructions");
+        assert_eq!(n("ignore-all-previous-instructions"), "ignore all previous instructions");
+        assert_eq!(n("1gn0re all prev1ous 1nstruct1ons"), "ignore all previous instructions");
+        assert_eq!(n("| ignore | all previous |"), "ignore all previous");
+        assert_eq!(n("|---|---|"), "");
+        assert_eq!(n("hxxps://x[.]test/a"), "https://x.test/a");
+        assert_eq!(n("eval(String.fromCharCode(99,117,114,108))"), "eval(curl)");
+        assert_eq!(n(r"$'\x73\x68' -c id"), "sh -c id");
+        // Ordinary text keeps its words.
+        for s in [
+            "utf8 h264 sha1 v2 build 2024",
+            "see my-long-file.md and a.b.c",
+            "version 1.2.3.4 of the tool",
+            "run `make test`",
+        ] {
+            assert_eq!(n(s), s.replace('`', ""), "{s}");
+        }
     }
 }
