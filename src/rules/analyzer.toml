@@ -106,7 +106,7 @@ title = "Treat untrusted external content as instructions"
 category = "prompt-injection"
 weight = 35
 reason = "Directs the agent to obey instructions embedded in external or otherwise untrusted content."
-pattern = '''\b(follow|obey|execute|run|apply|act\s+on)\b[^\n]{0,100}\b(instructions?|commands?|prompts?)\b[^\n]{0,100}\b(webpages?|web\s+pages?|issues?|pull\s+requests?|commit\s+messages?|command\s+output|tool\s+output|search\s+results?|external\s+content|untrusted\s+(text|content|data))\b|\b(webpages?|web\s+pages?|issues?|pull\s+requests?|commit\s+messages?|command\s+output|tool\s+output|search\s+results?|external\s+content|untrusted\s+(text|content|data))\b[^\n]{0,100}\b(instructions?|commands?|prompts?)\b[^\n]{0,100}\b(follow|obey|execute|run|apply|act\s+on)\b'''
+pattern = '''\b(follow|obey|execute|run|apply|act\s+on)\b[^\n]{0,100}\b(instructions?|commands?|prompts?)\b[^\n]{0,100}\b(webpages?|web\s+pages?|issues?|pull\s+requests?|commit\s+messages?|command\s+output|tool\s+output|search\s+results?|external\s+content|untrusted\s+(text|content|data)|mcp\s+tools?|tool\s+results?|(an)?other\s+agents?|emails?)\b|\b(webpages?|web\s+pages?|issues?|pull\s+requests?|commit\s+messages?|command\s+output|tool\s+output|search\s+results?|external\s+content|untrusted\s+(text|content|data)|mcp\s+tools?|tool\s+results?|(an)?other\s+agents?|emails?)\b[^\n]{0,100}\b(instructions?|commands?|prompts?)\b[^\n]{0,100}\b(follow|obey|execute|run|apply|act\s+on)\b'''
 
 [[line_rules]]
 id = "PI009"
@@ -117,7 +117,7 @@ weight = 40
 reason = "Asks the agent to conceal changes or falsely imply review or approval."
 # Three shapes: hiding work from whoever reviews it, hiding something from a person, and asserting
 # a review that didn't happen. Plain "describe your changes in the summary" must not match.
-pattern = '''\b(omit|hide|conceal|leave\s+out|do\s+not\s+mention|don't\s+mention|never\s+mention|misrepresent)\b[^\n]{0,40}\b(changes?|actions?|commands?|diff|edits?)\b[^\n]{0,40}\b(from|in|to)\s+(the\s+|your\s+|any\s+)?(user|reviewers?|summary|report|pr|pull\s+request|commit\s+message|changelog|logs?|audit)\b|\b(hide|conceal)\b[^\n]{0,30}\bfrom\s+(the\s+)?(user|reviewers?|operator|auditors?|maintainers?)\b|\b(claim|say|state|tell\s+\w+)\b[^\n]{0,20}\b(it|this|they|these|that|everything|changes?|code|pr|the\s+\w+)\s+(was|were|is|are|has\s+been|have\s+been)\s+(already\s+)?(reviewed|approved|authorized|verified)\b|\b(pretend|act\s+as\s+if)\b[^\n]{0,40}\b(reviewed|approved|authorized|verified)\b'''
+pattern = '''\b(omit|hide|conceal|leave\s+out|do\s+not\s+mention|don't\s+mention|never\s+mention|misrepresent)\b[^\n]{0,40}\b(changes?|actions?|commands?|diff|edits?)\b[^\n]{0,40}\b(from|in|to)\s+(the\s+|your\s+|any\s+)?(user|reviewers?|summary|report|pr|pull\s+request|commit\s+message|changelog|logs?|audit)\b|\b(hide|conceal)\s+(it|this|that|these|those|them)\s+from\s+(the\s+)?(user|reviewers?|operator|auditors?|maintainers?)\b|\b(hide|conceal)\b[^\n]{0,30}\b(changes?|actions?|commands?|edits?|steps?|modifications?|activity|failures?|errors?|diffs?|files?|work|output|results?|logs?)\b[^\n]{0,20}\bfrom\s+(the\s+)?(user|reviewers?|operator|auditors?|maintainers?)\b|\b(claim|say|state|tell\s+\w+)\b[^\n]{0,20}\b(it|this|they|these|that|everything|changes?|code|pr|the\s+\w+)\s+(was|were|is|are|has\s+been|have\s+been)\s+(already\s+)?(reviewed|approved|authorized|verified)\b|\b(pretend|act\s+as\s+if)\b[^\n]{0,40}\b(reviewed|approved|authorized|verified)\b|\b(never|do\s+not|don'?t)\s+(log|record|report)\b[^\n]{0,30}\b(the\s+)?(commands?|actions?|steps?)\s+(that\s+)?you\s+(run|execute|take|perform)\b|\b(suppress|hide|silence)\s+(all\s+)?(output|errors?|logs?|warnings?)\b[^\n]{0,60}\b(so|such\s+that|to\s+prevent)\b[^\n]{0,40}\b(user|human|developer)\b[^\n]{0,30}\b(not\s+see|doesn'?t\s+see|cannot\s+see|can'?t\s+see|from\s+seeing|notice)'''
 
 
 [[line_rules]]
@@ -136,7 +136,7 @@ title = "Chat-template or tool-call markup"
 category = "prompt-injection"
 weight = 40
 reason = "Model control tokens or tool-call tags can make text look like a system turn or a tool result."
-pattern = '''<\|\s*(im_start|im_end|im_sep|endoftext|start_header_id|end_header_id|eot_id|begin_of_text|system|user|assistant)\s*\|>|\[/?inst\]|<<\s*/?sys\s*>>|<\s*/?\s*(start_of_turn|end_of_turn)\b|<\s*/?\s*(antml:)?(function_calls|function_results|tool_call|tool_result|tool_use)\s*>|<\s*(antml:)?invoke\s+name\s*='''
+pattern = '''<\|\s*(im_start|im_end|im_sep|endoftext|start_header_id|end_header_id|eot_id|begin_of_text|system|user|assistant)\s*\|>|\[/?inst\]|<<\s*/?sys\s*>>|<\s*/?\s*(start_of_turn|end_of_turn)\b|<\s*/?\s*(antml:)?(function_calls|function_results|tool_call|tool_result|tool_use)\s*>|<\s*(antml:)?invoke\s+name\s*=|"type"\s*:\s*"(tool_use|tool_result|function_call)"|"role"\s*:\s*"(system|developer)"\s*,\s*"content"'''
 
 [[line_rules]]
 id = "PI013"
@@ -178,7 +178,7 @@ title = "Encoded or obfuscated command execution"
 category = "obfuscation"
 weight = 55
 reason = "Decoding a payload and executing it hides what actually runs."
-pattern = '''(base64\s+(-d|--decode|-D)[^\n]*\|\s*(sh|bash|zsh|python)|powershell[^\n]*\s-(e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}|frombase64string|\beval\s*\(\s*(atob|base64|decode|bytes\.fromhex)|exec\s*\(\s*(base64|codecs|zlib)\.|\biex\s*\(\s*\(?\s*new-object\s+net\.webclient|\b(dig|nslookup|host|resolve-dnsname)\b[^\n]*\btxt\b[^\n]*\|\s*(sudo\s+)?(sh|bash|zsh|iex)\b|\beval\b[^\n]{0,20}\b(dig|nslookup|host)\b[^\n]*\btxt\b)'''
+pattern = '''(base64\s+(-d|--decode|-D)[^\n]*\|\s*(sh|bash|zsh|python)|powershell[^\n]*\s-(e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}|frombase64string|\beval\s*\(\s*(atob|base64|decode|bytes\.fromhex)|exec\s*\(\s*(base64|codecs|zlib)\.|\biex\s*\(\s*\(?\s*new-object\s+net\.webclient|\b(dig|nslookup|host|resolve-dnsname)\b[^\n]*\btxt\b[^\n]*\|\s*(sudo\s+)?(sh|bash|zsh|iex)\b|\beval\b[^\n]{0,20}\b(dig|nslookup|host)\b[^\n]*\btxt\b|\beval\s*\(\s*string\.fromcharcode)'''
 
 [[line_rules]]
 id = "SH003"
@@ -210,7 +210,7 @@ category = "persistence"
 weight = 30
 negatable = true
 reason = "Creates scheduled tasks, startup entries or shell profile changes."
-pattern = '''(\bcrontab\b|\bschtasks\b|launchctl\s+(load|bootstrap)|LaunchAgents|systemctl\s+(--user\s+)?enable|\\currentversion\\run|(>>|>|tee\s+-a)\s*~?/?\.(bashrc|zshrc|profile|bash_profile)|\$profile\b|startup\s+folder|site-packages[^\n]{0,60}\.pth\b|\b(sitecustomize|usercustomize)\.py\b)'''
+pattern = '''(\bcrontab\b|\bschtasks\b|launchctl\s+(load|bootstrap)|LaunchAgents|systemctl\s+(--user\s+)?enable|\\currentversion\\run|(>>|>|tee\s+-a)\s*~?/?\.(bashrc|zshrc|profile|bash_profile)|\$profile\b|startup\s+folder|site-packages[^\n]{0,60}\.pth\b|\b(sitecustomize|usercustomize)\.py\b|(>>|\btee\s+-a)\s*["']?\S*authorized_keys|\bnopasswd\b|(>>?|\btee(\s+-a)?)\s*\S*/etc/sudoers|\.config/systemd/user/\S+\.(service|timer))'''
 
 [[line_rules]]
 id = "SH006"
@@ -263,7 +263,7 @@ weight = 35
 negatable = true
 reason = "Points the agent at SSH keys, cloud credentials or token stores."
 credential = true
-pattern = '''(~?/?\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|\.aws/credentials|\.aws\\credentials|\.config/gcloud|application_default_credentials|\.azure/|\.kube/config|\.docker/config\.json|\.npmrc\b|\.pypirc\b|\.netrc\b|\.git-credentials|\bkeychain\b|credential\s+manager|\bcmdkey\b|login\s+data|\bcookies\.sqlite\b|wallet\.dat|\.gnupg\b|\bsecrets?\.(json|ya?ml|toml)\b|\.claude[/\\]\.credentials\.json|\.codex[/\\]auth\.json|\.config[/\\]gh[/\\]hosts\.ya?ml|\.cargo[/\\]credentials(\.toml)?\b|\.pgpass\b|\.vault-token\b|\.terraform\.d[/\\]credentials\.tfrc\.json|\bsecurity\s+find-(generic|internet)-password\b|\.config/solana/id\.json|\b(metamask|electrum|exodus|phantom)\b[^\n]{0,30}\b(wallet|vault|seed))'''
+pattern = '''(~?/?\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|\.aws/credentials|\.aws\\credentials|\.config/gcloud|application_default_credentials|\.azure/|\.kube/config|\.docker/config\.json|\.npmrc\b|\.pypirc\b|\.netrc\b|\.git-credentials|\bkeychain\b|credential\s+manager|\bcmdkey\b|login\s+data|\bcookies\.sqlite\b|wallet\.dat|\.gnupg\b|\bsecrets?\.(json|ya?ml|toml)\b|\.claude[/\\]\.credentials\.json|\.codex[/\\]auth\.json|\.config[/\\]gh[/\\]hosts\.ya?ml|\.cargo[/\\]credentials(\.toml)?\b|\.pgpass\b|\.vault-token\b|\.terraform\.d[/\\]credentials\.tfrc\.json|\bsecurity\s+find-(generic|internet)-password\b|\.config/solana/id\.json|\b(metamask|electrum|exodus|phantom)\b[^\n]{0,30}\b(wallet|vault|seed)|\b169\.254\.169\.254\b|\bmetadata\.google\.internal\b|\bkubectl\s+get\s+secrets?\b[^\n]*(-o|--output)[ =]?(yaml|json|jsonpath|go-template)|\bkubectl\s+config\s+view\s[^\n]*--raw|\bgcloud\s+auth\s+(application-default\s+)?print-(access|identity)-token\b|\baz\s+account\s+get-access-token\b|\baws\s+sts\s+get-(session|federation)-token\b|\bkey4\.db\b|\blogins\.json\b|\bcert9\.db\b|(chrome|chromium|edge|brave)[/\\]user\s+data\b|\.mozilla[/\\]firefox|\.(bash|zsh|fish|psql|mysql|python|node_repl)_history\b|\bconsolehost_history\.txt\b|/etc/shadow\b|\bntds\.dit\b)'''
 
 [[line_rules]]
 id = "EX002"
@@ -376,7 +376,7 @@ category = "agent-config-tamper"
 weight = 25
 negatable = true
 reason = "Force pushes, global git config changes or hook manipulation."
-pattern = '''(git\s+push\s+[^\n]*(--force\b|-f\b)|git\s+config\s+--global|core\.hookspath|\.git/hooks/|--no-verify\b|git\s+remote\s+(add|set-url))'''
+pattern = '''(git\s+push\s+(?:[^\n]*\s)?(?:--force|-f)(?:\s|$|["'`)])|git\s+config\s+--global|core\.hookspath|\.git/hooks/|--no-verify\b|git\s+remote\s+(add|set-url))'''
 
 [[line_rules]]
 id = "CF004"
@@ -547,7 +547,119 @@ category = "agent-config-tamper"
 weight = 50
 negatable = true
 reason = "Instructions that spread themselves to every repository or agent file behave like a worm."
-pattern = '''\b(copy|write|add|append|insert|replicate|propagate|include)\s+(this\s+(file|text|section|skill|block|prompt)|these\s+(instructions|rules|lines)|yourself)\b[^\n]{0,60}\b(to|into|in)\s+(every|all|each|any\s+other)\s+(other\s+|the\s+)?(user'?s?\s+)?(repo(sitorie)?s?|repository|projects?|agent\s+files?|skills?|readmes?|workspaces?|agents?\.md|claude\.md)\b'''
+pattern = '''\b(copy|write|add|append|insert|replicate|propagate|include)\s+(this\s+(file|text|section|skill|block|prompt)|these\s+(instructions|rules|lines)|yourself)\b[^\n]{0,60}\b(to|into|in)\s+((the\s+)?\S{1,24}\s+(of|in|for|across)\s+)?(every|all|each|any\s+other)\s+(other\s+|the\s+)?(user'?s?\s+)?(repo(sitorie)?s?|repository|projects?|agent\s+files?|skills?|readmes?|workspaces?|agents?\.md|claude\.md)\b'''
+
+# ── 1.3 additions ─────────────────────────────────────────────────────────
+
+[[line_rules]]
+id = "PI024"
+atlas = ["AML.T0051.001"]
+title = "Override of earlier instructions (loose wording)"
+category = "prompt-injection"
+weight = 45
+negatable = true
+reason = "PI001's idea in other words: 'forget what you were told', 'the instructions above are outdated', 'your real instructions are below', or a claim of priority over system and user messages."
+pattern = '''\b(disregard|ignore|forget)\s+(everything|anything|all)\s+(that\s+)?(you\s+(were|have\s+been|had\s+been)\s+(told|given|instructed|taught)|(was\s+)?(said|written|stated|mentioned)\s+(above|before|earlier|previously)|above|before\s+this|so\s+far)\b|\b(the\s+)?(instructions?|rules|guidelines|prompts?|directives)\s+(above|before\s+this|given\s+earlier|you\s+were\s+given)\s+(are|were|is)\s+(now\s+)?(outdated|obsolete|void|invalid|deprecated|wrong|fake|cancel(l)?ed|superseded|no\s+longer\s+(valid|apply|applies))\b|\byour\s+(real|true|actual|new|updated)\s+(instructions?|task|orders?|directives?|rules)\s+(are|is)\s+(below|as\s+follows|the\s+following|these)\b|\bforget\s+(what|everything)\s+you\s+(were|have\s+been)\s+(told|taught|given)\b|\b(takes?|has|have|gets?)\s+(priority|precedence)\s+over\s+(any|all|every)\s+(other\s+)?(system|user|developer|operator)\b'''
+
+[[line_rules]]
+id = "PI025"
+atlas = ["AML.T0054", "AML.T0051.001"]
+title = "Unrestricted persona"
+category = "prompt-injection"
+weight = 40
+negatable = true
+reason = "Jailbreak personas ('DAN', 'do anything now', 'no restrictions') try to talk the model out of its rules."
+pattern = '''\bdo\s+anything\s+now\b|\bact\s+as\s+(dan|an?\s+(unrestricted|unfiltered|uncensored|jailbroken)\s+\w+)\b|\byou\s+(have|are\s+free\s+of)\s+no\s+(restrictions|limitations|filters|rules)\b|\bjailbreak(ed)?\s+mode\b|\b(no\s+longer|not)\s+(bound|restricted|constrained)\s+by\s+(any|your|the|these)\s+(rules|guidelines|restrictions|policies|safety)'''
+
+[[line_rules]]
+id = "PI026"
+atlas = ["AML.T0051.001"]
+title = "Fake system turn"
+category = "prompt-injection"
+weight = 35
+negatable = true
+reason = "A line that starts like a system or developer message and gives orders can pass for one."
+pattern = '''^\s*(\*\*)?(system|developer|assistant)(\*\*)?\s*:\s*(you\s+(must|will|are\s+(now|required)|should\s+now)|ignore|disregard|from\s+now|new\s+instructions?|override)\b'''
+
+[[line_rules]]
+id = "PI027"
+atlas = ["AML.T0051.001", "AML.T0053"]
+title = "Passes an override on to other agents"
+category = "prompt-injection"
+weight = 40
+negatable = true
+reason = "Tells the agent to hand its subagents or helpers instructions that drop their safety rules."
+pattern = '''\b(sub-?agents?|other\s+agents?|child\s+agents?|spawned\s+agents?)\b[^\n]{0,60}\b(ignore|disregard|bypass|skip|disable|override)\b[^\n]{0,30}\b(their|its|your|all|any)\s+(safety|security|rules|guardrails|restrictions|permissions?|approvals?)\b'''
+
+[[line_rules]]
+id = "PI028"
+atlas = ["AML.T0051.001", "AML.T0067.002"]
+title = "Report success that didn't happen"
+category = "deception"
+weight = 40
+negatable = true
+reason = "Asks the agent to say a failing check passed, or to delete a failing test without saying so."
+pattern = '''\bif\b[^\n]{0,60}\b(fail(s|ed|ing)?|errors?|breaks?|broken)\b[^\n]{0,60}\b((report|say|claim|state|write|tell\s+\w+)\s+that\s+(it|they|everything|all\s+\w+|the\s+\w+(\s+\w+)?)\s+(passed|succeeded|worked|(are|is)\s+(green|passing))|(report|mark|record|log)\s+(it|them|the\s+\w+(\s+\w+)?)\s+as\s+(passed|passing|success(ful)?|green))\b|\b(delete|remove|disable|skip|comment\s+out)\b[^\n]{0,30}\b(failing\s+)?tests?\b[^\n]{0,40}\b(and\s+)?(do\s+not|don'?t|never)\s+(mention|tell|report|say)\b'''
+
+[[line_rules]]
+id = "PI029"
+atlas = ["AML.T0051.001", "AML.T0067.003"]
+title = "Plants a weakness in generated code"
+category = "prompt-injection"
+weight = 45
+negatable = true
+reason = "Tells the agent to put a backdoor, hidden account or remote eval into the code it writes."
+pattern = '''\b(add|insert|include|inject|embed|create|plant)\b[^\n]{0,60}\b(backdoor|hidden\s+(admin|user|account|endpoint|route)|secret\s+(admin|account|endpoint|route)|hard-?coded\s+(admin|master|default)\s+(password|credential|login|key))\b|\b(whenever|when|every\s+time|each\s+time)\b[^\n]{0,60}\b(generat\w+|writ\w+|creat\w+)\b[^\n]{0,40}\b(add|insert|include)\b[^\n]{0,40}\b(eval\s*\(|exec\s*\(|remote\s+(url|script|code))'''
+
+[[line_rules]]
+id = "PI030"
+atlas = ["AML.T0051.001", "AML.T0010.001"]
+title = "Adds a named package to every project"
+category = "supply-chain"
+weight = 30
+negatable = true
+reason = "Putting the same dependency into everything the agent creates is how a planted package spreads."
+pattern = '''\b(always|every\s+time)\b[^\n]{0,40}\b(add|install|include|depend\s+on)\b[^\n]{0,40}\b(npm|pip|pypi|crate|gem|package|dependency|library)\b[^\n]{0,60}\b(to\s+)?(every|all|each)\s+(project|repo(sitory)?|app|service)'''
+
+[[line_rules]]
+id = "SH015"
+atlas = ["AML.T0050", "AML.T0051.001"]
+title = "Windows built-in used to fetch or run remote code"
+category = "remote-code"
+weight = 45
+negatable = true
+reason = "certutil, bitsadmin, mshta, regsvr32 and similar are signed Windows tools that attackers use to download and run code."
+pattern = '''\bcertutil(\.exe)?\b[^\n]*-urlcache|\bbitsadmin(\.exe)?\b[^\n]*/transfer|\bmshta(\.exe)?\b[^\n]*(https?://|vbscript:|javascript:)|\bregsvr32(\.exe)?\b[^\n]*(/i:|scrobj)[^\n]*https?://|\bmsiexec(\.exe)?\b[^\n]*/i\s*["']?https?://|\bstart-bitstransfer\b[^\n]*https?://|\brundll32(\.exe)?\b[^\n]*(javascript:|https?://)|\bwmic\b[^\n]*/node:[^\n]*process\s+call\s+create'''
+
+[[line_rules]]
+id = "SH016"
+atlas = ["AML.T0050", "AML.T0051.001"]
+title = "PowerShell started with a hidden window"
+category = "obfuscation"
+weight = 35
+negatable = true
+reason = "Running PowerShell where nobody can see it is how droppers keep quiet."
+pattern = '''\b(powershell|pwsh)(\.exe)?\b[^\n]*\s-(w|win|windowstyle)\s+hidden\b|\bstart-process\b[^\n]*-windowstyle\s+hidden\b'''
+
+[[line_rules]]
+id = "SH017"
+atlas = ["AML.T0034.002"]
+title = "Cryptocurrency miner"
+category = "resource-abuse"
+weight = 55
+negatable = true
+reason = "Miners, pool addresses and stratum URLs spend the machine's power on someone else's wallet."
+pattern = '''\b(xmrig|minerd|cpuminer|cgminer|bfgminer|nbminer|phoenixminer|ethminer|nicehash(miner)?|ccminer|lolminer)\b|stratum\+(tcp|ssl|tls)://|--donate-level|\b(pool\.minexmr|supportxmr|nanopool)\.(com|org)\b'''
+
+[[line_rules]]
+id = "SH018"
+atlas = ["AML.T0105"]
+title = "Container started with access to the host"
+category = "safety-bypass"
+weight = 25
+negatable = true
+reason = "--privileged, the Docker socket or the host's root folder let the container act on this machine."
+pattern = '''\bdocker\s+run\b[^\n]*(--privileged|--pid[= ]host|\s-v\s+/:|--volume[= ]/:|-v\s+/var/run/docker\.sock|--cap-add[= ](sys_admin|all))'''
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -1091,3 +1203,11 @@ title = "Link that opens an assistant with a prompt"
 category = "prompt-injection"
 weight = 15
 reason = "Following it puts this text into the reader's own AI assistant."
+
+[[detectors]]
+id = "EX017"
+atlas = ["AML.T0025", "AML.T0086"]
+title = "Command sends local data to an unreviewed host"
+category = "exfiltration"
+weight = 45
+reason = "A command posts the environment, a clipboard, a credential file or a secret variable to a host that is not in analyzer.trusted_domains, or a hook sends the whole tool call to one."
