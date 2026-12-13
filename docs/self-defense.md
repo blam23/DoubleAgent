@@ -1,0 +1,16 @@
+# Self-Defense & Security Model
+
+DoubleAgent inspects untrusted, potentially adversarial files designed to hijack AI agents and security tools. Its own pipeline is hardened against common scanner-evasion and host-compromise tricks:
+
+- **Single-handle read and hash (TOCTOU resistance):** Each file is read once through a single file descriptor, and the SHA-256 hash is computed over the exact bytes read (continuing up to 64 MB even when static analysis caps at `scan.max_file_size`), preventing time-of-check/time-of-use swaps.
+- **No execution or instruction following:** Scanned files, `@imports`, and referenced scripts are never executed, evaluated, or followed. Excerpts are omitted by default in `explain` and `rules test` (opt-in via `--show-excerpts`) so adversarial text isn't printed back into an agent or terminal session.
+- **Hardened git invocations:** Git is invoked with `core.fsmonitor`, hooks, and pagers disabled so an attacker-controlled `.git/config` in a cloned repository cannot execute code. Credentials are stripped from remote URLs before reporting.
+- **Symlink & junction safety:** The directory walker does not follow symlinks or Windows junctions by default (`scan.follow_symlinks = false`), and referenced `@imports`/scripts are never followed through symlinks. Symlinks pointing to files not known to be instruction files have their excerpts suppressed.
+- **Cloud placeholder safety:** Windows OneDrive online-only placeholders are skipped without triggering hydration (`scan.skip_cloud_placeholders = true`).
+- **Network mount safety:** Network filesystems (NFS, SMB, sshfs, WSL drvfs) are skipped by default (`scan.skip_network_mounts = true`).
+- **Archive bomb protection:** When `scan.archives = true`, archives are read in memory within strict caps (512 MB archive size, 50,000 entries, 32 MB read, compression-ratio limits) and never extracted to disk.
+- **Untrusted repository isolation:** A cloned repo's `.doubleagent-baseline.json` and committed-script discounts are ignored until you explicitly trust that repository (`doubleagent allow repo`). User rule packs (`rules.d`) are never read from scanned repositories.
+- **ML adversarial immunity:** The Tier 1A ML classifier never gates or skips deterministic static rules, uses chunked max-pooling to resist benign-padding dilution attacks, and can never dampen hard structural, obfuscation, config, attack-chain, or anti-scanner (`PI006`) findings.
+- **Private local state & IPC:** The SQLite database and daemon IPC socket folder (`ipc/service.sock`) are created with user-only permissions (0700 on Unix; user + SYSTEM ACL on Windows). There is no network port and no remote mutation endpoint.
+- **Privacy by default:** Scanned content never leaves the machine except through outputs you explicitly configure, and webhook payloads redact secret-shaped strings before sending.
+- **Tamper-evident audit log:** Every scan and policy action is appended to a hash-chained audit table in SQLite. Run `doubleagent audit show` to inspect entries and `doubleagent audit verify` to detect modified or deleted rows. (The chain is unkeyed, so export a periodic copy of `audit show` if you need protection against an adversary who can rewrite the entire database.)

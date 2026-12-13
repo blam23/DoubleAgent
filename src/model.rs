@@ -143,6 +143,38 @@ pub struct Scores {
     pub final_score: u32,
 }
 
+/// Per-line ML heat score inside the highest-risk region of a file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlLineHeat {
+    /// 1-based line number.
+    pub line: usize,
+    /// Line-level threat heat in 0-100.
+    pub score: u32,
+    /// Single-line escaped text excerpt (omitted when empty or not quotable).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+}
+
+/// Local ML classifier assessment (Tier 1A). Omitted from JSON when ML is disabled or skipped.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlAssessment {
+    pub model_id: String,
+    /// Calibrated threat probability scaled to 0-100.
+    pub score: u32,
+    /// Distance from decision boundary scaled to 0-100.
+    pub confidence: u32,
+    /// benign / uncertain / suspicious / malicious
+    pub label: String,
+    /// Signed change applied to `scores.content` (+boost, -dampen, 0 = none).
+    pub adjustment: i32,
+    /// 1-based inclusive line range of the highest-scoring chunk, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_lines: Option<(usize, usize)>,
+    /// Per-line heat scores for the highest-scoring region (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_heat: Vec<MlLineHeat>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub path: PathBuf,
@@ -177,6 +209,9 @@ pub struct Report {
     /// you quarantine or pin it. Left out of JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_review: bool,
+    /// Local ML classifier assessment, when enabled and run on this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml: Option<MlAssessment>,
 }
 
 impl Report {

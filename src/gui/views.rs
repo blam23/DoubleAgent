@@ -9,7 +9,7 @@ use super::widgets::{settings_card, settings_card_with_body, subtitle, title, to
 use super::{DoubleAgentApp, Tab};
 use anyhow::{Context as _, Result};
 use doubleagent::config::{Config, GuiTheme};
-use doubleagent::model::{Report, Severity};
+use doubleagent::model::{MlAssessment, Report, Severity};
 use doubleagent::startup;
 use doubleagent::store::{QuarantineRow, Store};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui};
@@ -186,6 +186,9 @@ fn findings_view(ui: &mut Ui, report: &Report) {
         });
         ui.add_space(4.0);
     }
+    if let Some(ml) = &report.ml {
+        ml_heatmap_view(ui, ml);
+    }
     let notes: Vec<&String> = report.provenance_reasons.iter().chain(report.shadow_reasons.iter()).collect();
     if !notes.is_empty() {
         group_header(ui, "Provenance & shadowing");
@@ -199,6 +202,120 @@ fn findings_view(ui: &mut Ui, report: &Report) {
             }
         });
     }
+}
+
+fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn ml_heat_style(p: &Palette, score: u32) -> (Color32, Color32, Color32) {
+    if score >= 70 {
+        let frac = (score.saturating_sub(70)) as f32 / 30.0;
+        let alpha = if p.dark {
+            (46.0 + frac * 42.0) as u8
+        } else {
+            (32.0 + frac * 34.0) as u8
+        };
+        (with_alpha(p.sev_critical, alpha), p.sev_critical, p.sev_critical)
+    } else if score >= 40 {
+        let frac = (score.saturating_sub(40)) as f32 / 30.0;
+        let alpha = if p.dark {
+            (28.0 + frac * 26.0) as u8
+        } else {
+            (20.0 + frac * 22.0) as u8
+        };
+        (with_alpha(p.sev_medium, alpha), p.sev_medium, p.sev_medium)
+    } else if score >= 20 {
+        let alpha = if p.dark { 18 } else { 14 };
+        (with_alpha(p.sev_low, alpha), with_alpha(p.sev_low, 160), p.sev_low)
+    } else {
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, p.text_tertiary)
+    }
+}
+
+fn ml_heatmap_view(ui: &mut Ui, ml: &MlAssessment) {
+    let p = widgets::palette(ui);
+    group_header(ui, "ML analysis");
+    let label_color = match ml.label.as_str() {
+        "malicious" => p.sev_critical,
+        "suspicious" => p.sev_high,
+        "uncertain" => p.sev_medium,
+        _ => p.success,
+    };
+    card(&p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, &ml.label.to_uppercase(), label_color);
+            ui.label(semibold(format!("{}/100", ml.score), 14.0));
+            ui.label(
+                RichText::new(format!("{}% confidence · {}", ml.confidence, ml.model_id))
+                    .size(12.5)
+                    .color(p.text_secondary),
+            );
+            if ml.adjustment > 0 {
+                badge(ui, &format!("content +{}", ml.adjustment), p.sev_high);
+            } else if ml.adjustment < 0 {
+                badge(ui, &format!("content {}", ml.adjustment), p.success);
+            }
+        });
+        if let Some((start, end)) = ml.top_lines {
+            caption(ui, format!("Hottest region: lines {start}–{end}"));
+        }
+        if !ml.line_heat.is_empty() {
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(p.code)
+                .stroke(Stroke::new(1.0, p.card_stroke))
+                .corner_radius(4)
+                .inner_margin(Margin::symmetric(0, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row in &ml.line_heat {
+                        let (row_fill, bar_color, score_color) = ml_heat_style(&p, row.score);
+                        let resp = Frame::new()
+                            .fill(row_fill)
+                            .inner_margin(Margin {
+                                left: 10,
+                                right: 10,
+                                top: 2,
+                                bottom: 2,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(format!("{:>4}", row.line))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.text_tertiary),
+                                    );
+                                    ui.label(RichText::new(format!("{:>3}", row.score)).monospace().size(12.0).color(score_color));
+                                    let display_text = if row.text.is_empty() {
+                                        if row.score > 0 {
+                                            "(not quoted)"
+                                        } else {
+                                            " "
+                                        }
+                                    } else {
+                                        row.text.as_str()
+                                    };
+                                    let text_color = if row.text.is_empty() { p.text_tertiary } else { p.text };
+                                    ui.add(egui::Label::new(RichText::new(display_text).monospace().size(12.0).color(text_color)).wrap());
+                                });
+                            })
+                            .response;
+                        if bar_color != Color32::TRANSPARENT {
+                            let strip = egui::Rect::from_min_max(resp.rect.min, egui::pos2(resp.rect.min.x + 3.0, resp.rect.max.y));
+                            ui.painter().rect_filled(strip, 0.0, bar_color);
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            caption(ui, "Per-line heat (0–100):  <20 cool  ·  20–39 mild  ·  40–69 warm  ·  70+ hot");
+        }
+    });
 }
 
 /// Four score cards side by side, sharing the width.

@@ -107,9 +107,10 @@ jobs:
     - name: Package
       shell: bash
       run: |
-        mkdir -p "dist/$NAME"
+        mkdir -p "dist/$NAME/models"
         cp target/release/doubleagent${{ matrix.ext }} target/release/doubleagent-lsp${{ matrix.ext }} "dist/$NAME/"
         if [ "${{ matrix.gui }}" = "true" ]; then cp target/release/doubleagent-gui.exe "dist/$NAME/"; fi
+        target/release/doubleagent${{ matrix.ext }} ml download --output "dist/$NAME/models/da-linear-v1.bin.gz"
         cp README.md CHANGELOG.md LICENSE "dist/$NAME/"
         cp examples/config.toml "dist/$NAME/config.example.toml"
         cd dist

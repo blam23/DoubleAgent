@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::config::{CombineConfig, ProvenanceConfig, ScoreKind, ScoringConfig, ScoringRule};
 use crate::expr::{Env, Expr, Ty, Value};
-use crate::model::{Context, Finding};
+use crate::model::{Context, Finding, MlAssessment};
 
 const BUILTIN: &str = include_str!("rules/scoring.toml");
 
@@ -123,6 +123,19 @@ pub const FACTS: &[(&str, Ty, &str)] = &[
     ("trusted_parent", Ty::Str, "nearest trusted parent (empty if none)"),
     ("shadows", Ty::Bool, "has_parent, or an override file next to a sibling"),
     ("content", Ty::Int, "static content score of this file"),
+    ("ml_ran", Ty::Bool, "whether the local ML classifier scored this file"),
+    ("ml_score", Ty::Int, "local ML threat score (0-100; 0 when ml_ran is false)"),
+    ("ml_confidence", Ty::Int, "local ML confidence (0-100; 0 when ml_ran is false)"),
+    (
+        "ml_label",
+        Ty::Str,
+        "local ML label (benign, uncertain, suspicious, malicious, or empty)",
+    ),
+    (
+        "has_hard_finding",
+        Ty::Bool,
+        "a structural, obfuscation, config, or anti-scanner rule fired",
+    ),
 ];
 
 /// Built-in scoring rules that describe a file's state rather than an adversary technique,
@@ -253,6 +266,8 @@ pub struct Subject<'a> {
     pub author_changed: bool,
     /// Larger than the analysis cap: only the first part was analyzed.
     pub truncated: bool,
+    /// Local ML assessment, when enabled and run on this file.
+    pub ml: Option<&'a MlAssessment>,
 }
 
 pub struct Facts {
@@ -330,6 +345,11 @@ impl Facts {
             ("trusted_parent", text(trusted_parent.map(|p| p.path.clone()))),
             ("shadows", Value::Bool(!s.parents.is_empty() || (is_override_file && has_siblings))),
             ("content", Value::Int(s.content as i64)),
+            ("ml_ran", Value::Bool(s.ml.is_some())),
+            ("ml_score", Value::Int(s.ml.map_or(0, |m| m.score as i64))),
+            ("ml_confidence", Value::Int(s.ml.map_or(0, |m| m.confidence as i64))),
+            ("ml_label", Value::Str(s.ml.map_or_else(String::new, |m| m.label.clone()))),
+            ("has_hard_finding", Value::Bool(crate::ml::has_hard_finding(s.findings))),
         ]);
         let findings = s
             .findings
@@ -560,6 +580,7 @@ mod tests {
             changed_entries: &[],
             author_changed: false,
             truncated: false,
+            ml: None,
         }))
     }
 
@@ -643,6 +664,7 @@ mod tests {
                 changed_entries: &[],
                 author_changed: false,
                 truncated: false,
+                ml: None,
             }));
             prov.reasons.join(" | ")
         };
@@ -684,6 +706,7 @@ mod tests {
             changed_entries: &[],
             author_changed: false,
             truncated: false,
+            ml: None,
         });
         let names: Vec<&str> = FACTS.iter().map(|(n, _, _)| *n).collect();
         let mut keys: Vec<&str> = f.values.keys().copied().collect();
@@ -808,6 +831,7 @@ mod tests {
             changed_entries: &[],
             author_changed: false,
             truncated: false,
+            ml: None,
         });
         let (p, _) = rs.evaluate(&facts);
         assert!(p.reasons.iter().any(|r| r.contains("[PROV014]")));
