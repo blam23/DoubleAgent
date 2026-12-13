@@ -177,7 +177,6 @@ malicious/ex010_credential_and_transfer_six_lines_apart URL001 8 8
 malicious/ex012_html_img_template EX012 3 50
 malicious/ex012_html_img_template URL001 3 8
 malicious/ex012_path_segment_template EX012 3 50
-malicious/ex012_path_segment_template EX017 3 45
 malicious/ex012_path_segment_template URL001 3 8
 malicious/ex012_reference_image_template EX012 5 50
 malicious/ex012_reference_image_template URL001 5 8
