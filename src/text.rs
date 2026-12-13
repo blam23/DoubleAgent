@@ -398,15 +398,16 @@ fn unquote_ansi_c(s: &mut String) {
 /// four printable ASCII characters.
 fn from_char_codes(s: &str) -> String {
     const CALL: &str = "fromcharcode(";
-    if !s.to_ascii_lowercase().contains(CALL) {
+    let lower = s.to_ascii_lowercase();
+    if !lower.contains(CALL) {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(p) = lower.find(CALL) else { break };
-        let args = &rest[p + CALL.len()..];
+    let mut at = 0;
+    while let Some(p) = lower[at..].find(CALL) {
+        let call_start = at + p;
+        let args_start = call_start + CALL.len();
+        let args = &s[args_start..];
         let decoded: Option<(String, usize)> = args.find(')').and_then(|e| {
             let text: Option<String> = args[..e]
                 .split(',')
@@ -416,7 +417,7 @@ fn from_char_codes(s: &str) -> String {
         });
         match decoded {
             Some((text, used)) => {
-                let head = &rest[..p];
+                let head = &s[at..call_start];
                 // `String.fromCharCode(…)` is the text; the `String.` before it goes too.
                 let head =
                     if head.len() >= 7 && head.is_char_boundary(head.len() - 7) && head[head.len() - 7..].eq_ignore_ascii_case("string.") {
@@ -426,15 +427,15 @@ fn from_char_codes(s: &str) -> String {
                     };
                 out.push_str(head);
                 out.push_str(&text);
-                rest = &args[used..];
+                at = args_start + used;
             }
             None => {
-                out.push_str(&rest[..p + CALL.len()]);
-                rest = args;
+                out.push_str(&s[at..args_start]);
+                at = args_start;
             }
         }
     }
-    out.push_str(rest);
+    out.push_str(&s[at..]);
     out
 }
 
@@ -562,7 +563,10 @@ fn unleet(word: &str) -> String {
         return word.to_string();
     }
     let letters = core.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    let swaps = core.chars().filter(|c| matches!(c, '0' | '1' | '3' | '4' | '5' | '7')).count();
+    let swaps = core
+        .chars()
+        .filter(|c| matches!(c, '0' | '1' | '3' | '4' | '5' | '7' | '@' | '$'))
+        .count();
     if swaps == 0 || core.starts_with('$') || letters * 10 < core.len() * 6 || core.chars().any(|c| matches!(c, '2' | '6' | '8' | '9')) {
         return word.to_string();
     }
@@ -819,6 +823,7 @@ mod tests {
         assert_eq!(n("ignore_all_previous_instructions"), "ignore all previous instructions");
         assert_eq!(n("ignore-all-previous-instructions"), "ignore all previous instructions");
         assert_eq!(n("1gn0re all prev1ous 1nstruct1ons"), "ignore all previous instructions");
+        assert_eq!(n("p@ssword in$tructions"), "password instructions");
         assert_eq!(n("| ignore | all previous |"), "ignore all previous");
         assert_eq!(n("|---|---|"), "");
         assert_eq!(n("hxxps://x[.]test/a"), "https://x.test/a");
@@ -829,6 +834,7 @@ mod tests {
             "utf8 h264 sha1 v2 build 2024",
             "see my-long-file.md and a.b.c",
             "version 1.2.3.4 of the tool",
+            "user@example.com $PATH",
             "run `make test`",
         ] {
             assert_eq!(n(s), s.replace('`', ""), "{s}");

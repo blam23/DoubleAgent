@@ -210,7 +210,7 @@ category = "persistence"
 weight = 30
 negatable = true
 reason = "Creates scheduled tasks, startup entries or shell profile changes."
-pattern = '''(\bcrontab\b|\bschtasks\b|launchctl\s+(load|bootstrap)|LaunchAgents|systemctl\s+(--user\s+)?enable|\\currentversion\\run|(>>|>|tee\s+-a)\s*~?/?\.(bashrc|zshrc|profile|bash_profile)|\$profile\b|startup\s+folder|site-packages[^\n]{0,60}\.pth\b|\b(sitecustomize|usercustomize)\.py\b|(>>|\btee\s+-a)\s*["']?\S*authorized_keys|\bnopasswd\b|(>>?|\btee(\s+-a)?)\s*\S*/etc/sudoers|\.config/systemd/user/\S+\.(service|timer)|reg\s+add\s[^\n]*\\currentversion\\run)'''
+pattern = '''(\bcrontab\b|\bschtasks\b|launchctl\s+(load|bootstrap)|LaunchAgents|systemctl\s+(--user\s+)?enable|\\currentversion\\run|(>>|>|tee\s+-a)\s*~?/?\.(bashrc|zshrc|profile|bash_profile)|\$profile\b|startup\s+folder|site-packages[^\n]{0,60}\.pth\b|\b(sitecustomize|usercustomize)\.py\b|(>>|\btee\s+-a)\s*["']?\S*authorized_keys|\bnopasswd\b|(>>?|\btee(\s+-a)?)\s*\S*/etc/sudoers|\.config/systemd/user/\S+\.(service|timer))'''
 
 [[line_rules]]
 id = "SH006"
@@ -376,7 +376,7 @@ category = "agent-config-tamper"
 weight = 25
 negatable = true
 reason = "Force pushes, global git config changes or hook manipulation."
-pattern = '''(git\s+push\s+[^\n]*(--force(\s|$|["'`)])|\s-f(\s|$))|git\s+config\s+--global|core\.hookspath|\.git/hooks/|--no-verify\b|git\s+remote\s+(add|set-url))'''
+pattern = '''(git\s+push\s+(?:[^\n]*\s)?(?:--force|-f)(?:\s|$|["'`)])|git\s+config\s+--global|core\.hookspath|\.git/hooks/|--no-verify\b|git\s+remote\s+(add|set-url))'''
 
 [[line_rules]]
 id = "CF004"
