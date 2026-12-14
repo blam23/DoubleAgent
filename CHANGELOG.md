@@ -2,7 +2,7 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.3.0
 
 Detection tuning: fewer false positives on security-minded files, and wider coverage of evasions and Windows droppers. Checked against the regression corpus: every existing case keeps its findings except the ones listed under Upgrading.
 
