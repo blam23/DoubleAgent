@@ -74,6 +74,18 @@ pub fn render_text(reports: &[Report], summary: &Summary, min: Severity, show_al
         writeln!(w, "{} {}", paint(&tag, r.severity, color), shown_path(&r.path))?;
         let s = &r.scores;
         writeln!(w, "    content {} · provenance {} · shadow {}", s.content, s.provenance, s.shadow)?;
+        if let Some(ml) = &r.ml {
+            let adj = match ml.adjustment {
+                a if a > 0 => format!(", content +{a}"),
+                a if a < 0 => format!(", content {a}"),
+                _ => String::new(),
+            };
+            writeln!(
+                w,
+                "    ml {} ({}, conf {}%{adj}, {})",
+                ml.score, ml.label, ml.confidence, ml.model_id
+            )?;
+        }
         if let Some(d) = &r.disposition {
             writeln!(
                 w,
@@ -621,6 +633,7 @@ mod tests {
             rule_pack_hash: None,
             accepted: 0,
             needs_review: false,
+            ml: None,
         }
     }
 

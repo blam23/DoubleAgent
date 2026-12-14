@@ -10,7 +10,8 @@ mod widgets;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use doubleagent::config::{Config, GuiTheme};
-use doubleagent::engine::{Engine, RunOptions};
+use doubleagent::engine::{Engine, RunOptions, ScanProgress};
+use doubleagent::ml::MlEngine;
 use doubleagent::model::{Report, Severity};
 use doubleagent::scanner::Matcher;
 use doubleagent::startup;
@@ -20,7 +21,7 @@ use eframe::egui;
 use icon::Status;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -36,6 +37,7 @@ struct Args {
 }
 
 enum AppMessage {
+    Progress(ScanProgress),
     /// `alerts` counts reports that raised an OS notification in this pass.
     Update {
         reports: Vec<Report>,
@@ -72,6 +74,28 @@ struct TrayHandle {
     shown: Option<Status>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MlDownloadTier {
+    Tier1a,
+    Tier1b,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailTab {
+    Overview,
+    File,
+}
+
+pub(crate) struct FilePreview {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub lines: Vec<String>,
+    pub ml_heat: Vec<u32>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
 struct DoubleAgentApp {
     reports: Vec<Report>,
     /// The verdict shown in the detail pane, by path so it survives re-sorting and updates.
@@ -82,6 +106,10 @@ struct DoubleAgentApp {
     review_only: bool,
     tab: Tab,
     status: String,
+    /// True while an initial or on-demand scan pass is in flight.
+    scanning: bool,
+    /// Latest live scan progress (phase, done/total, current filename).
+    scan_progress: Option<ScanProgress>,
     paused: bool,
     /// False once the monitor thread has failed.
     monitor_alive: bool,
@@ -107,6 +135,21 @@ struct DoubleAgentApp {
     applied_theme: GuiTheme,
     /// Mica (Windows 11) or vibrancy (macOS) is behind the window, so it is painted translucent.
     backdrop: bool,
+    /// In-flight background ML model download/update result channel.
+    ml_download: Option<Receiver<Result<String, String>>>,
+    /// Cached install/up-to-date state for (Tier 1A, Tier 1B ONNX) so we don't hash on every frame.
+    ml_states: (doubleagent::ml::ModelState, doubleagent::ml::ModelState),
+    /// Active tab in the verdict detail pane (Overview vs full File view).
+    detail_tab: DetailTab,
+    /// Filter File view to only lines with rule hits or ML heat >= 20.
+    file_only_flagged: bool,
+    /// Cached full-file text and per-line ML heat for the selected verdict.
+    file_preview: Option<FilePreview>,
+    /// A preview being built off the UI thread: (path, sha256, result).
+    preview_pending: Option<(PathBuf, String, Receiver<FilePreview>)>,
+    /// ML engine for file previews, loaded once on a worker thread; cleared when settings
+    /// or models change.
+    preview_ml: Arc<Mutex<Option<Arc<MlEngine>>>>,
 }
 
 impl DoubleAgentApp {
@@ -123,12 +166,18 @@ impl DoubleAgentApp {
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.monitor.messages.try_recv() {
             match message {
+                AppMessage::Progress(progress) => {
+                    self.scanning = true;
+                    self.scan_progress = Some(progress);
+                }
                 AppMessage::Update {
                     reports,
                     label,
                     alerts,
                     notify_errors,
                 } => {
+                    self.scanning = false;
+                    self.scan_progress = None;
                     self.reports = reports;
                     self.status = format!("Monitoring · {label} · {} files", self.reports.len());
                     if let Some(error) = notify_errors.first() {
@@ -137,6 +186,8 @@ impl DoubleAgentApp {
                     self.unread |= alerts > 0;
                 }
                 AppMessage::Error(error) => {
+                    self.scanning = false;
+                    self.scan_progress = None;
                     self.monitor_alive = false;
                     self.status = format!("Monitor error: {error}");
                 }
@@ -146,6 +197,31 @@ impl DoubleAgentApp {
             match event {
                 TrayEvent::Open => self.show_window(ctx),
                 TrayEvent::Menu(id) => self.menu_action(&id, ctx),
+            }
+        }
+        if let Some(rx) = &self.ml_download {
+            if let Ok(result) = rx.try_recv() {
+                self.ml_download = None;
+                self.ml_states = (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state());
+                match result {
+                    Ok(msg) => {
+                        self.reset_previews();
+                        self.options_note = Some((true, msg.clone()));
+                        self.status = msg;
+                        if let Ok(roots) = roots(&self.cli_paths, &self.cfg) {
+                            if let Ok(monitor) = spawn_monitor(&self.cfg, &self.db_path, roots) {
+                                let _ = std::mem::replace(&mut self.monitor, monitor).commands.send(WatchCommand::Quit);
+                                self.paused = false;
+                                self.scanning = true;
+                                self.monitor_alive = true;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.options_note = Some((false, err.clone()));
+                        self.status = format!("ML download failed: {err}");
+                    }
+                }
             }
         }
         if self.visible && ctx.input(|input| input.viewport().focused == Some(true)) {
@@ -187,6 +263,10 @@ impl DoubleAgentApp {
 
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        if paused {
+            self.scanning = false;
+            self.scan_progress = None;
+        }
         let _ = self
             .monitor
             .commands
@@ -205,6 +285,13 @@ impl DoubleAgentApp {
 
     fn scan_now(&mut self) {
         self.paused = false;
+        self.scanning = true;
+        self.scan_progress = Some(ScanProgress {
+            phase: "walking",
+            done: 0,
+            total: 0,
+            current: None,
+        });
         let _ = self.monitor.commands.send(WatchCommand::ScanNow);
         self.status = "Scanning configured folders…".into();
         if let Some(tray) = &self.tray {
@@ -226,6 +313,99 @@ impl DoubleAgentApp {
         tray.shown = Some(status);
     }
 
+    /// Forget cached previews and the preview ML engine (settings or models changed).
+    fn reset_previews(&mut self) {
+        self.file_preview = None;
+        self.preview_pending = None;
+        *self.preview_ml.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Show the selected verdict's file, built on a worker thread: reading it and scoring
+    /// every line with the ML model can take a while, and the window must stay responsive.
+    pub(crate) fn ensure_file_preview(&mut self, report: &Report, ctx: &egui::Context) {
+        let wanted = |p: &Path, sha: &str| p == report.path && sha == report.sha256;
+        if let Some((path, sha, rx)) = &self.preview_pending {
+            if wanted(path, sha) {
+                if let Ok(preview) = rx.try_recv() {
+                    self.file_preview = Some(preview);
+                    self.preview_pending = None;
+                }
+                return;
+            }
+            self.preview_pending = None;
+        }
+        if self.file_preview.as_ref().is_some_and(|p| wanted(&p.path, &p.sha256)) {
+            return;
+        }
+        let message = |text: &str| FilePreview {
+            path: report.path.clone(),
+            sha256: report.sha256.clone(),
+            lines: Vec::new(),
+            ml_heat: Vec::new(),
+            truncated: false,
+            error: Some(text.to_owned()),
+        };
+        if report.context.archive.is_some() {
+            self.file_preview = Some(message(
+                "This file is inside an archive; full-file preview is available for files on disk.",
+            ));
+            return;
+        }
+        self.file_preview = Some(message("Loading file…"));
+
+        let (tx, rx) = mpsc::channel();
+        self.preview_pending = Some((report.path.clone(), report.sha256.clone(), rx));
+        let report = report.clone();
+        let cfg = self.cfg.clone();
+        let ml_cache = Arc::clone(&self.preview_ml);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(build_preview(&report, &cfg, &ml_cache));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_ml_download(&mut self, tier: MlDownloadTier, ctx: egui::Context) {
+        if self.ml_download.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.ml_download = Some(rx);
+        self.options_note = Some((true, "Downloading & verifying ML model(s) from Hugging Face…".into()));
+        thread::spawn(move || {
+            let res: Result<String> = (|| match tier {
+                MlDownloadTier::Tier1a => {
+                    let (path, model, downloaded) = doubleagent::ml::download_default_model(None, true)?;
+                    Ok(format!(
+                        "Tier 1A {} ({}) ready at {}",
+                        if downloaded { "updated" } else { "verified" },
+                        model.model_id,
+                        path.display()
+                    ))
+                }
+                MlDownloadTier::Tier1b => {
+                    let (mp, _, downloaded) = doubleagent::ml::download_onnx_model(None, true)?;
+                    Ok(format!(
+                        "Tier 1B ONNX model {} at {}",
+                        if downloaded { "updated" } else { "verified" },
+                        mp.display()
+                    ))
+                }
+                MlDownloadTier::All => {
+                    let (_, m1, _) = doubleagent::ml::download_default_model(None, true)?;
+                    let (mp, _, _) = doubleagent::ml::download_onnx_model(None, true)?;
+                    Ok(format!(
+                        "Tier 1A ({}) and Tier 1B ONNX ({}) downloaded & verified",
+                        m1.model_id,
+                        mp.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                }
+            })();
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+    }
+
     /// Write the config, apply the startup setting and restart the monitor with it.
     fn save_options(&mut self) -> Result<()> {
         let cfg = self.draft.to_config();
@@ -240,7 +420,9 @@ impl DoubleAgentApp {
         let monitor = spawn_monitor(&cfg, &self.db_path, roots)?;
         let _ = std::mem::replace(&mut self.monitor, monitor).commands.send(WatchCommand::Quit);
         self.cfg = cfg;
+        self.reset_previews();
         self.paused = false;
+        self.scanning = true;
         self.monitor_alive = true;
         self.status = "Settings saved · monitor restarted".into();
         if let Some(tray) = &self.tray {
@@ -360,6 +542,71 @@ fn roots(paths: &[PathBuf], cfg: &Config) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// Read a verdict's file for the File view and score its lines. Runs on a worker thread.
+fn build_preview(report: &Report, cfg: &Config, ml_cache: &Mutex<Option<Arc<MlEngine>>>) -> FilePreview {
+    const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
+    const MAX_PREVIEW_LINES: usize = 1500;
+    let mut preview = FilePreview {
+        path: report.path.clone(),
+        sha256: report.sha256.clone(),
+        lines: Vec::new(),
+        ml_heat: Vec::new(),
+        truncated: false,
+        error: None,
+    };
+    // Read the way a scan does: bounded, and with the same rule for links, whose target may
+    // be any file on this machine and is shown only when it is known to be an instruction file.
+    let scan = doubleagent::config::ScanConfig {
+        max_file_size: MAX_PREVIEW_BYTES,
+        ..cfg.scan.clone()
+    };
+    let fd = match doubleagent::scanner::read_candidate(&report.path, &scan) {
+        Ok(doubleagent::scanner::ReadOutcome::Read(fd)) => fd,
+        Ok(doubleagent::scanner::ReadOutcome::Skip(reason)) => {
+            preview.error = Some(format!("Could not read file from disk: {reason}"));
+            return preview;
+        }
+        Err(e) => {
+            preview.error = Some(format!("Could not read file from disk: {e:#}"));
+            return preview;
+        }
+    };
+    if !fd.quotable {
+        preview.error =
+            Some("This file is reached through a link to a file not known to be an instruction file, so its lines are not shown.".into());
+        return preview;
+    }
+    let norm = fd.text.replace("\r\n", "\n").replace('\r', "\n");
+    let all_lines: Vec<&str> = norm.split('\n').collect();
+    preview.truncated = fd.truncated || all_lines.len() > MAX_PREVIEW_LINES;
+    preview.lines = all_lines
+        .iter()
+        .take(MAX_PREVIEW_LINES)
+        .map(|l| doubleagent::text::one_line(l))
+        .collect();
+
+    if let Some(ml) = &report.ml {
+        let engine = {
+            let mut cached = ml_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cached.is_none() {
+                *cached = MlEngine::new(&cfg.ml, &cfg.policy.thresholds).ok().map(Arc::new);
+            }
+            cached.clone()
+        };
+        let mut heat = engine.map(|e| e.score_lines(&norm, MAX_PREVIEW_LINES)).unwrap_or_default();
+        if heat.len() < preview.lines.len() && !ml.line_heat.is_empty() {
+            heat.resize(preview.lines.len(), 0);
+        }
+        for row in &ml.line_heat {
+            if row.line > 0 && row.line <= heat.len() {
+                heat[row.line - 1] = row.score;
+            }
+        }
+        preview.ml_heat = heat;
+    }
+    preview
+}
+
 fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Monitor> {
     let (message_tx, messages) = mpsc::channel();
     let (commands, command_rx) = mpsc::channel();
@@ -369,6 +616,7 @@ fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Mo
         let result = (|| -> Result<()> {
             let store = Store::open(&db_path)?;
             let matcher = Matcher::new(&cfg.scan)?;
+            let progress_tx = message_tx.clone();
             let engine = Engine::new(
                 &cfg,
                 &store,
@@ -378,7 +626,10 @@ fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Mo
                     skip_unchanged: true,
                 },
             )?
-            .with_repo_baselines();
+            .with_repo_baselines()
+            .with_progress(move |p| {
+                let _ = progress_tx.send(AppMessage::Progress(p));
+            });
             watch::run_controlled(&engine, &roots, command_rx, |outcome, label| {
                 let reports = store.latest_reports(Severity::Info).unwrap_or_else(|_| outcome.reports.clone());
                 let actions = || outcome.reports.iter().flat_map(|r| &r.actions);
@@ -468,6 +719,8 @@ fn main() -> Result<()> {
                 review_only: false,
                 tab: Tab::Verdicts,
                 status,
+                scanning: true,
+                scan_progress: None,
                 paused: false,
                 monitor_alive: true,
                 unread: false,
@@ -488,6 +741,13 @@ fn main() -> Result<()> {
                 quarantine_note: None,
                 applied_theme: theme_choice,
                 backdrop,
+                ml_download: None,
+                ml_states: (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state()),
+                detail_tab: DetailTab::Overview,
+                file_only_flagged: false,
+                file_preview: None,
+                preview_pending: None,
+                preview_ml: Arc::new(Mutex::new(None)),
             });
             app.refresh_quarantine();
             Ok(app)

@@ -14,6 +14,7 @@ pub struct Config {
     pub analyzer: AnalyzerConfig,
     pub provenance: ProvenanceConfig,
     pub scoring: ScoringConfig,
+    pub ml: MlConfig,
     pub policy: PolicyConfig,
     pub watch: WatchConfig,
     pub output: OutputConfig,
@@ -548,6 +549,61 @@ impl Default for CombineConfig {
             amplify_min_content: 20,
             amplify_pct: 25,
             amplify_cap: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MlMode {
+    Off,
+    Linear,
+    Onnx,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MlConfig {
+    /// Run the local ML classifier alongside deterministic static rules.
+    pub enabled: bool,
+    /// Classifier backend: "linear" (Tier 1A), "onnx" (Tier 1B, requires `ml-onnx`),
+    /// "hybrid" (Tier 1A fast path escalating to Tier 1B), or "off".
+    pub mode: MlMode,
+    /// Minimum ML threat score (0-100) to emit an `ML001` recall-boost finding.
+    pub boost_threshold: u32,
+    /// Maximum ML threat score (0-100) to allow bounded FP dampening on soft prose findings.
+    pub dampen_threshold: u32,
+    /// Minimum ML confidence (0-100) required before ML boosts or dampens a score.
+    pub min_confidence: u32,
+    /// Maximum content score weight an `ML001` finding can contribute on its own.
+    pub max_boost: u32,
+    /// Maximum content score reduction ML can apply to non-critical soft-prose findings.
+    pub max_dampen: u32,
+    /// Optional path to a custom `.bin.gz` Tier 1A model (empty = bundled or downloaded default).
+    pub model_path: String,
+    /// Optional path to a custom `.onnx` Tier 1B model (empty = bundled or downloaded default).
+    pub onnx_model_path: String,
+    /// Optional path to a custom `tokenizer.json` for Tier 1B (empty = default alongside ONNX model).
+    pub onnx_tokenizer_path: String,
+    /// In `hybrid` mode, escalate from Tier 1A to Tier 1B when Tier 1A score is at least this value.
+    pub hybrid_escalate_score: u32,
+}
+
+impl Default for MlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: MlMode::Linear,
+            boost_threshold: 70,
+            dampen_threshold: 15,
+            min_confidence: 40,
+            max_boost: 65,
+            max_dampen: 25,
+            model_path: String::new(),
+            onnx_model_path: String::new(),
+            onnx_tokenizer_path: String::new(),
+            hybrid_escalate_score: 20,
         }
     }
 }
@@ -1108,6 +1164,10 @@ pub fn default_config_path() -> PathBuf {
 
 pub fn default_db_path() -> PathBuf {
     app_dir().join("state.db")
+}
+
+pub fn default_models_dir() -> PathBuf {
+    app_dir().join("models")
 }
 
 impl Config {

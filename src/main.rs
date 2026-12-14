@@ -3,7 +3,8 @@
 use anyhow::{bail, Context as _, Result};
 use clap::{Parser, Subcommand};
 use doubleagent::{
-    analyzer, atlas, baseline, config, engine, gitdiff, inspect, model, output, policy, scanner, score, service, store, text, tui, watch,
+    analyzer, atlas, baseline, config, engine, gitdiff, inspect, ml, model, output, policy, scanner, score, service, store, text, tui,
+    watch,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,9 @@ enum Cmd {
         /// committed scripts as reviewed. For CI on your own code, never for fresh clones.
         #[arg(long)]
         trust_repos: bool,
+        /// Disable the local ML classifier for this scan.
+        #[arg(long)]
+        no_ml: bool,
     },
     /// Explain how one file's score was reached: findings, arithmetic, advice.
     Explain {
@@ -78,6 +82,9 @@ enum Cmd {
         /// Also print the matched text. It comes from the scanned file and is untrusted.
         #[arg(long)]
         show_excerpts: bool,
+        /// Disable the local ML classifier for this explanation.
+        #[arg(long)]
+        no_ml: bool,
     },
     /// Accept a repository's current findings (.doubleagent-baseline.json at its root).
     Baseline {
@@ -109,6 +116,11 @@ enum Cmd {
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
+    },
+    /// Inspect local ML classifier status and model metadata.
+    Ml {
+        #[command(subcommand)]
+        cmd: MlCmd,
     },
     /// Show the latest stored verdicts without rescanning.
     Report {
@@ -279,6 +291,29 @@ enum GitHookCmd {
 enum ServiceCmd {
     /// Write the current platform's service/task files into a directory.
     Files { directory: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum MlCmd {
+    /// Show active ML model status, SHA-256, feature count and fusion settings.
+    Status,
+    /// Download and SHA-256-verify ML models from Hugging Face.
+    Download {
+        /// Which tier to download: "1a" (default, 294 KB linear), "1b" (22 MB INT8 ONNX), or "all".
+        #[arg(long, default_value = "1a")]
+        tier: String,
+        /// Re-download even if a verified copy is already installed.
+        #[arg(long)]
+        force: bool,
+        /// Write the model to a custom path (tier 1a) or directory (tier 1b and all).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+    /// Verify the installed (or given) ML model file and check its SHA-256.
+    Verify {
+        /// Optional path to a `.bin.gz` model file (default: active model).
+        file: Option<PathBuf>,
+    },
 }
 
 // Returning instead of calling process::exit lets destructors and atexit handlers run
@@ -723,7 +758,7 @@ fn run() -> Result<i32> {
             cmd: ConfigCmd::Init { .. }
         }
     );
-    let (cfg, cfg_path) = if is_init {
+    let (mut cfg, cfg_path) = if is_init {
         (Config::default(), cli.config.clone().unwrap_or_else(config::default_config_path))
     } else if matches!(&cli.cmd, Cmd::Rules { .. }) {
         // `rules` loads user rules itself, so `rules validate` can report a broken file.
@@ -765,6 +800,116 @@ fn run() -> Result<i32> {
         }
     }
 
+    if let Cmd::Ml { cmd } = &cli.cmd {
+        match cmd {
+            MlCmd::Status => {
+                let engine = ml::MlEngine::new(&cfg.ml, &cfg.policy.thresholds)?;
+                let status = if !cfg.ml.enabled || cfg.ml.mode == config::MlMode::Off {
+                    "disabled"
+                } else if engine.is_enabled() {
+                    "loaded"
+                } else {
+                    "not downloaded (run `doubleagent ml download`)"
+                };
+                println!("status:           {status}");
+                println!("mode:             {:?}", cfg.ml.mode);
+                println!("tier1a_model:     {}", engine.model_id().unwrap_or("none"));
+                println!("tier1a_sha256:    {}", engine.model_sha256().unwrap_or("none"));
+                println!("tier1a_features:  {}", engine.feature_count());
+                if let Some(p) = engine.source_path() {
+                    println!("tier1a_path:      {}", p.display());
+                } else {
+                    println!("models_dir:       {}", config::default_models_dir().display());
+                }
+                println!("tier1b_compiled:  {}", ml::ONNX_COMPILED);
+                if engine.has_onnx() {
+                    println!("tier1b_model:     {}", engine.onnx_model_id().unwrap_or("none"));
+                    println!("tier1b_sha256:    {}", engine.onnx_model_sha256().unwrap_or("none"));
+                    if let Some(p) = engine.onnx_source_path() {
+                        println!("tier1b_path:      {}", p.display());
+                    }
+                }
+                println!("boost_threshold:  {}", cfg.ml.boost_threshold);
+                println!("dampen_threshold: {}", cfg.ml.dampen_threshold);
+                println!("min_confidence:   {}", cfg.ml.min_confidence);
+                println!("max_boost:        {}", cfg.ml.max_boost);
+                println!("max_dampen:       {}", cfg.ml.max_dampen);
+            }
+            MlCmd::Download { tier, force, output } => match tier.trim().to_ascii_lowercase().as_str() {
+                "1a" | "linear" => {
+                    let (path, model, downloaded) = ml::download_default_model(output.as_deref(), *force)?;
+                    if downloaded {
+                        println!(
+                            "Downloaded {} ({} features, sha256 {}) to {}",
+                            model.model_id,
+                            model.feature_count(),
+                            model.sha256,
+                            path.display()
+                        );
+                    } else {
+                        println!("Already installed and verified: {} ({})", path.display(), model.model_id);
+                    }
+                }
+                "1b" | "onnx" => {
+                    let (mp, tp, downloaded) = ml::download_onnx_model(output.as_deref(), *force)?;
+                    if downloaded {
+                        println!(
+                            "Downloaded Tier 1B ONNX model to {} and tokenizer to {}",
+                            mp.display(),
+                            tp.display()
+                        );
+                    } else {
+                        println!("Already installed and verified: {} and {}", mp.display(), tp.display());
+                    }
+                }
+                "all" | "hybrid" => {
+                    let linear_dest = output.as_deref().map(|d| d.join(ml::DEFAULT_MODEL_FILE));
+                    let (path, _, downloaded) = ml::download_default_model(linear_dest.as_deref(), *force)?;
+                    println!(
+                        "Tier 1A: {} ({})",
+                        if downloaded { "downloaded" } else { "verified" },
+                        path.display()
+                    );
+                    let (mp, tp, downloaded) = ml::download_onnx_model(output.as_deref(), *force)?;
+                    println!(
+                        "Tier 1B: {} ({}, {})",
+                        if downloaded { "downloaded" } else { "verified" },
+                        mp.display(),
+                        tp.display()
+                    );
+                }
+                other => bail!("unknown tier '{other}' (expected 1a, 1b, or all)"),
+            },
+            MlCmd::Verify { file } => {
+                let path = match file {
+                    Some(p) => p.clone(),
+                    None => {
+                        let engine = ml::MlEngine::new(&cfg.ml, &cfg.policy.thresholds)?;
+                        engine
+                            .source_path()
+                            .map(Path::to_path_buf)
+                            .context("no ML model installed (run `doubleagent ml download`)")?
+                    }
+                };
+                let model = ml::linear::LinearModel::from_file(&path)?;
+                let official = model.sha256.eq_ignore_ascii_case(ml::DEFAULT_MODEL_SHA256);
+                println!("path:     {}", path.display());
+                println!("model_id: {}", model.model_id);
+                println!("features: {}", model.feature_count());
+                println!("sha256:   {}", model.sha256);
+                println!(
+                    "official: {}",
+                    if official {
+                        "yes (matches pinned release hash)"
+                    } else {
+                        "no (custom model)"
+                    }
+                );
+            }
+        }
+        return Ok(0);
+    }
+
     let store = Store::open(&db_path)?;
     let matcher = Matcher::new(&cfg.scan)?;
 
@@ -782,7 +927,11 @@ fn run() -> Result<i32> {
             diff,
             no_baseline,
             trust_repos,
+            no_ml,
         } => {
+            if no_ml {
+                cfg.ml.enabled = false;
+            }
             let mut baselines = Vec::new();
             // Without --diff, each file's repository's committed baseline (looked up per file,
             // so nested repositories under a scan root count too).
@@ -863,7 +1012,14 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Explain { file, show_excerpts } => {
+        Cmd::Explain {
+            file,
+            show_excerpts,
+            no_ml,
+        } => {
+            if no_ml {
+                cfg.ml.enabled = false;
+            }
             let p = absolute(&file);
             if !p.is_file() {
                 bail!("{} is not a file", p.display());
@@ -1141,6 +1297,6 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Config { .. } | Cmd::Rules { .. } => unreachable!(),
+        Cmd::Config { .. } | Cmd::Rules { .. } | Cmd::Ml { .. } => unreachable!(),
     }
 }

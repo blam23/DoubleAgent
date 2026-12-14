@@ -8,6 +8,9 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_doubleagent");
 
+/// Tests never pick up an ML model the user downloaded.
+const NO_ML: &str = "[ml]\nenabled = false\n";
+
 fn write(p: &Path, s: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, s).unwrap();
@@ -40,7 +43,7 @@ fn fixture(root: &Path) {
 fn pin(db: &Path, file: &Path) {
     let config = db.with_file_name("test-config.toml");
     if !config.exists() {
-        std::fs::write(&config, "").unwrap();
+        std::fs::write(&config, NO_ML).unwrap();
     }
     let st = Command::new(BIN)
         .arg("--config")
@@ -62,7 +65,7 @@ fn scan(root: &Path, db: &Path, extra: &[&str]) -> (i32, Value) {
 /// real config (quarantine_at, ...) can't leak in.
 fn scan_with(root: &Path, db: &Path, extra: &[&str], config_text: &str) -> (i32, Value) {
     let config = db.with_file_name("test-config.toml");
-    std::fs::write(&config, config_text).unwrap();
+    std::fs::write(&config, format!("{config_text}\n{NO_ML}")).unwrap();
     let out = Command::new(BIN)
         .arg("--config")
         .arg(&config)
@@ -543,11 +546,14 @@ fn lowering_quarantine_at_catches_files_that_were_already_scanned() {
             .unwrap()
     };
     let off = tmp.path().join("off.toml");
-    std::fs::write(&off, "").unwrap();
+    std::fs::write(&off, NO_ML).unwrap();
     let on = tmp.path().join("on.toml");
     std::fs::write(
         &on,
-        format!("[policy]\nquarantine_at = \"high\"\nquarantine_dir = {:?}\n", tmp.path().join("q")),
+        format!(
+            "[policy]\nquarantine_at = \"high\"\nquarantine_dir = {:?}\n{NO_ML}",
+            tmp.path().join("q")
+        ),
     )
     .unwrap();
 
@@ -588,7 +594,7 @@ fn user_rules_from_rule_dirs() {
     assert!(v.get("rule_pack").is_none());
 
     let config = db.with_file_name("test-config.toml");
-    std::fs::write(&config, with_rules).unwrap();
+    std::fs::write(&config, format!("{with_rules}\n{NO_ML}")).unwrap();
     let rules = |args: &[&str]| {
         let out = Command::new(BIN)
             .arg("--config")

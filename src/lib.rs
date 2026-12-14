@@ -12,6 +12,7 @@ pub mod gitdiff;
 pub mod hmac;
 pub mod imports;
 pub mod inspect;
+pub mod ml;
 pub mod model;
 pub mod output;
 pub mod policy;

@@ -6,17 +6,30 @@ use globset::GlobSet;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::analyzer::{Analyzer, StaticResult};
 use crate::baseline::Baseline;
 use crate::config::Config;
 use crate::enrich::{Enricher, RepoTrust};
 use crate::imports::{effective_sha256, Target};
-use crate::model::{Context, Finding, Report, Scores, Severity};
+use crate::ml::MlEngine;
+use crate::model::{Context, Finding, MlAssessment, Report, Scores, Severity};
 use crate::scanner::{self, glob_set, slash_path, FileData, Matcher, ReadOutcome, Skipped};
 use crate::score::{self, Facts, ParentInfo, RuleSet, Subject};
 use crate::store::{self, AllowRule, Store};
 use crate::{output, policy};
+
+#[derive(Debug, Clone)]
+pub struct ScanProgress {
+    /// Current phase: "walking", "analyzing", or "scoring".
+    pub phase: &'static str,
+    pub done: usize,
+    pub total: usize,
+    /// Short name of the most recently processed file, if any.
+    pub current: Option<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
@@ -123,6 +136,7 @@ fn analyze_with(analyzer: &Analyzer, scan: &crate::config::ScanConfig, fd: &File
 struct Analyzed {
     fd: FileData,
     stat: StaticResult,
+    ml: Option<MlAssessment>,
     ctx: Context,
     targets: Vec<Target>,
     /// `fd.sha256` combined with the targets' hashes (see `imports::effective_sha256`).
@@ -164,11 +178,12 @@ fn not_agent_file(fd: &FileData) -> bool {
 }
 
 impl Analyzed {
-    fn new(fd: FileData, stat: StaticResult, ctx: Context, targets: Vec<Target>) -> Analyzed {
+    fn new(fd: FileData, stat: StaticResult, ml: Option<MlAssessment>, ctx: Context, targets: Vec<Target>) -> Analyzed {
         let effective = effective_of(&fd, &targets);
         Analyzed {
             fd,
             stat,
+            ml,
             ctx,
             targets,
             effective,
@@ -236,17 +251,36 @@ impl Allow {
 
 /// Severity thresholds are left out: changing those is the user's own decision, so it takes
 /// effect at once.
-fn ruleset(cfg: &Config) -> String {
-    let settings = [serde_json::to_string(&cfg.analyzer), serde_json::to_string(&cfg.scoring)].map(Result::unwrap_or_default);
+fn ruleset(cfg: &Config, ml: &MlEngine) -> String {
+    let settings = [
+        serde_json::to_string(&cfg.analyzer),
+        serde_json::to_string(&cfg.scoring),
+        serde_json::to_string(&cfg.ml),
+    ]
+    .map(Result::unwrap_or_default);
+    let ml_fp = ml.fingerprint();
     let parts = [
         env!("CARGO_PKG_VERSION"),
         env!("ANALYZER_FINGERPRINT"),
         &settings[0],
         &settings[1],
+        &settings[2],
+        &ml_fp,
         &cfg.scan.max_file_size.to_string(),
         &cfg.analyzer.user_rules.hash().unwrap_or_default(),
     ];
     hex::encode(Sha256::digest(parts.join("\n")))[..16].to_string()
+}
+
+fn quoted_ml_if(quotable: bool, mut ml: Option<MlAssessment>) -> Option<MlAssessment> {
+    if !quotable {
+        if let Some(m) = &mut ml {
+            for row in &mut m.line_heat {
+                row.text.clear();
+            }
+        }
+    }
+    ml
 }
 
 /// Findings as reports carry them. For a file whose lines may not be quoted (a symlink to a
@@ -348,6 +382,7 @@ pub struct Engine<'a> {
     pub store: &'a Store,
     pub matcher: &'a Matcher,
     analyzer: Analyzer,
+    ml: MlEngine,
     rules: RuleSet,
     pub opts: RunOptions,
     /// (repository root, baseline): accepted findings are left out before scoring.
@@ -363,24 +398,42 @@ pub struct Engine<'a> {
     record: bool,
     /// Append to `output.jsonl_path` and post to `output.webhook_url`.
     outputs: bool,
+    /// Optional live progress callback for interactive UIs.
+    progress: Option<Arc<dyn Fn(ScanProgress) + Send + Sync>>,
 }
 
 impl<'a> Engine<'a> {
     pub fn new(cfg: &'a Config, store: &'a Store, matcher: &'a Matcher, opts: RunOptions) -> Result<Self> {
+        let ml = MlEngine::new(&cfg.ml, &cfg.policy.thresholds)?;
+        let ruleset = ruleset(cfg, &ml);
         Ok(Self {
             cfg,
             store,
             matcher,
             analyzer: Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds),
+            ml,
             rules: RuleSet::new(&cfg.scoring)?,
             opts,
             baselines: Vec::new(),
             repo_baselines: None,
-            ruleset: ruleset(cfg),
+            ruleset,
             trust_all: false,
             record: true,
             outputs: true,
+            progress: None,
         })
+    }
+
+    /// Receive live scan progress updates (walking / analyzing / scoring).
+    pub fn with_progress(mut self, f: impl Fn(ScanProgress) + Send + Sync + 'static) -> Self {
+        self.progress = Some(Arc::new(f));
+        self
+    }
+
+    pub(crate) fn report_progress(&self, p: ScanProgress) {
+        if let Some(cb) = &self.progress {
+            cb(p);
+        }
     }
 
     /// Leave out findings these baselines accept, before scoring, actions and recording.
@@ -443,7 +496,8 @@ impl<'a> Engine<'a> {
     }
 
     /// Drop findings a baseline accepts and score the rest. Returns how many were dropped.
-    fn accept(&self, trust: &RepoTrust, path: &Path, stat: &mut StaticResult) -> usize {
+    /// The ML fusion in `ml` is applied again to what is left, as the score is worked out afresh.
+    fn accept(&self, trust: &RepoTrust, path: &Path, stat: &mut StaticResult, ml: Option<&mut MlAssessment>) -> usize {
         if stat.findings.is_empty() {
             return 0;
         }
@@ -454,6 +508,9 @@ impl<'a> Engine<'a> {
             .sum();
         if removed > 0 {
             stat.score = crate::analyzer::score_for(path, &stat.findings);
+            if let Some(ml) = ml {
+                self.ml.refuse(path, ml, stat);
+            }
         }
         removed
     }
@@ -588,7 +645,7 @@ impl<'a> Engine<'a> {
         };
         let ctx = enricher.enrich(&fd);
         let (mut st, targets) = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
-        self.accept(&allow.trust, path, &mut st);
+        self.accept(&allow.trust, path, &mut st, None);
         let effective = effective_of(&fd, &targets);
         let trusted = (ctx.git_tracked == Some(true) && ctx.git_dirty != Some(true))
             || allow.pin(path).map(|r| r.sha256.as_deref() == Some(&effective)).unwrap_or(false);
@@ -624,7 +681,10 @@ impl<'a> Engine<'a> {
 
         let ctx = enricher.enrich(&fd);
         let (mut stat, targets) = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
-        let accepted = self.accept(&allow.trust, path, &mut stat);
+        let mut ml = self
+            .ml
+            .assess(path, &fd.text, &mut stat, self.analyzer.rule_enabled_at(path, "ML001"));
+        let accepted = self.accept(&allow.trust, path, &mut stat, ml.as_mut());
         let effective = effective_of(&fd, &targets);
         let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(enricher, allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
@@ -658,6 +718,7 @@ impl<'a> Engine<'a> {
             changed_entries: &h.changed_entries,
             author_changed: h.author_changed,
             truncated: fd.truncated,
+            ml: ml.as_ref(),
         }));
         let final_score = self.rules.combine(stat.score, prov.score, shadow.score);
         let severity = Severity::from_score(final_score, &self.cfg.policy.thresholds);
@@ -686,6 +747,7 @@ impl<'a> Engine<'a> {
             rule_pack_hash: self.analyzer.rule_pack_hash().map(str::to_owned),
             accepted,
             needs_review: false,
+            ml: quoted_ml_if(fd.quotable, ml),
         }))
     }
 
@@ -738,6 +800,13 @@ impl<'a> Engine<'a> {
         }
 
         // 1. Read, analyze and enrich in parallel.
+        let total = todo.len();
+        self.report_progress(ScanProgress {
+            phase: "analyzing",
+            done: 0,
+            total,
+            current: None,
+        });
         enricher.prefetch(&todo);
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         let chunk = todo.len().div_ceil(workers).max(1);
@@ -745,12 +814,16 @@ impl<'a> Engine<'a> {
         let mut not_agent: Vec<FileData> = Vec::new();
         let scan_cfg = &self.cfg.scan;
         let analyzer = &self.analyzer;
+        let ml_engine = &self.ml;
         let matcher = self.matcher;
+        let done_count = AtomicUsize::new(0);
+        let progress_cb = self.progress.as_ref();
         std::thread::scope(|s| {
             let handles: Vec<_> = todo
                 .chunks(chunk)
                 .map(|ch| {
                     let enricher = &enricher;
+                    let done_ref = &done_count;
                     let handle = s.spawn(move || {
                         // Each regex keeps the search caches of every thread that used it until the
                         // regex is dropped. A clone per worker frees them with the worker, instead of
@@ -766,8 +839,14 @@ impl<'a> Engine<'a> {
                                         a.extend(contents.files.iter().filter(|fd| !not_agent_file(fd)).map(|fd| {
                                             let ctx = enricher.enrich_archived(fd, p);
                                             let extra = contents.companions(fd, p, analyzer);
-                                            let stat = analyze_with(analyzer, scan_cfg, fd, extra);
-                                            Analyzed::new(fd.clone(), stat, ctx, vec![])
+                                            let mut stat = analyze_with(analyzer, scan_cfg, fd, extra);
+                                            let ml = ml_engine.assess(
+                                                &fd.path,
+                                                &fd.text,
+                                                &mut stat,
+                                                analyzer.rule_enabled_at(&fd.path, "ML001"),
+                                            );
+                                            Analyzed::new(fd.clone(), stat, ml, ctx, vec![])
                                         }));
                                         // Locked or damaged entries hide what they hold: say so.
                                         sk.extend(contents.unread.into_iter().map(|(name, reason)| Skipped {
@@ -780,21 +859,32 @@ impl<'a> Engine<'a> {
                                         reason: format!("{e:#}"),
                                     }),
                                 }
-                                continue;
-                            }
-                            match read_for_analysis(p, scan_cfg) {
-                                // Checked before enrichment, so a dropped file costs no git calls.
-                                Ok(ReadOutcome::Read(fd)) if not_agent_file(&fd) => na.push(fd),
-                                Ok(ReadOutcome::Read(fd)) => {
-                                    let ctx = enricher.enrich(&fd);
-                                    let (stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
-                                    a.push(Analyzed::new(fd, stat, ctx, targets));
+                            } else {
+                                match read_for_analysis(p, scan_cfg) {
+                                    // Checked before enrichment, so a dropped file costs no git calls.
+                                    Ok(ReadOutcome::Read(fd)) if not_agent_file(&fd) => na.push(fd),
+                                    Ok(ReadOutcome::Read(fd)) => {
+                                        let ctx = enricher.enrich(&fd);
+                                        let (mut stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
+                                        let ml =
+                                            ml_engine.assess(&fd.path, &fd.text, &mut stat, analyzer.rule_enabled_at(&fd.path, "ML001"));
+                                        a.push(Analyzed::new(fd, stat, ml, ctx, targets));
+                                    }
+                                    Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
+                                    Err(e) => sk.push(Skipped {
+                                        path: p.clone(),
+                                        reason: e.to_string(),
+                                    }),
                                 }
-                                Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
-                                Err(e) => sk.push(Skipped {
-                                    path: p.clone(),
-                                    reason: e.to_string(),
-                                }),
+                            }
+                            let done = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(cb) = progress_cb {
+                                cb(ScanProgress {
+                                    phase: "analyzing",
+                                    done,
+                                    total,
+                                    current: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                                });
                             }
                         }
                         (a, sk, na)
@@ -828,7 +918,7 @@ impl<'a> Engine<'a> {
         }
         // Accepted findings go before anything is scored, acted on or recorded.
         for a in &mut analyzed {
-            a.accepted = self.accept(&allow.trust, &a.fd.path, &mut a.stat);
+            a.accepted = self.accept(&allow.trust, &a.fd.path, &mut a.stat, a.ml.as_mut());
             out.accepted += a.accepted;
         }
 
@@ -864,6 +954,14 @@ impl<'a> Engine<'a> {
         }
 
         // 3. Per-file provenance and shadow scoring.
+        if !analyzed.is_empty() {
+            self.report_progress(ScanProgress {
+                phase: "scoring",
+                done: analyzed.len(),
+                total: analyzed.len(),
+                current: None,
+            });
+        }
         struct Pre {
             prov: score::Scored,
             shadow: score::Scored,
@@ -915,6 +1013,7 @@ impl<'a> Engine<'a> {
                 changed_entries: &h.changed_entries,
                 author_changed: h.author_changed,
                 truncated: a.fd.truncated,
+                ml: a.ml.as_ref(),
             }));
             pre.push(Pre {
                 prov,
@@ -978,6 +1077,7 @@ impl<'a> Engine<'a> {
                 rule_pack_hash: self.analyzer.rule_pack_hash().map(str::to_owned),
                 accepted: a.accepted,
                 needs_review,
+                ml: quoted_ml_if(a.fd.quotable, a.ml),
             };
             if self.opts.apply_actions {
                 // Notifications and hooks fire once per new/changed content; quarantine applies whenever due.
@@ -1078,6 +1178,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut cfg = Config::default();
         cfg.provenance.use_git = false;
+        // A model the user downloaded must not change results.
+        cfg.ml.enabled = false;
         let store = Store::open(&tmp.path().join("state.db")).unwrap();
         Fixture { tmp, root, cfg, store }
     }

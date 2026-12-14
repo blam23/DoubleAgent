@@ -6,13 +6,14 @@ use super::options::Draft;
 use super::theme::{Icon, Palette};
 use super::widgets::{self, accent_button, badge, button, button_enabled, caption, card, group_header, icon_text, nav_item, semibold};
 use super::widgets::{settings_card, settings_card_with_body, subtitle, title, toggle};
-use super::{DoubleAgentApp, Tab};
+use super::{DetailTab, DoubleAgentApp, FilePreview, MlDownloadTier, Tab};
 use anyhow::{Context as _, Result};
-use doubleagent::config::{Config, GuiTheme};
-use doubleagent::model::{Report, Severity};
+use doubleagent::config::{Config, GuiTheme, MlMode};
+use doubleagent::model::{Finding, MlAssessment, Report, Severity};
 use doubleagent::startup;
 use doubleagent::store::{QuarantineRow, Store};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Pane width when expanded; below `COMPACT_BELOW` window width it shows icons only.
@@ -186,6 +187,9 @@ fn findings_view(ui: &mut Ui, report: &Report) {
         });
         ui.add_space(4.0);
     }
+    if let Some(ml) = &report.ml {
+        ml_heatmap_view(ui, ml);
+    }
     let notes: Vec<&String> = report.provenance_reasons.iter().chain(report.shadow_reasons.iter()).collect();
     if !notes.is_empty() {
         group_header(ui, "Provenance & shadowing");
@@ -199,6 +203,398 @@ fn findings_view(ui: &mut Ui, report: &Report) {
             }
         });
     }
+}
+
+fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Fluent-style thin progress bar: determinate when `fraction` is `Some(0.0..=1.0)`,
+/// or animated indeterminate when `None`.
+fn scan_progress_bar(ui: &mut Ui, p: &Palette, fraction: Option<f32>) {
+    let width = ui.available_width().max(40.0);
+    let height = 4.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let track = with_alpha(p.text_tertiary, if p.dark { 60 } else { 45 });
+    let painter = ui.painter();
+    painter.rect_filled(rect, height / 2.0, track);
+
+    if let Some(frac) = fraction {
+        let clamped = frac.clamp(0.0, 1.0);
+        if clamped > 0.0 {
+            let seg = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + width * clamped, rect.bottom()));
+            painter.rect_filled(seg, height / 2.0, p.accent);
+        }
+    } else {
+        let t = ui.ctx().input(|i| i.time);
+        let cycle = (t * 0.85).fract() as f32;
+        let seg_w = width * 0.34;
+        let travel = width + seg_w;
+        let left = (rect.left() - seg_w + cycle * travel).clamp(rect.left(), rect.right());
+        let right = (rect.left() + cycle * travel).clamp(rect.left(), rect.right());
+        if right > left {
+            let seg = egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(right, rect.bottom()));
+            painter.rect_filled(seg, height / 2.0, p.accent);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
+fn ml_heat_style(p: &Palette, score: u32) -> (Color32, Color32, Color32) {
+    if score >= 70 {
+        let frac = (score.saturating_sub(70)) as f32 / 30.0;
+        let alpha = if p.dark {
+            (46.0 + frac * 42.0) as u8
+        } else {
+            (32.0 + frac * 34.0) as u8
+        };
+        (with_alpha(p.sev_critical, alpha), p.sev_critical, p.sev_critical)
+    } else if score >= 40 {
+        let frac = (score.saturating_sub(40)) as f32 / 30.0;
+        let alpha = if p.dark {
+            (28.0 + frac * 26.0) as u8
+        } else {
+            (20.0 + frac * 22.0) as u8
+        };
+        (with_alpha(p.sev_medium, alpha), p.sev_medium, p.sev_medium)
+    } else if score >= 20 {
+        let alpha = if p.dark { 18 } else { 14 };
+        (with_alpha(p.sev_low, alpha), with_alpha(p.sev_low, 160), p.sev_low)
+    } else {
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, p.text_tertiary)
+    }
+}
+
+fn ml_heatmap_view(ui: &mut Ui, ml: &MlAssessment) {
+    let p = widgets::palette(ui);
+    group_header(ui, "ML analysis");
+    let label_color = match ml.label.as_str() {
+        "malicious" => p.sev_critical,
+        "suspicious" => p.sev_high,
+        "uncertain" => p.sev_medium,
+        _ => p.success,
+    };
+    card(&p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, &ml.label.to_uppercase(), label_color);
+            ui.label(semibold(format!("{}/100", ml.score), 14.0));
+            ui.label(
+                RichText::new(format!("{}% confidence · {}", ml.confidence, ml.model_id))
+                    .size(12.5)
+                    .color(p.text_secondary),
+            );
+            if ml.adjustment > 0 {
+                badge(ui, &format!("content +{}", ml.adjustment), p.sev_high);
+            } else if ml.adjustment < 0 {
+                badge(ui, &format!("content {}", ml.adjustment), p.success);
+            }
+        });
+        if let Some((start, end)) = ml.top_lines {
+            caption(ui, format!("Hottest region: lines {start}–{end}"));
+        }
+        if !ml.line_heat.is_empty() {
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(p.code)
+                .stroke(Stroke::new(1.0, p.card_stroke))
+                .corner_radius(4)
+                .inner_margin(Margin::symmetric(0, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for row in &ml.line_heat {
+                        let (row_fill, bar_color, score_color) = ml_heat_style(&p, row.score);
+                        let resp = Frame::new()
+                            .fill(row_fill)
+                            .inner_margin(Margin {
+                                left: 10,
+                                right: 10,
+                                top: 2,
+                                bottom: 2,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(format!("{:>4}", row.line))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(p.text_tertiary),
+                                    );
+                                    ui.label(RichText::new(format!("{:>3}", row.score)).monospace().size(12.0).color(score_color));
+                                    let display_text = if row.text.is_empty() {
+                                        if row.score > 0 {
+                                            "(not quoted)"
+                                        } else {
+                                            " "
+                                        }
+                                    } else {
+                                        row.text.as_str()
+                                    };
+                                    let text_color = if row.text.is_empty() { p.text_tertiary } else { p.text };
+                                    ui.add(egui::Label::new(RichText::new(display_text).monospace().size(12.0).color(text_color)).wrap());
+                                });
+                            })
+                            .response;
+                        if bar_color != Color32::TRANSPARENT {
+                            let strip = egui::Rect::from_min_max(resp.rect.min, egui::pos2(resp.rect.min.x + 3.0, resp.rect.max.y));
+                            ui.painter().rect_filled(strip, 0.0, bar_color);
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            caption(ui, "Per-line heat (0–100):  <20 cool  ·  20–39 mild  ·  40–69 warm  ·  70+ hot");
+        }
+    });
+}
+
+fn detail_tab_button(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    let p = widgets::palette(ui);
+    let fill = if selected { p.control } else { Color32::TRANSPARENT };
+    let stroke = if selected { Stroke::new(1.0, p.card_stroke) } else { Stroke::NONE };
+    let text_color = if selected { p.text } else { p.text_secondary };
+    let resp = Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            let txt = if selected {
+                semibold(label, 13.0).color(text_color)
+            } else {
+                RichText::new(label).size(13.0).color(text_color)
+            };
+            ui.label(txt);
+        })
+        .response
+        .interact(Sense::click());
+    if selected {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(resp.rect.min.x + 8.0, resp.rect.max.y - 2.5),
+            egui::pos2(resp.rect.max.x - 8.0, resp.rect.max.y),
+        );
+        ui.painter().rect_filled(bar, 1.0, p.accent);
+    }
+    resp
+}
+
+fn hover_rule_badge(ui: &mut Ui, p: &Palette, finding: &Finding) {
+    let color = severity_color(p, finding.severity);
+    let bg = with_alpha(color, if p.dark { 46 } else { 32 });
+    let resp = Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, with_alpha(color, 110)))
+        .corner_radius(3)
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(&finding.rule_id).monospace().size(11.0).color(color));
+        })
+        .response
+        .interact(Sense::hover());
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(380.0);
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, &finding.rule_id, color);
+            ui.label(semibold(&finding.title, 13.5));
+        });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, &severity_label(finding.severity), color);
+            caption(ui, format!("weight {} · {}", finding.weight, finding.category));
+            for technique in &finding.atlas {
+                badge(ui, &format!("ATLAS {technique}"), p.attention);
+            }
+        });
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(&finding.reason).color(p.text_secondary)).wrap());
+    });
+}
+
+fn file_heatmap_view(ui: &mut Ui, report: &Report, preview: &FilePreview, only_flagged: &mut bool) {
+    let p = widgets::palette(ui);
+    let mut by_line: BTreeMap<usize, Vec<&Finding>> = BTreeMap::new();
+    let mut file_level: Vec<&Finding> = Vec::new();
+    for f in &report.findings {
+        if f.file.is_some() {
+            continue;
+        }
+        match f.line {
+            Some(line) if line > 0 => by_line.entry(line).or_default().push(f),
+            _ => file_level.push(f),
+        }
+    }
+
+    if let Some(err) = &preview.error {
+        card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            caption(ui, err);
+        });
+        if let Some(ml) = &report.ml {
+            ml_heatmap_view(ui, ml);
+        }
+        return;
+    }
+
+    let has_ml = !preview.ml_heat.is_empty();
+    let hot_lines = preview.ml_heat.iter().filter(|&&s| s >= 40).count();
+    let rule_lines = by_line.len();
+
+    card(&p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let summary = if has_ml {
+                format!(
+                    "{} line(s){} · {} line(s) with rule hits · {} warm/hot ML line(s)",
+                    preview.lines.len(),
+                    if preview.truncated { " (truncated)" } else { "" },
+                    rule_lines,
+                    hot_lines
+                )
+            } else {
+                format!(
+                    "{} line(s){} · {} line(s) with rule hits",
+                    preview.lines.len(),
+                    if preview.truncated { " (truncated)" } else { "" },
+                    rule_lines
+                )
+            };
+            caption(ui, summary);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(only_flagged, "Only flagged / warm lines");
+            });
+        });
+        if !file_level.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, "File-level rules:");
+                for f in &file_level {
+                    hover_rule_badge(ui, &p, f);
+                }
+            });
+        }
+        ui.add_space(6.0);
+        Frame::new()
+            .fill(p.code)
+            .stroke(Stroke::new(1.0, p.card_stroke))
+            .corner_radius(4)
+            .inner_margin(Margin::symmetric(0, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut shown = 0usize;
+                for (idx, line_text) in preview.lines.iter().enumerate() {
+                    let line_no = idx + 1;
+                    let heat = preview.ml_heat.get(idx).copied().unwrap_or(0);
+                    let findings = by_line.get(&line_no);
+                    if *only_flagged && heat < 20 && findings.is_none() {
+                        continue;
+                    }
+                    shown += 1;
+                    let (mut row_fill, mut bar_color, score_color) = ml_heat_style(&p, heat);
+                    if let Some(fs) = findings {
+                        let worst = fs.iter().map(|f| f.severity).max().unwrap_or(Severity::Low);
+                        let sev_col = severity_color(&p, worst);
+                        if row_fill == Color32::TRANSPARENT {
+                            row_fill = with_alpha(sev_col, if p.dark { 28 } else { 18 });
+                        }
+                        if bar_color == Color32::TRANSPARENT || heat < 40 {
+                            bar_color = sev_col;
+                        }
+                    }
+                    let row_resp = Frame::new()
+                        .fill(row_fill)
+                        .inner_margin(Margin {
+                            left: 10,
+                            right: 10,
+                            top: 2,
+                            bottom: 2,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(format!("{:>4}", line_no))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(p.text_tertiary),
+                                );
+                                if has_ml {
+                                    ui.label(RichText::new(format!("{:>3}", heat)).monospace().size(12.0).color(score_color));
+                                }
+                                // Fixed-width rule indicator dot so code text never shifts horizontally.
+                                let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), Sense::hover());
+                                if let Some(fs) = findings {
+                                    let worst = fs.iter().map(|f| f.severity).max().unwrap_or(Severity::Low);
+                                    ui.painter()
+                                        .circle_filled(dot_rect.center(), 3.5, severity_color(&p, worst));
+                                }
+                                let display = if line_text.is_empty() { " " } else { line_text.as_str() };
+                                ui.add(egui::Label::new(RichText::new(display).monospace().size(12.0).color(p.text)).wrap());
+                            });
+                        })
+                        .response;
+                    if bar_color != Color32::TRANSPARENT {
+                        let strip =
+                            egui::Rect::from_min_max(row_resp.rect.min, egui::pos2(row_resp.rect.min.x + 3.0, row_resp.rect.max.y));
+                        ui.painter().rect_filled(strip, 0.0, bar_color);
+                    }
+                    if findings.is_some() || (has_ml && heat >= 20) {
+                        let interactive = ui.interact(row_resp.rect, ui.scope_id().with(("file_line", line_no)), Sense::hover());
+                        interactive.on_hover_ui(|ui| {
+                            ui.set_max_width(420.0);
+                            if has_ml && heat >= 20 {
+                                let heat_bucket = if heat >= 70 {
+                                    "hot"
+                                } else if heat >= 40 {
+                                    "warm"
+                                } else {
+                                    "mild"
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    badge(ui, &format!("ML {heat}/100 ({heat_bucket})"), score_color);
+                                    if let Some(ml) = &report.ml {
+                                        caption(ui, format!("Line {line_no} · {}", ml.model_id));
+                                    }
+                                });
+                            }
+                            if let Some(fs) = findings {
+                                for (i, f) in fs.iter().enumerate() {
+                                    if i > 0 || (has_ml && heat >= 20) {
+                                        ui.add(egui::Separator::default().spacing(6.0));
+                                    }
+                                    let f_color = severity_color(&p, f.severity);
+                                    ui.horizontal_wrapped(|ui| {
+                                        badge(ui, &f.rule_id, f_color);
+                                        ui.label(semibold(&f.title, 13.0));
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        badge(ui, &severity_label(f.severity), f_color);
+                                        caption(ui, format!("weight {} · {}", f.weight, f.category));
+                                        for technique in &f.atlas {
+                                            badge(ui, &format!("ATLAS {technique}"), p.attention);
+                                        }
+                                    });
+                                    ui.add(egui::Label::new(RichText::new(&f.reason).color(p.text_secondary)).wrap());
+                                }
+                            }
+                        });
+                    }
+                }
+                if shown == 0 {
+                    Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                        caption(ui, "No flagged or warm lines in this file.");
+                    });
+                }
+            });
+        ui.add_space(4.0);
+        caption(
+            ui,
+            "Hover any highlighted line for ML heat, rule badges & ATLAS IDs  ·  Dot = rule hit  ·  ML heat: <20 cool · 20–39 mild · 40–69 warm · 70+ hot",
+        );
+    });
 }
 
 /// Four score cards side by side, sharing the width.
@@ -302,6 +698,23 @@ fn list_toolbar(ui: &mut Ui, id: &str, view: &mut ListView, width: f32) {
         .on_hover_text("Only show entries from this period");
 }
 
+fn ml_mode_picker(ui: &mut Ui, value: &mut MlMode) {
+    let label = |mode: MlMode| match mode {
+        MlMode::Linear => "Linear (Tier 1A · fast)",
+        MlMode::Hybrid => "Hybrid (Tier 1A → Tier 1B ONNX)",
+        MlMode::Onnx => "ONNX (Tier 1B · semantic)",
+        MlMode::Off => "Off",
+    };
+    egui::ComboBox::from_id_salt("ml_mode")
+        .width(240.0)
+        .selected_text(label(*value))
+        .show_ui(ui, |ui| {
+            for mode in [MlMode::Linear, MlMode::Hybrid, MlMode::Onnx, MlMode::Off] {
+                ui.selectable_value(value, mode, label(mode));
+            }
+        });
+}
+
 fn theme_picker(ui: &mut Ui, value: &mut GuiTheme) {
     let label = |theme: GuiTheme| match theme {
         GuiTheme::System => "Use system setting",
@@ -394,6 +807,9 @@ enum OptionsAction {
     Export,
     Reset,
     TestNotification,
+    DownloadMl1a,
+    DownloadMl1b,
+    DownloadMlAll,
 }
 
 impl DoubleAgentApp {
@@ -511,7 +927,31 @@ impl DoubleAgentApp {
                 let label = status.label();
                 ui.label(semibold(label[..1].to_uppercase() + &label[1..], 13.0));
             });
-            ui.add(egui::Label::new(RichText::new(&self.status).size(12.0).color(p.text_secondary)).wrap());
+            if self.scanning {
+                let (detail, frac) = match &self.scan_progress {
+                    Some(pr) if pr.phase == "analyzing" && pr.total > 0 => {
+                        let pct = (pr.done * 100 / pr.total).min(100);
+                        let tail = pr.current.as_deref().map(|f| format!(" · {f}")).unwrap_or_default();
+                        (
+                            format!("Analyzing {} / {} ({pct}%){tail}", pr.done, pr.total),
+                            Some(pr.done as f32 / pr.total as f32),
+                        )
+                    }
+                    Some(pr) if pr.phase == "scoring" && pr.total > 0 => (format!("Scoring & saving {} file(s)…", pr.total), Some(1.0)),
+                    Some(pr) if pr.phase == "walking" => ("Walking folders…".to_string(), None),
+                    _ => (self.status.clone(), None),
+                };
+                ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p.text_secondary)).truncate())
+                    .on_hover_text(detail);
+                ui.add_space(6.0);
+                scan_progress_bar(ui, p, frac);
+                if frac.is_some() {
+                    // Keep polling for progress updates while a scan is in flight.
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            } else {
+                ui.add(egui::Label::new(RichText::new(&self.status).size(12.0).color(p.text_secondary)).wrap());
+            }
         });
     }
 
@@ -711,7 +1151,25 @@ impl DoubleAgentApp {
         }
         ui.add_space(12.0);
         score_tiles(ui, report);
-        findings_view(ui, report);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if detail_tab_button(ui, self.detail_tab == DetailTab::Overview, "Overview").clicked() {
+                self.detail_tab = DetailTab::Overview;
+            }
+            if detail_tab_button(ui, self.detail_tab == DetailTab::File, "File view").clicked() {
+                self.detail_tab = DetailTab::File;
+            }
+        });
+        ui.add_space(4.0);
+        match self.detail_tab {
+            DetailTab::Overview => findings_view(ui, report),
+            DetailTab::File => {
+                self.ensure_file_preview(report, &ui.ctx().clone());
+                if let Some(preview) = &self.file_preview {
+                    file_heatmap_view(ui, report, preview, &mut self.file_only_flagged);
+                }
+            }
+        }
         ui.add_space(24.0);
     }
 
@@ -767,7 +1225,7 @@ impl DoubleAgentApp {
             Frame::new().inner_margin(Margin::symmetric(36, 0)).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(1000.0));
-                    options_form(ui, &mut self.draft, &mut action);
+                    options_form(ui, &mut self.draft, self.ml_states, self.ml_download.is_some(), &mut action);
                     ui.add_space(24.0);
                 });
             });
@@ -778,7 +1236,7 @@ impl DoubleAgentApp {
             super::theme::set_choice(ui.ctx(), self.applied_theme);
         }
         if let Some(action) = action {
-            self.run_options_action(action);
+            self.run_options_action(action, ui.ctx().clone());
         }
     }
 
@@ -997,7 +1455,22 @@ impl DoubleAgentApp {
         }
     }
 
-    fn run_options_action(&mut self, action: OptionsAction) {
+    fn run_options_action(&mut self, action: OptionsAction, ctx: egui::Context) {
+        match action {
+            OptionsAction::DownloadMl1a => {
+                self.start_ml_download(MlDownloadTier::Tier1a, ctx);
+                return;
+            }
+            OptionsAction::DownloadMl1b => {
+                self.start_ml_download(MlDownloadTier::Tier1b, ctx);
+                return;
+            }
+            OptionsAction::DownloadMlAll => {
+                self.start_ml_download(MlDownloadTier::All, ctx);
+                return;
+            }
+            _ => {}
+        }
         let result: Result<String> = (|| match action {
             OptionsAction::Save => {
                 self.save_options()?;
@@ -1037,6 +1510,7 @@ impl DoubleAgentApp {
                 doubleagent::policy::notify("This is a test notification from DoubleAgent.")?;
                 Ok("Test notification sent".into())
             }
+            OptionsAction::DownloadMl1a | OptionsAction::DownloadMl1b | OptionsAction::DownloadMlAll => unreachable!(),
         })();
         self.options_note = match result {
             Ok(note) if note.is_empty() => None,
@@ -1107,7 +1581,13 @@ fn quarantine_card(ui: &mut Ui, p: &Palette, row: &QuarantineRow, restore: &mut 
     });
 }
 
-fn options_form(ui: &mut Ui, draft: &mut Draft, action: &mut Option<OptionsAction>) {
+fn options_form(
+    ui: &mut Ui,
+    draft: &mut Draft,
+    ml_states: (doubleagent::ml::ModelState, doubleagent::ml::ModelState),
+    ml_downloading: bool,
+    action: &mut Option<OptionsAction>,
+) {
     let can_start_on_login = startup::shortcut_path().is_some();
 
     group_header(ui, "Appearance & startup");
@@ -1142,6 +1622,99 @@ fn options_form(ui: &mut Ui, draft: &mut Draft, action: &mut Option<OptionsActio
             toggle(ui, true, &mut draft.cfg.gui.show_ui_on_startup);
         },
     );
+
+    group_header(ui, "Machine learning");
+    settings_card(
+        ui,
+        Some(Icon::Shield),
+        "Local ML classifier",
+        "Scores prose instruction files locally alongside deterministic rules (never sends files off-machine).",
+        |ui| {
+            toggle(ui, true, &mut draft.cfg.ml.enabled);
+        },
+    );
+    let mode_desc = if !doubleagent::ml::ONNX_COMPILED && matches!(draft.cfg.ml.mode, MlMode::Onnx | MlMode::Hybrid) {
+        "Note: this build does not include the `ml-onnx` feature; Tier 1B ONNX modes will fall back to Tier 1A / static rules."
+    } else {
+        "Linear (Tier 1A, <1 ms) · Hybrid (Tier 1A fast path escalating to Tier 1B ONNX) · ONNX (Tier 1B transformer)."
+    };
+    settings_card(ui, Some(Icon::Settings), "Classifier mode", mode_desc, |ui| {
+        ml_mode_picker(ui, &mut draft.cfg.ml.mode);
+    });
+    let (state_1a, state_1b) = ml_states;
+    let needs_1a = state_1a != doubleagent::ml::ModelState::UpToDate;
+    let needs_1b = state_1b != doubleagent::ml::ModelState::UpToDate;
+    let needs_any = needs_1a || needs_1b;
+    let p = widgets::palette(ui);
+    let mut dl_header = None;
+    let mut dl_body = None;
+    settings_card_with_body(
+        ui,
+        Some(Icon::Download),
+        "Local ML models",
+        "Models are downloaded from Hugging Face (Blam23/DoubleAgent) and verified against pinned SHA-256 hashes.",
+        |ui| {
+            if ml_downloading {
+                let _ = button_enabled(ui, false, Some(Icon::Download), "Downloading…");
+            } else if needs_any {
+                let label = if state_1a == doubleagent::ml::ModelState::Missing && state_1b == doubleagent::ml::ModelState::Missing {
+                    "Download all"
+                } else {
+                    "Update all"
+                };
+                if button(ui, Some(Icon::Download), label).clicked() {
+                    dl_header = Some(OptionsAction::DownloadMlAll);
+                }
+            }
+        },
+        Some(|ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (t1a_txt, t1a_col) = match state_1a {
+                    doubleagent::ml::ModelState::UpToDate => ("Tier 1A: up to date", p.success),
+                    doubleagent::ml::ModelState::Outdated => ("Tier 1A: update available", p.caution),
+                    doubleagent::ml::ModelState::Missing => ("Tier 1A: not downloaded", p.caution),
+                };
+                badge(ui, t1a_txt, t1a_col);
+                let (t1b_txt, t1b_col) = match state_1b {
+                    doubleagent::ml::ModelState::UpToDate => ("Tier 1B ONNX: up to date", p.success),
+                    doubleagent::ml::ModelState::Outdated => ("Tier 1B ONNX: update available", p.caution),
+                    doubleagent::ml::ModelState::Missing => ("Tier 1B ONNX: not downloaded", p.neutral),
+                };
+                badge(ui, t1b_txt, t1b_col);
+                if !doubleagent::ml::ONNX_COMPILED {
+                    badge(ui, "ml-onnx not compiled", p.neutral);
+                }
+            });
+            if needs_any {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if needs_1a {
+                        let l1a = if state_1a == doubleagent::ml::ModelState::Outdated {
+                            "Update Tier 1A (294 KB)"
+                        } else {
+                            "Download Tier 1A (294 KB)"
+                        };
+                        if button_enabled(ui, !ml_downloading, Some(Icon::Download), l1a).clicked() {
+                            dl_body = Some(OptionsAction::DownloadMl1a);
+                        }
+                    }
+                    if needs_1b {
+                        let l1b = if state_1b == doubleagent::ml::ModelState::Outdated {
+                            "Update Tier 1B ONNX (22 MB)"
+                        } else {
+                            "Download Tier 1B ONNX (22 MB)"
+                        };
+                        if button_enabled(ui, !ml_downloading, Some(Icon::Download), l1b).clicked() {
+                            dl_body = Some(OptionsAction::DownloadMl1b);
+                        }
+                    }
+                });
+            }
+        }),
+    );
+    if let Some(a) = dl_header.or(dl_body) {
+        *action = Some(a);
+    }
 
     group_header(ui, "Notifications & actions");
     settings_card(

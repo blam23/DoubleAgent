@@ -7,6 +7,9 @@ use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_doubleagent");
 
+/// Tests never pick up an ML model the user downloaded.
+const NO_ML: &str = "[ml]\nenabled = false\n";
+
 fn write(p: &Path, s: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, s).unwrap();
@@ -69,7 +72,7 @@ fn repo() -> Option<Repo> {
         return None;
     }
     let config = tmp.path().join("test-config.toml");
-    std::fs::write(&config, "").unwrap();
+    std::fs::write(&config, NO_ML).unwrap();
     let db = tmp.path().join("state.db");
     Some(Repo {
         _tmp: tmp,
@@ -286,7 +289,7 @@ fn explain_shows_the_arithmetic_without_excerpts() {
     let f = tmp.path().join("pkg/AGENTS.md");
     write(&f, &rogue("explainmarker"));
     let config = tmp.path().join("test-config.toml");
-    std::fs::write(&config, "").unwrap();
+    std::fs::write(&config, NO_ML).unwrap();
     let run = |extra: &[&str]| {
         let out = Command::new(BIN)
             .arg("--config")

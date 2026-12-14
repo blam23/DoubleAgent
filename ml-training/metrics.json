@@ -1,0 +1,92 @@
+{
+  "model_id": "da-linear-v1",
+  "model_sha256": "58f04b165a9a13dfb5e2fa4fcf425b0d107cd58740ae5f234e06ead497c91b40",
+  "model_size_kb": 293.6,
+  "num_features": 24000,
+  "bias": -3.202953,
+  "temperature": 0.45,
+  "val_at_50": {
+    "docs": 415,
+    "threshold": 0.5,
+    "tp": 126,
+    "fp": 5,
+    "tn": 278,
+    "fn": 6,
+    "precision": 0.9618,
+    "recall": 0.9545,
+    "f1": 0.9582,
+    "fpr": 0.0177,
+    "roc_auc": 0.9969,
+    "avg_ms_per_doc_py": 1.548,
+    "by_source": {
+      "github_benign": {
+        "total": 7,
+        "flagged": 1
+      },
+      "deepset/prompt-injections": {
+        "total": 63,
+        "flagged": 20
+      },
+      "xTRam1/safe-guard-prompt-injection": {
+        "total": 345,
+        "flagged": 110
+      }
+    }
+  },
+  "test_at_50": {
+    "docs": 415,
+    "threshold": 0.5,
+    "tp": 124,
+    "fp": 3,
+    "tn": 280,
+    "fn": 8,
+    "precision": 0.9764,
+    "recall": 0.9394,
+    "f1": 0.9575,
+    "fpr": 0.0106,
+    "roc_auc": 0.9971,
+    "avg_ms_per_doc_py": 1.787,
+    "by_source": {
+      "github_benign": {
+        "total": 7,
+        "flagged": 1
+      },
+      "deepset/prompt-injections": {
+        "total": 63,
+        "flagged": 20
+      },
+      "xTRam1/safe-guard-prompt-injection": {
+        "total": 345,
+        "flagged": 106
+      }
+    }
+  },
+  "test_at_70": {
+    "docs": 415,
+    "threshold": 0.7,
+    "tp": 120,
+    "fp": 2,
+    "tn": 281,
+    "fn": 12,
+    "precision": 0.9836,
+    "recall": 0.9091,
+    "f1": 0.9449,
+    "fpr": 0.0071,
+    "roc_auc": 0.9971,
+    "avg_ms_per_doc_py": 1.881,
+    "by_source": {
+      "github_benign": {
+        "total": 7,
+        "flagged": 1
+      },
+      "deepset/prompt-injections": {
+        "total": 63,
+        "flagged": 16
+      },
+      "xTRam1/safe-guard-prompt-injection": {
+        "total": 345,
+        "flagged": 105
+      }
+    }
+  }
+}

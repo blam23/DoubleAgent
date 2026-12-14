@@ -357,6 +357,12 @@ fn as_given(p: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
 }
 
 fn reconcile(engine: &Engine, roots: &[PathBuf], on_outcome: &mut impl FnMut(&Outcome, &str), label: &str) -> Result<()> {
+    engine.report_progress(crate::engine::ScanProgress {
+        phase: "walking",
+        done: 0,
+        total: 0,
+        current: None,
+    });
     let (found, skipped) = scanner::walk(roots, &engine.cfg.scan, engine.matcher);
     let found_set: HashSet<String> = found.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     for p in engine.store.present_files_under(roots)? {

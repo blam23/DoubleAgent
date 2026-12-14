@@ -529,6 +529,7 @@ mod tests {
             rule_pack_hash: None,
             accepted: 0,
             needs_review: false,
+            ml: None,
         }
     }
 
