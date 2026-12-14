@@ -89,6 +89,8 @@ jobs:
       run: |
         bins="--bin doubleagent --bin doubleagent-lsp"
         if [ "${{ matrix.gui }}" = "true" ]; then bins="$bins --bin doubleagent-gui"; fi
+        # ONNX Runtime's prebuilt macOS library is built for macOS 13.4, so the binaries are too.
+        if [ "${{ runner.os }}" = "macOS" ]; then export MACOSX_DEPLOYMENT_TARGET=13.4; fi
         cargo build --release --locked --features ml-onnx $bins
     - name: The CLI and language server must not need desktop libraries
       if: runner.os == 'Linux'
