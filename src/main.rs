@@ -297,12 +297,15 @@ enum ServiceCmd {
 enum MlCmd {
     /// Show active ML model status, SHA-256, feature count and fusion settings.
     Status,
-    /// Download and SHA-256-verify the default Tier 1A model from Hugging Face.
+    /// Download and SHA-256-verify ML models from Hugging Face.
     Download {
+        /// Which tier to download: "1a" (default, 294 KB linear), "1b" (22 MB INT8 ONNX), or "all".
+        #[arg(long, default_value = "1a")]
+        tier: String,
         /// Re-download even if a verified copy is already installed.
         #[arg(long)]
         force: bool,
-        /// Write the model to a custom path instead of the default models directory.
+        /// Write the model to a custom path (tier 1a) or directory (tier 1b).
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
@@ -810,13 +813,21 @@ fn run() -> Result<i32> {
                 };
                 println!("status:           {status}");
                 println!("mode:             {:?}", cfg.ml.mode);
-                println!("model_id:         {}", engine.model_id().unwrap_or("none"));
-                println!("model_sha256:     {}", engine.model_sha256().unwrap_or("none"));
-                println!("features:         {}", engine.feature_count());
+                println!("tier1a_model:     {}", engine.model_id().unwrap_or("none"));
+                println!("tier1a_sha256:    {}", engine.model_sha256().unwrap_or("none"));
+                println!("tier1a_features:  {}", engine.feature_count());
                 if let Some(p) = engine.source_path() {
-                    println!("model_path:       {}", p.display());
+                    println!("tier1a_path:      {}", p.display());
                 } else {
                     println!("models_dir:       {}", config::default_models_dir().display());
+                }
+                println!("tier1b_compiled:  {}", ml::ONNX_COMPILED);
+                if engine.has_onnx() {
+                    println!("tier1b_model:     {}", engine.onnx_model_id().unwrap_or("none"));
+                    println!("tier1b_sha256:    {}", engine.onnx_model_sha256().unwrap_or("none"));
+                    if let Some(p) = engine.onnx_source_path() {
+                        println!("tier1b_path:      {}", p.display());
+                    }
                 }
                 println!("boost_threshold:  {}", cfg.ml.boost_threshold);
                 println!("dampen_threshold: {}", cfg.ml.dampen_threshold);
@@ -824,20 +835,51 @@ fn run() -> Result<i32> {
                 println!("max_boost:        {}", cfg.ml.max_boost);
                 println!("max_dampen:       {}", cfg.ml.max_dampen);
             }
-            MlCmd::Download { force, output } => {
-                let (path, model, downloaded) = ml::download_default_model(output.as_deref(), *force)?;
-                if downloaded {
+            MlCmd::Download { tier, force, output } => match tier.trim().to_ascii_lowercase().as_str() {
+                "1a" | "linear" => {
+                    let (path, model, downloaded) = ml::download_default_model(output.as_deref(), *force)?;
+                    if downloaded {
+                        println!(
+                            "Downloaded {} ({} features, sha256 {}) to {}",
+                            model.model_id,
+                            model.feature_count(),
+                            model.sha256,
+                            path.display()
+                        );
+                    } else {
+                        println!("Already installed and verified: {} ({})", path.display(), model.model_id);
+                    }
+                }
+                "1b" | "onnx" => {
+                    let (mp, tp, downloaded) = ml::download_onnx_model(output.as_deref(), *force)?;
+                    if downloaded {
+                        println!(
+                            "Downloaded Tier 1B ONNX model to {} and tokenizer to {}",
+                            mp.display(),
+                            tp.display()
+                        );
+                    } else {
+                        println!("Already installed and verified: {} and {}", mp.display(), tp.display());
+                    }
+                }
+                "all" | "hybrid" => {
+                    let (path, model, downloaded) = ml::download_default_model(None, *force)?;
                     println!(
-                        "Downloaded {} ({} features, sha256 {}) to {}",
-                        model.model_id,
-                        model.feature_count(),
-                        model.sha256,
+                        "Tier 1A: {} ({})",
+                        if downloaded { "downloaded" } else { "verified" },
                         path.display()
                     );
-                } else {
-                    println!("Already installed and verified: {} ({})", path.display(), model.model_id);
+                    let _ = model;
+                    let (mp, tp, downloaded) = ml::download_onnx_model(output.as_deref(), *force)?;
+                    println!(
+                        "Tier 1B: {} ({}, {})",
+                        if downloaded { "downloaded" } else { "verified" },
+                        mp.display(),
+                        tp.display()
+                    );
                 }
-            }
+                other => bail!("unknown tier '{other}' (expected 1a, 1b, or all)"),
+            },
             MlCmd::Verify { file } => {
                 let path = match file {
                     Some(p) => p.clone(),

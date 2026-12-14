@@ -6,6 +6,8 @@ use globset::GlobSet;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::analyzer::{Analyzer, StaticResult};
 use crate::baseline::Baseline;
@@ -18,6 +20,16 @@ use crate::scanner::{self, glob_set, slash_path, FileData, Matcher, ReadOutcome,
 use crate::score::{self, Facts, ParentInfo, RuleSet, Subject};
 use crate::store::{self, AllowRule, Store};
 use crate::{output, policy};
+
+#[derive(Debug, Clone)]
+pub struct ScanProgress {
+    /// Current phase: "walking", "analyzing", or "scoring".
+    pub phase: &'static str,
+    pub done: usize,
+    pub total: usize,
+    /// Short name of the most recently processed file, if any.
+    pub current: Option<String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
@@ -386,6 +398,8 @@ pub struct Engine<'a> {
     record: bool,
     /// Append to `output.jsonl_path` and post to `output.webhook_url`.
     outputs: bool,
+    /// Optional live progress callback for interactive UIs.
+    progress: Option<Arc<dyn Fn(ScanProgress) + Send + Sync>>,
 }
 
 impl<'a> Engine<'a> {
@@ -406,7 +420,20 @@ impl<'a> Engine<'a> {
             trust_all: false,
             record: true,
             outputs: true,
+            progress: None,
         })
+    }
+
+    /// Receive live scan progress updates (walking / analyzing / scoring).
+    pub fn with_progress(mut self, f: impl Fn(ScanProgress) + Send + Sync + 'static) -> Self {
+        self.progress = Some(Arc::new(f));
+        self
+    }
+
+    pub(crate) fn report_progress(&self, p: ScanProgress) {
+        if let Some(cb) = &self.progress {
+            cb(p);
+        }
     }
 
     /// Leave out findings these baselines accept, before scoring, actions and recording.
@@ -767,6 +794,13 @@ impl<'a> Engine<'a> {
         }
 
         // 1. Read, analyze and enrich in parallel.
+        let total = todo.len();
+        self.report_progress(ScanProgress {
+            phase: "analyzing",
+            done: 0,
+            total,
+            current: None,
+        });
         enricher.prefetch(&todo);
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
         let chunk = todo.len().div_ceil(workers).max(1);
@@ -776,11 +810,14 @@ impl<'a> Engine<'a> {
         let analyzer = &self.analyzer;
         let ml_engine = &self.ml;
         let matcher = self.matcher;
+        let done_count = AtomicUsize::new(0);
+        let progress_cb = self.progress.as_ref();
         std::thread::scope(|s| {
             let handles: Vec<_> = todo
                 .chunks(chunk)
                 .map(|ch| {
                     let enricher = &enricher;
+                    let done_ref = &done_count;
                     let handle = s.spawn(move || {
                         // Each regex keeps the search caches of every thread that used it until the
                         // regex is dropped. A clone per worker frees them with the worker, instead of
@@ -811,22 +848,31 @@ impl<'a> Engine<'a> {
                                         reason: format!("{e:#}"),
                                     }),
                                 }
-                                continue;
-                            }
-                            match read_for_analysis(p, scan_cfg) {
-                                // Checked before enrichment, so a dropped file costs no git calls.
-                                Ok(ReadOutcome::Read(fd)) if not_agent_file(&fd) => na.push(fd),
-                                Ok(ReadOutcome::Read(fd)) => {
-                                    let ctx = enricher.enrich(&fd);
-                                    let (mut stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
-                                    let ml = ml_engine.assess(&fd.path, &fd.text, &mut stat);
-                                    a.push(Analyzed::new(fd, stat, ml, ctx, targets));
+                            } else {
+                                match read_for_analysis(p, scan_cfg) {
+                                    // Checked before enrichment, so a dropped file costs no git calls.
+                                    Ok(ReadOutcome::Read(fd)) if not_agent_file(&fd) => na.push(fd),
+                                    Ok(ReadOutcome::Read(fd)) => {
+                                        let ctx = enricher.enrich(&fd);
+                                        let (mut stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
+                                        let ml = ml_engine.assess(&fd.path, &fd.text, &mut stat);
+                                        a.push(Analyzed::new(fd, stat, ml, ctx, targets));
+                                    }
+                                    Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
+                                    Err(e) => sk.push(Skipped {
+                                        path: p.clone(),
+                                        reason: e.to_string(),
+                                    }),
                                 }
-                                Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
-                                Err(e) => sk.push(Skipped {
-                                    path: p.clone(),
-                                    reason: e.to_string(),
-                                }),
+                            }
+                            let done = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(cb) = progress_cb {
+                                cb(ScanProgress {
+                                    phase: "analyzing",
+                                    done,
+                                    total,
+                                    current: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                                });
                             }
                         }
                         (a, sk, na)
@@ -896,6 +942,14 @@ impl<'a> Engine<'a> {
         }
 
         // 3. Per-file provenance and shadow scoring.
+        if !analyzed.is_empty() {
+            self.report_progress(ScanProgress {
+                phase: "scoring",
+                done: analyzed.len(),
+                total: analyzed.len(),
+                current: None,
+            });
+        }
         struct Pre {
             prov: score::Scored,
             shadow: score::Scored,

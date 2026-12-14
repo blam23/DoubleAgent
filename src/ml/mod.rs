@@ -1,4 +1,4 @@
-//! Local-first ML classifier for agent instruction files (Tier 1A).
+//! Local-first ML classifiers for agent instruction files (Tier 1A linear + Tier 1B ONNX).
 //!
 //! Runs after deterministic static analysis and applies asymmetric fusion:
 //! - Recall boost: high-confidence ML threat signals emit `ML001` (capped by `ml.max_boost`).
@@ -6,13 +6,15 @@
 //!   by at most `ml.max_dampen`, and NEVER dampen hard structural/obfuscation/config findings.
 //!
 //! Model resolution order:
-//! 1. Explicit `ml.model_path` in `config.toml`
-//! 2. `<exe_dir>/models/da-linear-v1.bin.gz` (bundled in release archives)
-//! 3. `<data_dir>/models/da-linear-v1.bin.gz` (installed by `doubleagent ml download`)
+//! 1. Explicit `ml.model_path` / `ml.onnx_model_path` in `config.toml`
+//! 2. `<exe_dir>/models/` (bundled in release archives)
+//! 3. `<data_dir>/models/` (installed by `doubleagent ml download`)
 //!
 //! If no model is present locally, scanning falls back gracefully to static rules only.
 
 pub mod linear;
+#[cfg(feature = "ml-onnx")]
+pub mod onnx;
 
 use anyhow::{bail, Context as _, Result};
 use sha2::{Digest, Sha256};
@@ -25,15 +27,58 @@ use crate::analyzer::StaticResult;
 use crate::config::{self, MlConfig, MlMode, Thresholds};
 use crate::model::{Finding, MlAssessment, Severity};
 
-use linear::LinearModel;
+use linear::{LinearModel, Prediction};
+
+pub const ONNX_COMPILED: bool = cfg!(feature = "ml-onnx");
 
 pub const DEFAULT_MODEL_FILE: &str = "da-linear-v1.bin.gz";
 pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-linear-v1.bin.gz";
 pub const DEFAULT_MODEL_SHA256: &str = "58f04b165a9a13dfb5e2fa4fcf425b0d107cd58740ae5f234e06ead497c91b40";
 
-const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_ONNX_FILE: &str = "da-onnx-v1.onnx";
+pub const DEFAULT_ONNX_TOKENIZER_FILE: &str = "da-onnx-v1-tokenizer.json";
+pub const DEFAULT_ONNX_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-onnx-v1.onnx";
+pub const DEFAULT_ONNX_TOKENIZER_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-onnx-v1-tokenizer.json";
+pub const DEFAULT_ONNX_SHA256: &str = "6e34ab488f0225372f5f28180921674a8a8ed1be6d0b8b76d439aca48b17a2a9";
+pub const DEFAULT_ONNX_TOKENIZER_SHA256: &str = "3dc7492bf77e670c0570da7f807184e513f6814ed28e0d505e9e9fe0f96c482d";
 
-/// Locate the default model next to the executable (release bundle) or in the per-user data dir.
+const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ONNX_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelState {
+    Missing,
+    Outdated,
+    UpToDate,
+}
+
+fn file_matches_sha256(path: &Path, expected: &str) -> bool {
+    std::fs::read(path)
+        .map(|b| hex::encode(Sha256::digest(&b)).eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
+/// Check whether the default Tier 1A model is missing, outdated/custom, or matches the pinned hash.
+pub fn tier1a_state() -> ModelState {
+    match resolve_default_model_path() {
+        None => ModelState::Missing,
+        Some(p) if file_matches_sha256(&p, DEFAULT_MODEL_SHA256) => ModelState::UpToDate,
+        Some(_) => ModelState::Outdated,
+    }
+}
+
+/// Check whether the default Tier 1B ONNX model + tokenizer are missing, outdated/custom, or match pinned hashes.
+pub fn tier1b_state() -> ModelState {
+    match resolve_default_onnx_paths() {
+        None => ModelState::Missing,
+        Some((mp, tp)) if file_matches_sha256(&mp, DEFAULT_ONNX_SHA256) && file_matches_sha256(&tp, DEFAULT_ONNX_TOKENIZER_SHA256) => {
+            ModelState::UpToDate
+        }
+        Some(_) => ModelState::Outdated,
+    }
+}
+
+/// Locate the default Tier 1A model next to the executable (release bundle) or in the per-user data dir.
 pub fn resolve_default_model_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -45,6 +90,25 @@ pub fn resolve_default_model_path() -> Option<PathBuf> {
     }
     let user_model = config::default_models_dir().join(DEFAULT_MODEL_FILE);
     user_model.is_file().then_some(user_model)
+}
+
+/// Locate the default Tier 1B ONNX model + tokenizer next to the executable or in the per-user data dir.
+pub fn resolve_default_onnx_paths() -> Option<(PathBuf, PathBuf)> {
+    let mut dirs_to_check = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs_to_check.push(dir.join("models"));
+        }
+    }
+    dirs_to_check.push(config::default_models_dir());
+    for dir in dirs_to_check {
+        let model = dir.join(DEFAULT_ONNX_FILE);
+        let tok = dir.join(DEFAULT_ONNX_TOKENIZER_FILE);
+        if model.is_file() && tok.is_file() {
+            return Some((model, tok));
+        }
+    }
+    None
 }
 
 /// Download the default Tier 1A model from Hugging Face and verify its pinned SHA-256 before saving.
@@ -100,6 +164,62 @@ pub fn download_default_model(dest: Option<&Path>, force: bool) -> Result<(PathB
     Ok((target, model, true))
 }
 
+fn download_verified_file(url: &str, expected_sha256: &str, dest: &Path, max_bytes: usize, force: bool) -> Result<bool> {
+    if !force && dest.is_file() {
+        if let Ok(existing) = std::fs::read(dest) {
+            if hex::encode(Sha256::digest(&existing)).eq_ignore_ascii_case(expected_sha256) {
+                return Ok(false);
+            }
+        }
+    }
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .new_agent();
+    let resp = agent
+        .get(url)
+        .header("User-Agent", concat!("DoubleAgent/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .with_context(|| format!("downloading {url}"))?;
+    let mut bytes = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading response from {url}"))?;
+    if bytes.len() > max_bytes {
+        bail!("downloaded file from {url} exceeds {max_bytes} byte safety limit");
+    }
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        bail!("SHA-256 mismatch for {url}!\n  expected: {expected_sha256}\n  actual:   {actual_sha}\nRefusing to install unverified file.");
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        config::create_private_dir(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = dest.with_extension("tmp");
+    std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, dest).with_context(|| format!("moving {} into place at {}", tmp.display(), dest.display()))?;
+    Ok(true)
+}
+
+/// Download the default Tier 1B INT8 ONNX model and its tokenizer from Hugging Face,
+/// verifying both files against their pinned SHA-256 hashes.
+pub fn download_onnx_model(dir: Option<&Path>, force: bool) -> Result<(PathBuf, PathBuf, bool)> {
+    let base = dir.map(Path::to_path_buf).unwrap_or_else(config::default_models_dir);
+    let model_path = base.join(DEFAULT_ONNX_FILE);
+    let tok_path = base.join(DEFAULT_ONNX_TOKENIZER_FILE);
+    let d1 = download_verified_file(DEFAULT_ONNX_URL, DEFAULT_ONNX_SHA256, &model_path, MAX_ONNX_BYTES, force)?;
+    let d2 = download_verified_file(
+        DEFAULT_ONNX_TOKENIZER_URL,
+        DEFAULT_ONNX_TOKENIZER_SHA256,
+        &tok_path,
+        MAX_MODEL_BYTES,
+        force,
+    )?;
+    Ok((model_path, tok_path, d1 || d2))
+}
+
 /// Base rule IDs / prefixes that represent hard structural, obfuscation, config, or
 /// anti-scanner evasion evidence. ML is never allowed to dampen files containing these.
 pub fn has_hard_finding(findings: &[Finding]) -> bool {
@@ -125,11 +245,15 @@ pub struct MlEngine {
     thresholds: Thresholds,
     model: Option<Arc<LinearModel>>,
     source_path: Option<PathBuf>,
+    #[cfg(feature = "ml-onnx")]
+    onnx: Option<Arc<onnx::OnnxModel>>,
+    onnx_source_path: Option<PathBuf>,
 }
 
 impl MlEngine {
     pub fn new(cfg: &MlConfig, thresholds: &Thresholds) -> Result<MlEngine> {
-        let (model, source_path) = if !cfg.enabled || cfg.mode == MlMode::Off {
+        let want_linear = cfg.enabled && matches!(cfg.mode, MlMode::Linear | MlMode::Hybrid);
+        let (model, source_path) = if !want_linear {
             (None, None)
         } else if !cfg.model_path.trim().is_empty() {
             let p = PathBuf::from(cfg.model_path.trim());
@@ -139,11 +263,37 @@ impl MlEngine {
         } else {
             (None, None)
         };
+
+        #[cfg(feature = "ml-onnx")]
+        let (onnx, onnx_source_path) = {
+            let want_onnx = cfg.enabled && matches!(cfg.mode, MlMode::Onnx | MlMode::Hybrid);
+            if !want_onnx {
+                (None, None)
+            } else if !cfg.onnx_model_path.trim().is_empty() {
+                let mp = PathBuf::from(cfg.onnx_model_path.trim());
+                let tp = if !cfg.onnx_tokenizer_path.trim().is_empty() {
+                    PathBuf::from(cfg.onnx_tokenizer_path.trim())
+                } else {
+                    mp.parent().unwrap_or_else(|| Path::new(".")).join(DEFAULT_ONNX_TOKENIZER_FILE)
+                };
+                (Some(onnx::OnnxModel::from_files(&mp, &tp)?), Some(mp))
+            } else if let Some((mp, tp)) = resolve_default_onnx_paths() {
+                (Some(onnx::OnnxModel::from_files(&mp, &tp)?), Some(mp))
+            } else {
+                (None, None)
+            }
+        };
+        #[cfg(not(feature = "ml-onnx"))]
+        let onnx_source_path: Option<PathBuf> = None;
+
         Ok(MlEngine {
             cfg: cfg.clone(),
             thresholds: thresholds.clone(),
             model,
             source_path,
+            #[cfg(feature = "ml-onnx")]
+            onnx,
+            onnx_source_path,
         })
     }
 
@@ -154,23 +304,67 @@ impl MlEngine {
             thresholds: thresholds.clone(),
             model: Some(model),
             source_path: None,
+            #[cfg(feature = "ml-onnx")]
+            onnx: None,
+            onnx_source_path: None,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
+        #[cfg(feature = "ml-onnx")]
+        if self.onnx.is_some() {
+            return true;
+        }
         self.model.is_some()
+    }
+
+    pub fn has_onnx(&self) -> bool {
+        #[cfg(feature = "ml-onnx")]
+        {
+            self.onnx.is_some()
+        }
+        #[cfg(not(feature = "ml-onnx"))]
+        {
+            false
+        }
     }
 
     pub fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
     }
 
+    pub fn onnx_source_path(&self) -> Option<&Path> {
+        self.onnx_source_path.as_deref()
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         self.model.as_deref().map(|m| m.model_id.as_str())
     }
 
+    pub fn onnx_model_id(&self) -> Option<&str> {
+        #[cfg(feature = "ml-onnx")]
+        {
+            self.onnx.as_deref().map(|m| m.model_id.as_str())
+        }
+        #[cfg(not(feature = "ml-onnx"))]
+        {
+            None
+        }
+    }
+
     pub fn model_sha256(&self) -> Option<&str> {
         self.model.as_deref().map(|m| m.sha256.as_str())
+    }
+
+    pub fn onnx_model_sha256(&self) -> Option<&str> {
+        #[cfg(feature = "ml-onnx")]
+        {
+            self.onnx.as_deref().map(|m| m.sha256.as_str())
+        }
+        #[cfg(not(feature = "ml-onnx"))]
+        {
+            None
+        }
     }
 
     pub fn feature_count(&self) -> usize {
@@ -179,25 +373,47 @@ impl MlEngine {
 
     /// Short fingerprint included in `Engine::ruleset()` so model updates trigger safe re-rating.
     pub fn fingerprint(&self) -> String {
-        match &self.model {
-            Some(m) => format!("{}:{}", m.model_id, &m.sha256[..16.min(m.sha256.len())]),
-            None => "off".to_string(),
+        let mut parts = Vec::new();
+        if let Some(m) = &self.model {
+            parts.push(format!("{}:{}", m.model_id, &m.sha256[..16.min(m.sha256.len())]));
         }
+        #[cfg(feature = "ml-onnx")]
+        if let Some(o) = &self.onnx {
+            parts.push(format!("{}:{}", o.model_id, &o.sha256[..16.min(o.sha256.len())]));
+        }
+        if parts.is_empty() {
+            "off".to_string()
+        } else {
+            parts.join("+")
+        }
+    }
+
+    /// Score every line of `text` (up to `max_lines`) on a 0..=100 heat scale for full-file GUI views.
+    /// Uses Tier 1B ONNX when active in `Onnx`/`Hybrid` mode (if loaded), otherwise Tier 1A Linear.
+    pub fn score_lines(&self, text: &str, max_lines: usize) -> Vec<u32> {
+        #[cfg(feature = "ml-onnx")]
+        if matches!(self.cfg.mode, MlMode::Onnx | MlMode::Hybrid) {
+            if let Some(o) = self.onnx.as_deref() {
+                if let Ok(scores) = o.score_lines(text, max_lines) {
+                    return scores;
+                }
+            }
+        }
+        if let Some(m) = self.model.as_deref() {
+            return m.score_lines(text, max_lines);
+        }
+        Vec::new()
     }
 
     /// Score prose content and apply bounded asymmetric fusion onto `stat`.
     /// Returns `None` when ML is disabled, not downloaded, or skipped (e.g. pure machine configs).
     pub fn assess(&self, path: &Path, text: &str, stat: &mut StaticResult) -> Option<MlAssessment> {
-        let model = self.model.as_deref()?;
-        if crate::analyzer::is_agent_config(path) {
-            return None;
-        }
-        if text.trim().len() < 20 {
+        if !self.is_enabled() || crate::analyzer::is_agent_config(path) || text.trim().len() < 20 {
             return None;
         }
 
-        let pred = model.score(text);
         let hard = has_hard_finding(&stat.findings);
+        let (model_id, pred) = self.predict(text, stat.score, hard)?;
         let old_score = stat.score;
         let mut adjustment = 0i32;
 
@@ -216,7 +432,7 @@ impl MlEngine {
             let hottest = pred.line_heat.iter().filter(|l| !l.text.trim().is_empty()).max_by_key(|l| l.score);
             let excerpt = hottest
                 .map(|l| l.text.trim().to_string())
-                .unwrap_or_else(|| format!("{} ({})", model.model_id, pred.label));
+                .unwrap_or_else(|| format!("{model_id} ({})", pred.label));
             let line = hottest.map(|l| l.line).or_else(|| pred.top_lines.map(|(s, _)| s));
             let finding = Finding {
                 rule_id: "ML001".to_string(),
@@ -229,8 +445,8 @@ impl MlEngine {
                 column: None,
                 excerpt,
                 reason: format!(
-                    "Local Tier 1A classifier ({}) rated {} as {} ({}/100, confidence {}%).",
-                    model.model_id, line_span, pred.label, pred.score, pred.confidence
+                    "Local ML classifier ({model_id}) rated {line_span} as {} ({}/100, confidence {}%).",
+                    pred.label, pred.score, pred.confidence
                 ),
                 halved_by_section: false,
                 omitted: 0,
@@ -254,7 +470,7 @@ impl MlEngine {
         }
 
         Some(MlAssessment {
-            model_id: model.model_id.clone(),
+            model_id,
             score: pred.score,
             confidence: pred.confidence,
             label: pred.label,
@@ -262,6 +478,46 @@ impl MlEngine {
             top_lines: pred.top_lines,
             line_heat: pred.line_heat,
         })
+    }
+
+    fn predict(&self, text: &str, static_score: u32, hard: bool) -> Option<(String, Prediction)> {
+        match self.cfg.mode {
+            MlMode::Off => None,
+            MlMode::Linear => {
+                let m = self.model.as_deref()?;
+                Some((m.model_id.clone(), m.score(text)))
+            }
+            MlMode::Onnx => {
+                #[cfg(feature = "ml-onnx")]
+                {
+                    let o = self.onnx.as_deref()?;
+                    o.score(text).ok().map(|p| (o.model_id.clone(), p))
+                }
+                #[cfg(not(feature = "ml-onnx"))]
+                {
+                    let _ = (static_score, hard);
+                    None
+                }
+            }
+            MlMode::Hybrid => {
+                let t1a = self.model.as_deref().map(|m| (m.model_id.clone(), m.score(text)));
+                #[cfg(feature = "ml-onnx")]
+                if let Some(o) = self.onnx.as_deref() {
+                    let escalate = match &t1a {
+                        None => true,
+                        Some((_, p)) => p.score >= self.cfg.hybrid_escalate_score || (static_score > 0 && !hard),
+                    };
+                    if escalate {
+                        if let Ok(p) = o.score(text) {
+                            return Some((o.model_id.clone(), p));
+                        }
+                    }
+                }
+                #[cfg(not(feature = "ml-onnx"))]
+                let _ = (static_score, hard);
+                t1a
+            }
+        }
     }
 }
 

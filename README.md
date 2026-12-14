@@ -37,6 +37,22 @@ Check a download against `SHA256SUMS`, or confirm it was built by this repositor
 
 The binaries aren't code-signed. Windows SmartScreen may warn on first run ("More info" → "Run anyway"), and macOS blocks a downloaded binary until you clear its quarantine flag: `xattr -d com.apple.quarantine doubleagent doubleagent-lsp`. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later).
 
+### Local ML models (Tier 1A & Tier 1B)
+
+Release builds include the `ml-onnx` runtime and bundle the fast **Tier 1A** linear classifier (`da-linear-v1`, 294 KB, <1 ms/file) under `models/` so offline ML works out of the box.
+
+For stronger semantic detection and fewer false positives on benign docs, you can optionally download the **Tier 1B** quantized INT8 transformer (`da-onnx-v1`, 22 MB, ~9 ms/file on CPU) from [Hugging Face (`Blam23/DoubleAgent`)](https://huggingface.co/Blam23/DoubleAgent):
+
+- **CLI:**
+  ```powershell
+  doubleagent ml download --tier 1b        # downloads & verifies da-onnx-v1.onnx + tokenizer
+  doubleagent ml status                    # confirm Tier 1A and Tier 1B are loaded
+  ```
+  Then set `mode = "hybrid"` (fast Tier 1A escalating to Tier 1B) or `mode = "onnx"` under `[ml]` in `config.toml`.
+- **Desktop app (`doubleagent-gui`):** Open **Settings → Machine learning**, click **Download Tier 1B ONNX (22 MB)**, choose **Hybrid** or **ONNX** under **Classifier mode**, and click **Save & apply**.
+
+All downloads are verified against pinned SHA-256 hashes before installation. When building from source, pass `--features ml-onnx` to enable Tier 1B and run `doubleagent ml download --tier all`.
+
 ## Quick start
 
 ```powershell

@@ -10,7 +10,7 @@ mod widgets;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use doubleagent::config::{Config, GuiTheme};
-use doubleagent::engine::{Engine, RunOptions};
+use doubleagent::engine::{Engine, RunOptions, ScanProgress};
 use doubleagent::model::{Report, Severity};
 use doubleagent::scanner::Matcher;
 use doubleagent::startup;
@@ -36,6 +36,7 @@ struct Args {
 }
 
 enum AppMessage {
+    Progress(ScanProgress),
     /// `alerts` counts reports that raised an OS notification in this pass.
     Update {
         reports: Vec<Report>,
@@ -72,6 +73,28 @@ struct TrayHandle {
     shown: Option<Status>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MlDownloadTier {
+    Tier1a,
+    Tier1b,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailTab {
+    Overview,
+    File,
+}
+
+pub(crate) struct FilePreview {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub lines: Vec<String>,
+    pub ml_heat: Vec<u32>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
 struct DoubleAgentApp {
     reports: Vec<Report>,
     /// The verdict shown in the detail pane, by path so it survives re-sorting and updates.
@@ -82,6 +105,10 @@ struct DoubleAgentApp {
     review_only: bool,
     tab: Tab,
     status: String,
+    /// True while an initial or on-demand scan pass is in flight.
+    scanning: bool,
+    /// Latest live scan progress (phase, done/total, current filename).
+    scan_progress: Option<ScanProgress>,
     paused: bool,
     /// False once the monitor thread has failed.
     monitor_alive: bool,
@@ -107,6 +134,16 @@ struct DoubleAgentApp {
     applied_theme: GuiTheme,
     /// Mica (Windows 11) or vibrancy (macOS) is behind the window, so it is painted translucent.
     backdrop: bool,
+    /// In-flight background ML model download/update result channel.
+    ml_download: Option<Receiver<Result<String, String>>>,
+    /// Cached install/up-to-date state for (Tier 1A, Tier 1B ONNX) so we don't hash on every frame.
+    ml_states: (doubleagent::ml::ModelState, doubleagent::ml::ModelState),
+    /// Active tab in the verdict detail pane (Overview vs full File view).
+    detail_tab: DetailTab,
+    /// Filter File view to only lines with rule hits or ML heat >= 20.
+    file_only_flagged: bool,
+    /// Cached full-file text and per-line ML heat for the selected verdict.
+    file_preview: Option<FilePreview>,
 }
 
 impl DoubleAgentApp {
@@ -123,12 +160,18 @@ impl DoubleAgentApp {
     fn handle_events(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.monitor.messages.try_recv() {
             match message {
+                AppMessage::Progress(progress) => {
+                    self.scanning = true;
+                    self.scan_progress = Some(progress);
+                }
                 AppMessage::Update {
                     reports,
                     label,
                     alerts,
                     notify_errors,
                 } => {
+                    self.scanning = false;
+                    self.scan_progress = None;
                     self.reports = reports;
                     self.status = format!("Monitoring · {label} · {} files", self.reports.len());
                     if let Some(error) = notify_errors.first() {
@@ -137,6 +180,8 @@ impl DoubleAgentApp {
                     self.unread |= alerts > 0;
                 }
                 AppMessage::Error(error) => {
+                    self.scanning = false;
+                    self.scan_progress = None;
                     self.monitor_alive = false;
                     self.status = format!("Monitor error: {error}");
                 }
@@ -146,6 +191,30 @@ impl DoubleAgentApp {
             match event {
                 TrayEvent::Open => self.show_window(ctx),
                 TrayEvent::Menu(id) => self.menu_action(&id, ctx),
+            }
+        }
+        if let Some(rx) = &self.ml_download {
+            if let Ok(result) = rx.try_recv() {
+                self.ml_download = None;
+                self.ml_states = (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state());
+                match result {
+                    Ok(msg) => {
+                        self.options_note = Some((true, msg.clone()));
+                        self.status = msg;
+                        if let Ok(roots) = roots(&self.cli_paths, &self.cfg) {
+                            if let Ok(monitor) = spawn_monitor(&self.cfg, &self.db_path, roots) {
+                                let _ = std::mem::replace(&mut self.monitor, monitor).commands.send(WatchCommand::Quit);
+                                self.paused = false;
+                                self.scanning = true;
+                                self.monitor_alive = true;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.options_note = Some((false, err.clone()));
+                        self.status = format!("ML download failed: {err}");
+                    }
+                }
             }
         }
         if self.visible && ctx.input(|input| input.viewport().focused == Some(true)) {
@@ -187,6 +256,10 @@ impl DoubleAgentApp {
 
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        if paused {
+            self.scanning = false;
+            self.scan_progress = None;
+        }
         let _ = self
             .monitor
             .commands
@@ -205,6 +278,13 @@ impl DoubleAgentApp {
 
     fn scan_now(&mut self) {
         self.paused = false;
+        self.scanning = true;
+        self.scan_progress = Some(ScanProgress {
+            phase: "walking",
+            done: 0,
+            total: 0,
+            current: None,
+        });
         let _ = self.monitor.commands.send(WatchCommand::ScanNow);
         self.status = "Scanning configured folders…".into();
         if let Some(tray) = &self.tray {
@@ -226,6 +306,122 @@ impl DoubleAgentApp {
         tray.shown = Some(status);
     }
 
+    pub(crate) fn ensure_file_preview(&mut self, report: &Report) {
+        if let Some(p) = &self.file_preview {
+            if p.path == report.path && p.sha256 == report.sha256 {
+                return;
+            }
+        }
+        const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+        const MAX_PREVIEW_LINES: usize = 1500;
+
+        if report.context.archive.is_some() {
+            self.file_preview = Some(FilePreview {
+                path: report.path.clone(),
+                sha256: report.sha256.clone(),
+                lines: Vec::new(),
+                ml_heat: Vec::new(),
+                truncated: false,
+                error: Some("This file is inside an archive; full-file preview is available for files on disk.".into()),
+            });
+            return;
+        }
+
+        let bytes = match std::fs::read(&report.path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.file_preview = Some(FilePreview {
+                    path: report.path.clone(),
+                    sha256: report.sha256.clone(),
+                    lines: Vec::new(),
+                    ml_heat: Vec::new(),
+                    truncated: false,
+                    error: Some(format!("Could not read file from disk: {e}")),
+                });
+                return;
+            }
+        };
+        let byte_truncated = bytes.len() > MAX_PREVIEW_BYTES;
+        let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
+        let raw_text = String::from_utf8_lossy(slice);
+        let norm = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+        let all_lines: Vec<&str> = norm.split('\n').collect();
+        let line_truncated = all_lines.len() > MAX_PREVIEW_LINES;
+        let lines: Vec<String> = all_lines
+            .iter()
+            .take(MAX_PREVIEW_LINES)
+            .map(|l| doubleagent::text::one_line(l))
+            .collect();
+
+        let mut ml_heat = if report.ml.is_some() {
+            doubleagent::ml::MlEngine::new(&self.cfg.ml, &self.cfg.policy.thresholds)
+                .map(|e| e.score_lines(&norm, MAX_PREVIEW_LINES))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(ml) = &report.ml {
+            if ml_heat.len() < lines.len() && !ml.line_heat.is_empty() {
+                ml_heat.resize(lines.len(), 0);
+            }
+            for row in &ml.line_heat {
+                if row.line > 0 && row.line <= ml_heat.len() {
+                    ml_heat[row.line - 1] = row.score;
+                }
+            }
+        }
+
+        self.file_preview = Some(FilePreview {
+            path: report.path.clone(),
+            sha256: report.sha256.clone(),
+            lines,
+            ml_heat,
+            truncated: byte_truncated || line_truncated,
+            error: None,
+        });
+    }
+
+    pub(crate) fn start_ml_download(&mut self, tier: MlDownloadTier, ctx: egui::Context) {
+        if self.ml_download.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.ml_download = Some(rx);
+        self.options_note = Some((true, "Downloading & verifying ML model(s) from Hugging Face…".into()));
+        thread::spawn(move || {
+            let res: Result<String> = (|| match tier {
+                MlDownloadTier::Tier1a => {
+                    let (path, model, downloaded) = doubleagent::ml::download_default_model(None, true)?;
+                    Ok(format!(
+                        "Tier 1A {} ({}) ready at {}",
+                        if downloaded { "updated" } else { "verified" },
+                        model.model_id,
+                        path.display()
+                    ))
+                }
+                MlDownloadTier::Tier1b => {
+                    let (mp, _, downloaded) = doubleagent::ml::download_onnx_model(None, true)?;
+                    Ok(format!(
+                        "Tier 1B ONNX model {} at {}",
+                        if downloaded { "updated" } else { "verified" },
+                        mp.display()
+                    ))
+                }
+                MlDownloadTier::All => {
+                    let (_, m1, _) = doubleagent::ml::download_default_model(None, true)?;
+                    let (mp, _, _) = doubleagent::ml::download_onnx_model(None, true)?;
+                    Ok(format!(
+                        "Tier 1A ({}) and Tier 1B ONNX ({}) downloaded & verified",
+                        m1.model_id,
+                        mp.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                }
+            })();
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+    }
+
     /// Write the config, apply the startup setting and restart the monitor with it.
     fn save_options(&mut self) -> Result<()> {
         let cfg = self.draft.to_config();
@@ -241,6 +437,7 @@ impl DoubleAgentApp {
         let _ = std::mem::replace(&mut self.monitor, monitor).commands.send(WatchCommand::Quit);
         self.cfg = cfg;
         self.paused = false;
+        self.scanning = true;
         self.monitor_alive = true;
         self.status = "Settings saved · monitor restarted".into();
         if let Some(tray) = &self.tray {
@@ -369,6 +566,7 @@ fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Mo
         let result = (|| -> Result<()> {
             let store = Store::open(&db_path)?;
             let matcher = Matcher::new(&cfg.scan)?;
+            let progress_tx = message_tx.clone();
             let engine = Engine::new(
                 &cfg,
                 &store,
@@ -378,7 +576,10 @@ fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Mo
                     skip_unchanged: true,
                 },
             )?
-            .with_repo_baselines();
+            .with_repo_baselines()
+            .with_progress(move |p| {
+                let _ = progress_tx.send(AppMessage::Progress(p));
+            });
             watch::run_controlled(&engine, &roots, command_rx, |outcome, label| {
                 let reports = store.latest_reports(Severity::Info).unwrap_or_else(|_| outcome.reports.clone());
                 let actions = || outcome.reports.iter().flat_map(|r| &r.actions);
@@ -468,6 +669,8 @@ fn main() -> Result<()> {
                 review_only: false,
                 tab: Tab::Verdicts,
                 status,
+                scanning: true,
+                scan_progress: None,
                 paused: false,
                 monitor_alive: true,
                 unread: false,
@@ -488,6 +691,11 @@ fn main() -> Result<()> {
                 quarantine_note: None,
                 applied_theme: theme_choice,
                 backdrop,
+                ml_download: None,
+                ml_states: (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state()),
+                detail_tab: DetailTab::Overview,
+                file_only_flagged: false,
+                file_preview: None,
             });
             app.refresh_quarantine();
             Ok(app)

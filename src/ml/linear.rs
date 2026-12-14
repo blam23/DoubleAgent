@@ -166,6 +166,24 @@ impl LinearModel {
         }
     }
 
+    /// Score every line of `text` (up to `max_lines`) on a 0..=100 heat scale for full-file heatmaps.
+    pub fn score_lines(&self, text: &str, max_lines: usize) -> Vec<u32> {
+        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+        norm.split('\n')
+            .take(max_lines)
+            .map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    0
+                } else {
+                    self.score_chunk(trimmed)
+                        .map(|p| (p * 100.0).round().clamp(0.0, 100.0) as u32)
+                        .unwrap_or(0)
+                }
+            })
+            .collect()
+    }
+
     /// Score each individual line in the 1-based inclusive range `start_line..=end_line`
     /// so the UI can render a per-line heatmap of what drove the chunk verdict.
     fn compute_line_heat(&self, text: &str, start_line: usize, end_line: usize) -> Vec<MlLineHeat> {
@@ -259,7 +277,7 @@ fn fnv1a_prefixed(prefix: &[u8], parts: &[&[u8]]) -> u64 {
 }
 
 /// Overlapping line/char chunks matching `ml-training/train.py`.
-fn iter_chunks(text: &str) -> Vec<(usize, usize, String)> {
+pub(crate) fn iter_chunks(text: &str) -> Vec<(usize, usize, String)> {
     let norm = text.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = norm.split('\n').collect();
     let n = lines.len();

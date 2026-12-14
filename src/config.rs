@@ -558,14 +558,17 @@ impl Default for CombineConfig {
 pub enum MlMode {
     Off,
     Linear,
+    Onnx,
+    Hybrid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MlConfig {
-    /// Run the local Tier 1A ML classifier alongside deterministic static rules.
+    /// Run the local ML classifier alongside deterministic static rules.
     pub enabled: bool,
-    /// Classifier backend: "linear" (embedded pure-Rust Tier 1A) or "off".
+    /// Classifier backend: "linear" (Tier 1A), "onnx" (Tier 1B, requires `ml-onnx`),
+    /// "hybrid" (Tier 1A fast path escalating to Tier 1B), or "off".
     pub mode: MlMode,
     /// Minimum ML threat score (0-100) to emit an `ML001` recall-boost finding.
     pub boost_threshold: u32,
@@ -577,8 +580,14 @@ pub struct MlConfig {
     pub max_boost: u32,
     /// Maximum content score reduction ML can apply to non-critical soft-prose findings.
     pub max_dampen: u32,
-    /// Optional path to a custom `.bin.gz` Tier 1A model (empty = embedded default).
+    /// Optional path to a custom `.bin.gz` Tier 1A model (empty = bundled or downloaded default).
     pub model_path: String,
+    /// Optional path to a custom `.onnx` Tier 1B model (empty = bundled or downloaded default).
+    pub onnx_model_path: String,
+    /// Optional path to a custom `tokenizer.json` for Tier 1B (empty = default alongside ONNX model).
+    pub onnx_tokenizer_path: String,
+    /// In `hybrid` mode, escalate from Tier 1A to Tier 1B when Tier 1A score is at least this value.
+    pub hybrid_escalate_score: u32,
 }
 
 impl Default for MlConfig {
@@ -592,6 +601,9 @@ impl Default for MlConfig {
             max_boost: 65,
             max_dampen: 25,
             model_path: String::new(),
+            onnx_model_path: String::new(),
+            onnx_tokenizer_path: String::new(),
+            hybrid_escalate_score: 20,
         }
     }
 }
