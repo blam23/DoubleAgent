@@ -1,0 +1,146 @@
+# Plan: ONNX always on, one build for CI and releases, one release for everything
+
+Status: proposed, not started. Follows the v1.3.0 release, whose first tag run failed on Linux.
+
+## Why
+
+The `v1.3.0` tag run failed at the link step on Linux. The prebuilt ONNX Runtime library that `ort` downloads needs glibc 2.38, and the release built Linux on `ubuntu-22.04` (glibc 2.35). The PR's CI passed because it never built what the release builds. Two gaps hid the failure, and either one alone was enough:
+
+1. **Different features.** `rust.yml` builds with default features. `ml-onnx` was off by default, so CI never linked ONNX Runtime. Only `release.yml` passed `--features ml-onnx`, and that runs only on a tag push or a manual run.
+2. **Different runners.** CI built Linux on `ubuntu-latest` (24.04). The release built on `ubuntu-22.04`. The extension built its language server on `ubuntu-latest` again. Three workflows each kept their own runner list, install steps and build command.
+
+The fix that shipped (`1392e10`) moved the Linux release build to `ubuntu-24.04`. These remain:
+
+- CI and release still build differently, so the next difference will surface on a tag push too.
+- The only way to test a release before tagging is to remember a manual workflow run.
+
+## Goals
+
+- A PR that would break a release fails in CI, on the PR.
+- One definition of the platforms, runners, system packages, build command and packaging, used by CI and by both release workflows.
+- Releasing only adds what can't run on a PR: the tag guard, attestation and publishing.
+- One release for everything: one version, one tag, one workflow and one GitHub Release for the CLI archives, the desktop app and the VS Code extension (Part 3).
+- No feature flag that changes what ships. A source build gets the same ML support as a release archive.
+
+## Part 1: ONNX always built (remove the `ml-onnx` feature)
+
+### Changes
+
+- `Cargo.toml`: drop `[features] ml-onnx`, and make `ort` and `tokenizers` normal dependencies. Remove the `[features]` table if nothing else is left in it.
+- `src/ml/mod.rs`: remove every `#[cfg(feature = "ml-onnx")]` and `#[cfg(not(feature = "ml-onnx"))]` branch (about 20), keeping the ONNX side. `pub mod onnx;` becomes unconditional. Remove `ONNX_COMPILED`.
+- `src/ml/onnx.rs`: module doc no longer says "opt-in".
+- `src/main.rs`: drop the `tier1b_compiled:` line from `ml status`. Show whether the Tier 1B model is installed instead.
+- `src/gui/views.rs`: remove the "this build does not include the `ml-onnx` feature" note and the "ml-onnx not compiled" badge.
+- `src/config.rs`: the `mode` doc comment no longer mentions `ml-onnx`.
+- `release.yml`: drop `--features ml-onnx` (until Part 2 replaces the build step).
+- Docs: `README.md` (two places), `docs/building.md`, `docs/detection.md`, the `CHANGELOG.md` entry for the next version, and `AGENTS.md`'s build section if it needs a note about the ONNX Runtime download.
+
+### Consequences to accept or handle
+
+- **Every binary links ONNX Runtime**: the CLI, `doubleagent-lsp` and the desktop app. The binaries grow by the size of the static library (tens of MB). Measure before and after, and say so in the changelog.
+- **The language server bundled in the VS Code extension needs glibc 2.38+ on Linux too.** It is built on `ubuntu-latest` today, so this matches what it already requires in practice. Say so in the extension's changelog.
+- **Building now needs network access to the ONNX Runtime download.** `ort`'s `download-binaries` fetches the prebuilt library at build time. Source builds behind a proxy or offline will fail where they didn't before. Document the `ORT_LIB_LOCATION` / system-library route in `docs/building.md`.
+- **Build time.** CI jobs get slower on a cold cache. Part 2's caching covers this.
+- Clippy and tests now cover the ONNX code on every run, which is the point.
+
+### Check
+
+- `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test`, on Windows locally and on all four platforms in CI.
+- `ml status` and the GUI settings page show no feature-flag wording.
+- `git grep -n "ml-onnx\|ONNX_COMPILED"` returns nothing outside the changelog's history.
+
+## Part 2: one build for CI and releases
+
+### Shape
+
+One reusable workflow, `build.yml` (`on: workflow_call`), owns everything that produces a shippable file. Two callers use it:
+
+| Caller | Trigger | Adds on top of `build.yml` |
+|---|---|---|
+| `rust.yml` (CI) | push to `main`, pull requests | release dry run (below), Codex plugin tests, advisories |
+| `release.yml` | `v*` tag, manual | tag guard, attestation, GitHub Release, Marketplace/Open VSX publish (Part 3) |
+
+A PR then builds the same archives and VSIX files, on the same runners and with the same commands, as a release. The only steps left untested on a PR are attestation and publishing, which don't depend on the code.
+
+### `build.yml` contents
+
+- **One platform matrix**, defined once: `windows-latest` (win32-x64, with the desktop app), `ubuntu-24.04` (linux-x64), `macos-latest` (darwin-arm64) and `macos-15-intel` (darwin-x64). Pin the Linux image rather than using `ubuntu-latest`: the glibc floor is a product decision and should change only on purpose. `fail-fast: false`, so one platform's failure doesn't hide another's.
+- **One system-package step** for Linux, taken from `rust.yml` (it has the timeouts and retries) plus `libxdo-dev` from `release.yml`.
+- **Checks**: `cargo fmt --check` (Linux only), `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
+- **Release build**: `cargo build --release --locked` for exactly the binaries each platform ships. Never a second, different build command for releases.
+- **Release checks**, moved out of `release.yml` so every PR runs them:
+  - the Linux "must not need desktop libraries" `ldd` check;
+  - the smoke test (`--version` and a scan of the repository with the example config);
+  - a glibc floor check on Linux, which reads the highest `GLIBC_x.y` symbol version the binaries need (`objdump -T`) and fails if it is above the documented floor. This turns a silent glibc bump into a deliberate one.
+- **Packaging**: the CLI archive (binaries, `models/da-linear-v1.bin.gz`, README, CHANGELOG, LICENSE, example config) and the VSIX for that platform, built from the same `doubleagent-lsp` binary. The extension then ships the language server CI tested, instead of building its own on another runner.
+- **Uploads**: archives and VSIX files as workflow artifacts. CI keeps them for a few days, so anyone can try a PR's build.
+- **Caching**:
+  - Cargo registry and `target/`, keyed by OS and `Cargo.lock` (Swatinem/rust-cache, pinned to a SHA like the other actions).
+  - The ONNX Runtime download, if `ort` puts it outside `target/`.
+  - The Tier 1A model file, keyed by its pinned SHA-256, so PRs don't download it from Hugging Face every run. The download keeps its retries for a cache miss.
+
+Debug-profile tests and the release build both run in the same job. If that makes CI too slow, the fallback is running the tests on the release profile (`cargo test --release`) and dropping the debug build. Decide from measured times, not in advance.
+
+### Release dry run in CI
+
+A small job in `rust.yml` runs the checks the release guard runs, without a tag:
+
+- `Cargo.toml` and `vscode-extension/package.json` (and its lockfile's top-level entries) carry the same version. See Part 3.
+- `CHANGELOG.md` has a `## Unreleased` section or a `## vX.Y.Z` section for that version. When the version has no release tag yet, the `## vX.Y.Z` section must exist, so a version bump without release notes fails on the PR rather than on the tag.
+- `release.yml` parses and its `needs` graph resolves (`actionlint`, pinned).
+
+The tag guards (tag on `main`, tag matches the version) stay in `release.yml`: they need the tag.
+
+Manual runs (`workflow_dispatch`) of `release.yml` keep working. They are no longer the only way to test a release.
+
+## Part 3: one release for every platform and the VS Code extension
+
+Today a release is two tags (`v1.3.0`, `vscode-v1.3.0`), two workflows (`release.yml`, `vscode.yml`), two GitHub Releases, and versions kept in step by hand. The VS Code extension ships the same language server as the CLI archives, so there is no reason for it to release separately.
+
+### One version
+
+- `Cargo.toml` is the single source of truth. `vscode-extension/package.json` and its lockfile always carry the same version; the CI dry run fails when they differ.
+- A version bump is one commit that changes all three files and renames `## Unreleased` to `## vX.Y.Z`. Add a small script (`scripts/bump-version`, or an `xtask`) that does exactly that, so nobody edits the files by hand.
+
+### One tag
+
+- Releases are tagged `vX.Y.Z` only. `vscode-v*` tags are retired: the old ones stay for history, and the guard refuses any new `vscode-v*` tag with a message pointing at `vX.Y.Z`.
+- The guard checks the tag is on `main`, matches `Cargo.toml` and `package.json`, and that `CHANGELOG.md` has its section. Today that is two guards in two workflows.
+
+### One workflow, one GitHub Release
+
+`release.yml` becomes: `guard` → `build.yml` (all platforms: archives and VSIX files) → `release`. `vscode.yml` is deleted.
+
+The `release` job:
+
+1. Downloads every artifact from `build.yml`: the four CLI archives and the four platform VSIX files.
+2. Writes `SHA256SUMS` over all of them and attests build provenance for all of them in one step.
+3. Creates one GitHub Release, `DoubleAgent vX.Y.Z`, with the notes from `CHANGELOG.md` and every archive, VSIX and `SHA256SUMS` attached.
+4. Publishes the VSIX files to the VS Code Marketplace and Open VSX, using the publishing steps and secrets that `vscode.yml` uses today.
+
+### Partial failures
+
+- Nothing is published until every platform has built, packaged and passed its checks. That is already true for the CLI and becomes true for the extension.
+- Order the publishing so a failure is easy to finish by hand: the GitHub Release first (it can be edited or re-run), then the Marketplace, then Open VSX. Each publishing step is idempotent: re-running the workflow skips a target that already has this version, instead of failing.
+- A `workflow_dispatch` input (`publish: none | github | all`) allows a rerun that only finishes the publishing, without rebuilding.
+
+### Docs and rules to update
+
+- `AGENTS.md`, Releases: one tag `vX.Y.Z` on a commit already on `main`, matching both versions; one `CHANGELOG.md` section. Remove the separate `vscode-v*` rules.
+- `vscode-extension/README.md`: packaging and publishing now happen in `release.yml`.
+- `CHANGELOG.md`: note that the extension now releases with the CLI under the same version and tag, and that `vscode-v*` tags are no longer used.
+
+## Order of work
+
+1. Part 1 on its own PR, so the ONNX change and the pipeline change can be judged separately.
+2. Add `build.yml` and switch `rust.yml` to it. CI on the PR proves the matrix, caching and packaging, and it produces archives and VSIX files to download and try.
+3. Part 3: switch `release.yml` to `build.yml`, move the extension's publishing into it, delete `vscode.yml`, and add the version bump script and the version-match check. Test with `workflow_dispatch` on the branch (no tag, `publish: none`), and compare the artifacts and archive contents with the v1.3.0 release.
+4. Add the release dry run and the glibc floor check.
+5. Update `AGENTS.md` (Build and check, Releases), `docs/building.md` and `vscode-extension/README.md` to describe the single pipeline and the single release.
+6. The first release after this (v1.4.0 or v1.3.1) uses one tag. Watch it end to end, including the Marketplace and Open VSX listings.
+
+## Open questions
+
+- **CI time and cost.** Four platforms building release binaries on every PR, macOS Intel included, is slower and costs more runner minutes. Option: run the full matrix on PRs and pushes to `main`, and skip only the macOS Intel package on draft PRs. Decide after measuring.
+- **Hugging Face in CI.** With the cache, a PR touches Hugging Face only when the pinned model changes. If that still fails too often, mirror the model as a release asset of this repository and download it from there.
+- **Linux glibc floor.** It is 2.39 now (v1.3.0). If older distributions matter later, the options are: build ONNX Runtime from source on an older image, use `ort`'s `load-dynamic` with Microsoft's `libonnxruntime.so` (built for older glibc), or ship a second Linux archive. All are out of scope here.
