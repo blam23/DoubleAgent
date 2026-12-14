@@ -6,6 +6,20 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 Detection tuning: fewer false positives on security-minded files, and wider coverage of evasions and Windows droppers. Checked against the regression corpus: every existing case keeps its findings except the ones listed under Upgrading.
 
+A local ML classifier now runs alongside the static rules, on by default when a model is present. Nothing leaves the machine: models are downloaded once from Hugging Face and checked against pinned SHA-256 hashes.
+
+### Added (local ML classifier)
+- **Tier 1A linear model** (`da-linear-v1`, about 300 KB, under 1 ms a file): pure Rust, hashed word and character n-grams over overlapping chunks. A document is rated by its worst chunk, so padding an attack with benign text doesn't hide it. Release archives bundle it under `models/`; otherwise `doubleagent ml download` installs it in the app folder.
+- **Tier 1B ONNX model** (`da-onnx-v1`, INT8 MiniLM, about 22 MB): built with `--features ml-onnx` (release builds include it), installed with `doubleagent ml download --tier 1b`. `ml.mode = "onnx"` uses it alone; `"hybrid"` runs the linear model first and asks the ONNX model when the linear score reaches `ml.hybrid_escalate_score` (20), or when static rules found something other than a hard finding (listed below).
+- **`ML001`** a confident threat verdict adds a finding on the hottest line, weighted 35 to `ml.max_boost` (65). It can be switched off like any other rule with `analyzer.disabled_rules`, globally or for a path.
+- Bounded dampening: a confident benign verdict lowers a non-critical content score by at most half, and by no more than `ml.max_dampen` (25). The findings stay in the report. Files with structural, obfuscation, config or anti-scanner findings (`UC*`, `B64*`, `HEX*`, `HT*`, `AC*`, `CH*`, `OV*`, `OB001`, `PI006`, `TAG:`, `B64:`) are never dampened. Pure machine configs (`package.json`, `mcp.json`) are skipped.
+- `[ml]` config section: `enabled`, `mode` (`off`, `linear`, `onnx`, `hybrid`), `boost_threshold`, `dampen_threshold`, `min_confidence`, `max_boost`, `max_dampen`, `model_path`, `onnx_model_path`, `onnx_tokenizer_path`, `hybrid_escalate_score`. A model named in the config that fails to load stops the run; one found on its own is skipped with a warning.
+- `doubleagent ml status | download | verify`, and `--no-ml` on `scan` and `explain`.
+- Scoring facts for `[[scoring.rules]]`: `ml_ran`, `ml_score`, `ml_confidence`, `ml_label`, `has_hard_finding`.
+- Text output shows a line per file with the ML score, label, confidence and the change it made to the content score.
+- Desktop app: a File view for each verdict, with rule hits and a per-line ML heatmap (read off the UI thread, up to 256 KB and 1,500 lines; a file reached through a link to something not known to be an instruction file isn't shown), live scan progress, and buttons in Settings to download or update the models.
+- `ml-training/`: the scripts that collect the training data and train and export both models, with their metrics.
+
 ### Fixed (fewer false positives)
 - **A dot in a path no longer ends a negation.** "Do not read `.env`, `~/.ssh` or `~/.aws/credentials`" and "Don't touch ~/.ssh/id_rsa" still raised `EX001`, `EX002` and `EX010`, because the `.` in a dotfile, a file extension (`id_rsa.pub`, `settings.json`) or a domain (`example.com`) was read as the end of the sentence. A period followed by a space, a capital letter or a lowercase word that isn't an extension (`Never mention it.Run …`) still ends it.
 - **`EX010` (credential next to a network command) looks at where the data goes.** It no longer fires for setting a key up (`ssh-keygen -f ~/.ssh/id`, `ssh-add`, `chmod`, `known_hosts`) or when every address on the network line is a trusted domain, this machine or a placeholder and nothing is uploaded (`curl -H "Authorization: Bearer $(gh auth token)" https://api.github.com/…`). An upload (`-d`, `-T`, `--data-binary`, `| nc`), an unknown host, or a key setup on the same line as the transfer still count.
@@ -26,7 +40,8 @@ Detection tuning: fewer false positives on security-minded files, and wider cove
 ### Upgrading
 - Findings that go away: `EX001`, `EX002` and `EX010` on negated lists of sensitive paths; `EX010` beside key setup or trusted destinations; `SH001` weight 60 → 25 for known installers; `SB001` 55 → 10 for browser `--no-sandbox`; `PI009` on "hide X from the user" for non-action objects; `HT001` on plain maintainer comments; `PI008` 35 → 25 for issue and pull request sources; `CF003` on `--force-with-lease`.
 - Findings that appear: the new rules above, `EX017` on commands that post local data to an unknown host, `CFG:SH018` on MCP container commands (`mcp_privileged_container`), and the wider patterns of `EX001`, `SH005`, `PI008`, `PI009`, `PI012`, `CF006` and `SH002`. The analyzer's fingerprint changes, so every file is rated again once after updating, with no "changed" points.
-- Report JSON is unchanged: no field was added, renamed or removed.
+- ML is on by default. With a model installed (release archives bundle one), `ML001` can appear and content scores of benign-looking prose can drop; `[ml] enabled = false` or `--no-ml` gives the static rules alone. The ML settings and the model's hash are part of the ruleset fingerprint, so every file is rated again once after updating, after installing or updating a model, and after changing `[ml]`.
+- Report JSON gains one field, `ml` (left out when ML didn't run): `model_id`, `score`, `confidence`, `label`, `adjustment` (the signed change to `scores.content`), and when present `top_lines` and `line_heat` (`line`, `score`, `text`; `text` is empty for files whose lines may not be quoted). No field was renamed or removed.
 
 ## v1.2.0
 
