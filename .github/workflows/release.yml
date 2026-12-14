@@ -62,8 +62,8 @@ jobs:
         include:
           # The desktop app ships on Windows only for now; the CLI and language server everywhere.
           - { os: windows-latest, target: win32-x64, ext: .exe, gui: true }
-          # The oldest supported runner, so the binaries need the oldest glibc.
-          - { os: ubuntu-22.04, target: linux-x64, ext: "", gui: false }
+          # Built on Ubuntu 24.04 (glibc 2.39): ONNX Runtime's prebuilt library (Tier 1B) needs glibc 2.38 or later.
+          - { os: ubuntu-24.04, target: linux-x64, ext: "", gui: false }
           - { os: macos-latest, target: darwin-arm64, ext: "", gui: false }
           - { os: macos-15-intel, target: darwin-x64, ext: "", gui: false }
     runs-on: ${{ matrix.os }}
