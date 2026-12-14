@@ -7,7 +7,7 @@ DoubleAgent separates **static content rules** (what a file says) from **provena
 Every built-in rule's ID, MITRE ATLAS mapping, title, weight, reason, and regex lives in [`src/rules/analyzer.toml`](../src/rules/analyzer.toml) (compiled into the binary).
 
 - Rule IDs are public and never renumbered or reused.
-- Disable a rule globally via `analyzer.disabled_rules`, or scope exclusions to specific paths with optional expiry dates:
+- Disable a rule (including `ML001`) globally via `analyzer.disabled_rules`, or scope exclusions to specific paths with optional expiry dates:
 
 ```toml
 [[analyzer.overrides]]

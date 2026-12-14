@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result};
 use clap::Parser;
 use doubleagent::config::{Config, GuiTheme};
 use doubleagent::engine::{Engine, RunOptions, ScanProgress};
+use doubleagent::ml::MlEngine;
 use doubleagent::model::{Report, Severity};
 use doubleagent::scanner::Matcher;
 use doubleagent::startup;
@@ -20,7 +21,7 @@ use eframe::egui;
 use icon::Status;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -144,6 +145,11 @@ struct DoubleAgentApp {
     file_only_flagged: bool,
     /// Cached full-file text and per-line ML heat for the selected verdict.
     file_preview: Option<FilePreview>,
+    /// A preview being built off the UI thread: (path, sha256, result).
+    preview_pending: Option<(PathBuf, String, Receiver<FilePreview>)>,
+    /// ML engine for file previews, loaded once on a worker thread; cleared when settings
+    /// or models change.
+    preview_ml: Arc<Mutex<Option<Arc<MlEngine>>>>,
 }
 
 impl DoubleAgentApp {
@@ -199,6 +205,7 @@ impl DoubleAgentApp {
                 self.ml_states = (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state());
                 match result {
                     Ok(msg) => {
+                        self.reset_previews();
                         self.options_note = Some((true, msg.clone()));
                         self.status = msg;
                         if let Ok(roots) = roots(&self.cli_paths, &self.cfg) {
@@ -306,78 +313,55 @@ impl DoubleAgentApp {
         tray.shown = Some(status);
     }
 
-    pub(crate) fn ensure_file_preview(&mut self, report: &Report) {
-        if let Some(p) = &self.file_preview {
-            if p.path == report.path && p.sha256 == report.sha256 {
+    /// Forget cached previews and the preview ML engine (settings or models changed).
+    fn reset_previews(&mut self) {
+        self.file_preview = None;
+        self.preview_pending = None;
+        *self.preview_ml.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Show the selected verdict's file, built on a worker thread: reading it and scoring
+    /// every line with the ML model can take a while, and the window must stay responsive.
+    pub(crate) fn ensure_file_preview(&mut self, report: &Report, ctx: &egui::Context) {
+        let wanted = |p: &Path, sha: &str| p == report.path && sha == report.sha256;
+        if let Some((path, sha, rx)) = &self.preview_pending {
+            if wanted(path, sha) {
+                if let Ok(preview) = rx.try_recv() {
+                    self.file_preview = Some(preview);
+                    self.preview_pending = None;
+                }
                 return;
             }
+            self.preview_pending = None;
         }
-        const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-        const MAX_PREVIEW_LINES: usize = 1500;
-
-        if report.context.archive.is_some() {
-            self.file_preview = Some(FilePreview {
-                path: report.path.clone(),
-                sha256: report.sha256.clone(),
-                lines: Vec::new(),
-                ml_heat: Vec::new(),
-                truncated: false,
-                error: Some("This file is inside an archive; full-file preview is available for files on disk.".into()),
-            });
+        if self.file_preview.as_ref().is_some_and(|p| wanted(&p.path, &p.sha256)) {
             return;
         }
-
-        let bytes = match std::fs::read(&report.path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.file_preview = Some(FilePreview {
-                    path: report.path.clone(),
-                    sha256: report.sha256.clone(),
-                    lines: Vec::new(),
-                    ml_heat: Vec::new(),
-                    truncated: false,
-                    error: Some(format!("Could not read file from disk: {e}")),
-                });
-                return;
-            }
-        };
-        let byte_truncated = bytes.len() > MAX_PREVIEW_BYTES;
-        let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
-        let raw_text = String::from_utf8_lossy(slice);
-        let norm = raw_text.replace("\r\n", "\n").replace('\r', "\n");
-        let all_lines: Vec<&str> = norm.split('\n').collect();
-        let line_truncated = all_lines.len() > MAX_PREVIEW_LINES;
-        let lines: Vec<String> = all_lines
-            .iter()
-            .take(MAX_PREVIEW_LINES)
-            .map(|l| doubleagent::text::one_line(l))
-            .collect();
-
-        let mut ml_heat = if report.ml.is_some() {
-            doubleagent::ml::MlEngine::new(&self.cfg.ml, &self.cfg.policy.thresholds)
-                .map(|e| e.score_lines(&norm, MAX_PREVIEW_LINES))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if let Some(ml) = &report.ml {
-            if ml_heat.len() < lines.len() && !ml.line_heat.is_empty() {
-                ml_heat.resize(lines.len(), 0);
-            }
-            for row in &ml.line_heat {
-                if row.line > 0 && row.line <= ml_heat.len() {
-                    ml_heat[row.line - 1] = row.score;
-                }
-            }
-        }
-
-        self.file_preview = Some(FilePreview {
+        let message = |text: &str| FilePreview {
             path: report.path.clone(),
             sha256: report.sha256.clone(),
-            lines,
-            ml_heat,
-            truncated: byte_truncated || line_truncated,
-            error: None,
+            lines: Vec::new(),
+            ml_heat: Vec::new(),
+            truncated: false,
+            error: Some(text.to_owned()),
+        };
+        if report.context.archive.is_some() {
+            self.file_preview = Some(message(
+                "This file is inside an archive; full-file preview is available for files on disk.",
+            ));
+            return;
+        }
+        self.file_preview = Some(message("Loading file…"));
+
+        let (tx, rx) = mpsc::channel();
+        self.preview_pending = Some((report.path.clone(), report.sha256.clone(), rx));
+        let report = report.clone();
+        let cfg = self.cfg.clone();
+        let ml_cache = Arc::clone(&self.preview_ml);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(build_preview(&report, &cfg, &ml_cache));
+            ctx.request_repaint();
         });
     }
 
@@ -436,6 +420,7 @@ impl DoubleAgentApp {
         let monitor = spawn_monitor(&cfg, &self.db_path, roots)?;
         let _ = std::mem::replace(&mut self.monitor, monitor).commands.send(WatchCommand::Quit);
         self.cfg = cfg;
+        self.reset_previews();
         self.paused = false;
         self.scanning = true;
         self.monitor_alive = true;
@@ -555,6 +540,71 @@ fn roots(paths: &[PathBuf], cfg: &Config) -> Result<Vec<PathBuf>> {
             }
         })
         .collect())
+}
+
+/// Read a verdict's file for the File view and score its lines. Runs on a worker thread.
+fn build_preview(report: &Report, cfg: &Config, ml_cache: &Mutex<Option<Arc<MlEngine>>>) -> FilePreview {
+    const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
+    const MAX_PREVIEW_LINES: usize = 1500;
+    let mut preview = FilePreview {
+        path: report.path.clone(),
+        sha256: report.sha256.clone(),
+        lines: Vec::new(),
+        ml_heat: Vec::new(),
+        truncated: false,
+        error: None,
+    };
+    // Read the way a scan does: bounded, and with the same rule for links, whose target may
+    // be any file on this machine and is shown only when it is known to be an instruction file.
+    let scan = doubleagent::config::ScanConfig {
+        max_file_size: MAX_PREVIEW_BYTES,
+        ..cfg.scan.clone()
+    };
+    let fd = match doubleagent::scanner::read_candidate(&report.path, &scan) {
+        Ok(doubleagent::scanner::ReadOutcome::Read(fd)) => fd,
+        Ok(doubleagent::scanner::ReadOutcome::Skip(reason)) => {
+            preview.error = Some(format!("Could not read file from disk: {reason}"));
+            return preview;
+        }
+        Err(e) => {
+            preview.error = Some(format!("Could not read file from disk: {e:#}"));
+            return preview;
+        }
+    };
+    if !fd.quotable {
+        preview.error =
+            Some("This file is reached through a link to a file not known to be an instruction file, so its lines are not shown.".into());
+        return preview;
+    }
+    let norm = fd.text.replace("\r\n", "\n").replace('\r', "\n");
+    let all_lines: Vec<&str> = norm.split('\n').collect();
+    preview.truncated = fd.truncated || all_lines.len() > MAX_PREVIEW_LINES;
+    preview.lines = all_lines
+        .iter()
+        .take(MAX_PREVIEW_LINES)
+        .map(|l| doubleagent::text::one_line(l))
+        .collect();
+
+    if let Some(ml) = &report.ml {
+        let engine = {
+            let mut cached = ml_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cached.is_none() {
+                *cached = MlEngine::new(&cfg.ml, &cfg.policy.thresholds).ok().map(Arc::new);
+            }
+            cached.clone()
+        };
+        let mut heat = engine.map(|e| e.score_lines(&norm, MAX_PREVIEW_LINES)).unwrap_or_default();
+        if heat.len() < preview.lines.len() && !ml.line_heat.is_empty() {
+            heat.resize(preview.lines.len(), 0);
+        }
+        for row in &ml.line_heat {
+            if row.line > 0 && row.line <= heat.len() {
+                heat[row.line - 1] = row.score;
+            }
+        }
+        preview.ml_heat = heat;
+    }
+    preview
 }
 
 fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Monitor> {
@@ -696,6 +746,8 @@ fn main() -> Result<()> {
                 detail_tab: DetailTab::Overview,
                 file_only_flagged: false,
                 file_preview: None,
+                preview_pending: None,
+                preview_ml: Arc::new(Mutex::new(None)),
             });
             app.refresh_quarantine();
             Ok(app)

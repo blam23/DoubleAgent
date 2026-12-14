@@ -66,7 +66,11 @@ impl Env {
 
     /// Git is never consulted, so results don't depend on where the temp folder is.
     fn set_config(&self, text: &str) {
-        std::fs::write(&self.config, format!("{text}\n[provenance]\nuse_git = false\n")).unwrap();
+        std::fs::write(
+            &self.config,
+            format!("{text}\n[provenance]\nuse_git = false\n[ml]\nenabled = false\n"),
+        )
+        .unwrap();
     }
 
     fn rogue_file(&self) -> PathBuf {

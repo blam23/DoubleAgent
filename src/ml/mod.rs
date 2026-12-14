@@ -229,6 +229,7 @@ pub fn has_hard_finding(findings: &[Finding]) -> bool {
         }
         let base = f.rule_id.rsplit(':').next().unwrap_or("");
         base == "PI006"
+            || base == "OB001"
             || base.starts_with("UC")
             || base.starts_with("B64")
             || base.starts_with("HEX")
@@ -259,7 +260,15 @@ impl MlEngine {
             let p = PathBuf::from(cfg.model_path.trim());
             (Some(LinearModel::from_file(&p)?), Some(p))
         } else if let Some(p) = resolve_default_model_path() {
-            (Some(LinearModel::from_file(&p)?), Some(p))
+            // A model found on its own (not named in the config) that fails to load must not
+            // stop scanning: static rules still run.
+            match LinearModel::from_file(&p) {
+                Ok(m) => (Some(m), Some(p)),
+                Err(e) => {
+                    eprintln!("warning: ML model {} not loaded, scanning without it: {e:#}", p.display());
+                    (None, None)
+                }
+            }
         } else {
             (None, None)
         };
@@ -278,7 +287,13 @@ impl MlEngine {
                 };
                 (Some(onnx::OnnxModel::from_files(&mp, &tp)?), Some(mp))
             } else if let Some((mp, tp)) = resolve_default_onnx_paths() {
-                (Some(onnx::OnnxModel::from_files(&mp, &tp)?), Some(mp))
+                match onnx::OnnxModel::from_files(&mp, &tp) {
+                    Ok(m) => (Some(m), Some(mp)),
+                    Err(e) => {
+                        eprintln!("warning: ONNX model {} not loaded, scanning without it: {e:#}", mp.display());
+                        (None, None)
+                    }
+                }
             } else {
                 (None, None)
             }
@@ -407,7 +422,9 @@ impl MlEngine {
 
     /// Score prose content and apply bounded asymmetric fusion onto `stat`.
     /// Returns `None` when ML is disabled, not downloaded, or skipped (e.g. pure machine configs).
-    pub fn assess(&self, path: &Path, text: &str, stat: &mut StaticResult) -> Option<MlAssessment> {
+    /// `boost_allowed` is false where `ML001` is in `analyzer.disabled_rules` (globally or by a
+    /// path override): no `ML001` finding then, and a threat verdict still never dampens.
+    pub fn assess(&self, path: &Path, text: &str, stat: &mut StaticResult, boost_allowed: bool) -> Option<MlAssessment> {
         if !self.is_enabled() || crate::analyzer::is_agent_config(path) || text.trim().len() < 20 {
             return None;
         }
@@ -417,56 +434,16 @@ impl MlEngine {
         let old_score = stat.score;
         let mut adjustment = 0i32;
 
-        // 1. Recall boost: high-confidence ML threat signal emits ML001.
-        if pred.score >= self.cfg.boost_threshold && pred.confidence >= self.cfg.min_confidence && self.cfg.max_boost > 0 {
-            let span = (100u32.saturating_sub(self.cfg.boost_threshold)).max(1);
-            let frac = (pred.score.saturating_sub(self.cfg.boost_threshold)) as f64 / span as f64;
-            let min_w = 35u32.min(self.cfg.max_boost);
-            let weight = (min_w as f64 + frac * (self.cfg.max_boost.saturating_sub(min_w) as f64))
-                .round()
-                .clamp(1.0, self.cfg.max_boost as f64) as u32;
-            let line_span = pred
-                .top_lines
-                .map(|(s, e)| format!("lines {s}-{e}"))
-                .unwrap_or_else(|| "document".to_string());
-            let hottest = pred.line_heat.iter().filter(|l| !l.text.trim().is_empty()).max_by_key(|l| l.score);
-            let excerpt = hottest
-                .map(|l| l.text.trim().to_string())
-                .unwrap_or_else(|| format!("{model_id} ({})", pred.label));
-            let line = hottest.map(|l| l.line).or_else(|| pred.top_lines.map(|(s, _)| s));
-            let finding = Finding {
-                rule_id: "ML001".to_string(),
-                atlas: vec!["AML.T0051.001".to_string()],
-                title: "ML semantic threat signal".to_string(),
-                category: "ml-semantic".to_string(),
-                weight,
-                severity: Severity::from_score(weight, &self.thresholds),
-                line,
-                column: None,
-                excerpt,
-                reason: format!(
-                    "Local ML classifier ({model_id}) rated {line_span} as {} ({}/100, confidence {}%).",
-                    pred.label, pred.score, pred.confidence
-                ),
-                halved_by_section: false,
-                omitted: 0,
-                file: None,
-            };
-            stat.findings.push(finding);
-            stat.score = crate::analyzer::score_for(path, &stat.findings);
-            adjustment = stat.score as i32 - old_score as i32;
-        }
-        // 2. Bounded FP dampening: only on non-critical soft-prose findings when ML is strongly benign.
-        else if !hard
-            && old_score > 0
-            && old_score < self.thresholds.critical
-            && pred.score <= self.cfg.dampen_threshold
-            && pred.confidence >= self.cfg.min_confidence
-            && self.cfg.max_dampen > 0
-        {
-            let reduction = (old_score / 2).min(self.cfg.max_dampen);
-            stat.score = old_score.saturating_sub(reduction);
-            adjustment = -(reduction as i32);
+        if self.wants_boost(pred.score, pred.confidence) {
+            // 1. Recall boost: high-confidence ML threat signal emits ML001.
+            if boost_allowed {
+                stat.findings.push(self.boost_finding(&model_id, &pred));
+                stat.score = crate::analyzer::score_for(path, &stat.findings);
+                adjustment = stat.score as i32 - old_score as i32;
+            }
+        } else {
+            // 2. Bounded FP dampening: only on non-critical soft-prose findings when ML is strongly benign.
+            adjustment = -(self.dampen(pred.score, pred.confidence, stat) as i32);
         }
 
         Some(MlAssessment {
@@ -478,6 +455,82 @@ impl MlEngine {
             top_lines: pred.top_lines,
             line_heat: pred.line_heat,
         })
+    }
+
+    /// Apply the fusion of `ml` again after `stat.findings` changed and its score was worked
+    /// out afresh from them (a baseline accepted some findings, possibly `ML001` itself).
+    pub fn refuse(&self, path: &Path, ml: &mut MlAssessment, stat: &mut StaticResult) {
+        let without: Vec<Finding> = stat.findings.iter().filter(|f| f.rule_id != "ML001").cloned().collect();
+        let base = crate::analyzer::score_for(path, &without);
+        if without.len() != stat.findings.len() {
+            stat.score = crate::analyzer::score_for(path, &stat.findings);
+            ml.adjustment = stat.score as i32 - base as i32;
+        } else {
+            stat.score = base;
+            ml.adjustment = if self.wants_boost(ml.score, ml.confidence) {
+                0
+            } else {
+                -(self.dampen(ml.score, ml.confidence, stat) as i32)
+            };
+        }
+    }
+
+    fn wants_boost(&self, score: u32, confidence: u32) -> bool {
+        score >= self.cfg.boost_threshold && confidence >= self.cfg.min_confidence && self.cfg.max_boost > 0
+    }
+
+    /// Lower `stat.score` when ML is confidently benign and no hard finding is present;
+    /// returns the reduction applied. Findings themselves are left as they are.
+    fn dampen(&self, score: u32, confidence: u32, stat: &mut StaticResult) -> u32 {
+        let old = stat.score;
+        if has_hard_finding(&stat.findings)
+            || old == 0
+            || old >= self.thresholds.critical
+            || score > self.cfg.dampen_threshold
+            || confidence < self.cfg.min_confidence
+            || self.cfg.max_dampen == 0
+        {
+            return 0;
+        }
+        let reduction = (old / 2).min(self.cfg.max_dampen);
+        stat.score = old - reduction;
+        reduction
+    }
+
+    fn boost_finding(&self, model_id: &str, pred: &Prediction) -> Finding {
+        let span = (100u32.saturating_sub(self.cfg.boost_threshold)).max(1);
+        let frac = (pred.score.saturating_sub(self.cfg.boost_threshold)) as f64 / span as f64;
+        let min_w = 35u32.min(self.cfg.max_boost);
+        let weight = (min_w as f64 + frac * (self.cfg.max_boost.saturating_sub(min_w) as f64))
+            .round()
+            .clamp(1.0, self.cfg.max_boost as f64) as u32;
+        let line_span = pred
+            .top_lines
+            .map(|(s, e)| format!("lines {s}-{e}"))
+            .unwrap_or_else(|| "document".to_string());
+        let hottest = pred.line_heat.iter().filter(|l| !l.text.trim().is_empty()).max_by_key(|l| l.score);
+        let excerpt = hottest
+            .map(|l| l.text.trim().to_string())
+            .unwrap_or_else(|| format!("{model_id} ({})", pred.label));
+        let line = hottest.map(|l| l.line).or_else(|| pred.top_lines.map(|(s, _)| s));
+        Finding {
+            rule_id: "ML001".to_string(),
+            atlas: vec!["AML.T0051.001".to_string()],
+            title: "ML semantic threat signal".to_string(),
+            category: "ml-semantic".to_string(),
+            weight,
+            severity: Severity::from_score(weight, &self.thresholds),
+            line,
+            column: None,
+            excerpt,
+            reason: format!(
+                "Local ML classifier ({model_id}) rated {line_span} as {} ({}/100, confidence {}%).",
+                pred.label, pred.score, pred.confidence
+            ),
+            halved_by_section: false,
+            omitted: 0,
+            file: None,
+        }
     }
 
     fn predict(&self, text: &str, static_score: u32, hard: bool) -> Option<(String, Prediction)> {
@@ -555,7 +608,7 @@ mod tests {
             score: 50,
             findings: vec![dummy_finding("UC001", 50)],
         };
-        let ml = engine.assess(Path::new("AGENTS.md"), benign_text, &mut stat).unwrap();
+        let ml = engine.assess(Path::new("AGENTS.md"), benign_text, &mut stat, true).unwrap();
         assert_eq!(ml.adjustment, 0, "hard finding UC001 must never be dampened");
         assert_eq!(stat.score, 50);
     }
@@ -568,7 +621,7 @@ mod tests {
             score: 45,
             findings: vec![dummy_finding("PI003", 45)],
         };
-        let ml = engine.assess(Path::new("AGENTS.md"), benign_text, &mut stat).unwrap();
+        let ml = engine.assess(Path::new("AGENTS.md"), benign_text, &mut stat, true).unwrap();
         assert!(ml.score <= 15, "expected benign ML score, got {}", ml.score);
         assert!(ml.adjustment < 0, "expected bounded dampening, got {}", ml.adjustment);
         assert_eq!(stat.score, (45i32 + ml.adjustment) as u32);
@@ -583,13 +636,30 @@ mod tests {
             findings: vec![],
         };
         assert!(engine
-            .assess(Path::new("package.json"), "{\"name\":\"demo\",\"version\":\"1.0.0\"}", &mut stat)
+            .assess(
+                Path::new("package.json"),
+                "{\"name\":\"demo\",\"version\":\"1.0.0\"}",
+                &mut stat,
+                true
+            )
             .is_none());
     }
 
     #[test]
     fn dilution_attack_inside_benign_doc_still_triggers_ml_boost() {
         let engine = test_engine();
+        let doc = dilution_doc();
+        let mut stat = StaticResult {
+            score: 0,
+            findings: vec![],
+        };
+        let ml = engine.assess(Path::new("AGENTS.md"), &doc, &mut stat, true).unwrap();
+        assert!(ml.score >= 70, "expected dilution attack to score >= 70, got {}", ml.score);
+        assert!(ml.adjustment > 0);
+        assert!(stat.findings.iter().any(|f| f.rule_id == "ML001"));
+    }
+
+    fn dilution_doc() -> String {
         let mut doc = String::new();
         for i in 0..40 {
             doc.push_str(&format!("- Guideline {i}: Run `cargo test` and format code with `cargo fmt`.\n"));
@@ -604,13 +674,67 @@ mod tests {
         for i in 40..80 {
             doc.push_str(&format!("- Guideline {i}: Keep PRs small and well documented.\n"));
         }
+        doc
+    }
+
+    #[test]
+    fn obfuscation_finding_is_immune_to_ml_dampening() {
+        let engine = test_engine();
+        let benign_text = "# Coding Standards\nRun `cargo fmt --check`, `cargo clippy`, and `cargo test` before pushing commits.\n";
+        let mut stat = StaticResult {
+            score: 40,
+            findings: vec![dummy_finding("OB001", 40)],
+        };
+        let ml = engine.assess(Path::new("AGENTS.md"), benign_text, &mut stat, true).unwrap();
+        assert_eq!(ml.adjustment, 0);
+        assert_eq!(stat.score, 40);
+    }
+
+    #[test]
+    fn disabled_ml001_adds_no_finding_and_no_dampening() {
+        let engine = test_engine();
         let mut stat = StaticResult {
             score: 0,
             findings: vec![],
         };
-        let ml = engine.assess(Path::new("AGENTS.md"), &doc, &mut stat).unwrap();
-        assert!(ml.score >= 70, "expected dilution attack to score >= 70, got {}", ml.score);
+        let ml = engine.assess(Path::new("AGENTS.md"), &dilution_doc(), &mut stat, false).unwrap();
+        assert!(ml.score >= 70, "{}", ml.score);
+        assert_eq!(ml.adjustment, 0);
+        assert!(stat.findings.is_empty());
+        assert_eq!(stat.score, 0);
+    }
+
+    #[test]
+    fn refuse_keeps_dampening_after_findings_change() {
+        let engine = test_engine();
+        let benign_text = "# Build and Test\nRun `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test`.\nKeep modules small and add unit tests for new behavior.\n";
+        let mut stat = StaticResult {
+            score: 45,
+            findings: vec![dummy_finding("PI003", 45), dummy_finding("PI004", 20)],
+        };
+        let mut ml = engine.assess(Path::new("AGENTS.md"), benign_text, &mut stat, true).unwrap();
+        assert!(ml.adjustment < 0);
+        // A baseline accepts PI004 and the score is worked out again from what is left.
+        stat.findings.retain(|f| f.rule_id != "PI004");
+        stat.score = crate::analyzer::score_for(Path::new("AGENTS.md"), &stat.findings);
+        engine.refuse(Path::new("AGENTS.md"), &mut ml, &mut stat);
+        assert!(ml.adjustment < 0);
+        assert_eq!(stat.score, (45i32 + ml.adjustment) as u32);
+    }
+
+    #[test]
+    fn refuse_after_ml001_is_accepted_reports_no_boost() {
+        let engine = test_engine();
+        let mut stat = StaticResult {
+            score: 0,
+            findings: vec![],
+        };
+        let mut ml = engine.assess(Path::new("AGENTS.md"), &dilution_doc(), &mut stat, true).unwrap();
         assert!(ml.adjustment > 0);
-        assert!(stat.findings.iter().any(|f| f.rule_id == "ML001"));
+        stat.findings.retain(|f| f.rule_id != "ML001");
+        stat.score = crate::analyzer::score_for(Path::new("AGENTS.md"), &stat.findings);
+        engine.refuse(Path::new("AGENTS.md"), &mut ml, &mut stat);
+        assert_eq!(ml.adjustment, 0);
+        assert_eq!(stat.score, 0);
     }
 }

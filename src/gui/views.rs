@@ -1164,7 +1164,7 @@ impl DoubleAgentApp {
         match self.detail_tab {
             DetailTab::Overview => findings_view(ui, report),
             DetailTab::File => {
-                self.ensure_file_preview(report);
+                self.ensure_file_preview(report, &ui.ctx().clone());
                 if let Some(preview) = &self.file_preview {
                     file_heatmap_view(ui, report, preview, &mut self.file_only_flagged);
                 }

@@ -340,6 +340,14 @@ impl Analyzer {
         !self.disabled.contains(id)
     }
 
+    /// Is rule `id` on for `path`: not in `disabled_rules` nor in an override that matches it.
+    /// For findings added after analysis (`ML001`).
+    pub fn rule_enabled_at(&self, path: &Path, id: &str) -> bool {
+        let id = id.to_ascii_uppercase();
+        let slash = crate::scanner::slash_path(path);
+        self.enabled(&id) && !self.overrides.iter().any(|(g, ids)| ids.contains(&id) && g.is_match(&slash))
+    }
+
     /// A rule's normal weight, by bare ID (`EX003`, not `IMP:EX003`). A finding below it
     /// was halved (documentation fence, committed import).
     pub fn nominal_weight(&self, id: &str) -> Option<u32> {

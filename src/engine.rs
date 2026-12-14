@@ -496,7 +496,8 @@ impl<'a> Engine<'a> {
     }
 
     /// Drop findings a baseline accepts and score the rest. Returns how many were dropped.
-    fn accept(&self, trust: &RepoTrust, path: &Path, stat: &mut StaticResult) -> usize {
+    /// The ML fusion in `ml` is applied again to what is left, as the score is worked out afresh.
+    fn accept(&self, trust: &RepoTrust, path: &Path, stat: &mut StaticResult, ml: Option<&mut MlAssessment>) -> usize {
         if stat.findings.is_empty() {
             return 0;
         }
@@ -507,6 +508,9 @@ impl<'a> Engine<'a> {
             .sum();
         if removed > 0 {
             stat.score = crate::analyzer::score_for(path, &stat.findings);
+            if let Some(ml) = ml {
+                self.ml.refuse(path, ml, stat);
+            }
         }
         removed
     }
@@ -641,7 +645,7 @@ impl<'a> Engine<'a> {
         };
         let ctx = enricher.enrich(&fd);
         let (mut st, targets) = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
-        self.accept(&allow.trust, path, &mut st);
+        self.accept(&allow.trust, path, &mut st, None);
         let effective = effective_of(&fd, &targets);
         let trusted = (ctx.git_tracked == Some(true) && ctx.git_dirty != Some(true))
             || allow.pin(path).map(|r| r.sha256.as_deref() == Some(&effective)).unwrap_or(false);
@@ -677,8 +681,10 @@ impl<'a> Engine<'a> {
 
         let ctx = enricher.enrich(&fd);
         let (mut stat, targets) = analyze_with_references(&self.analyzer, enricher, &self.cfg.scan, &fd, &ctx);
-        let ml = self.ml.assess(path, &fd.text, &mut stat);
-        let accepted = self.accept(&allow.trust, path, &mut stat);
+        let mut ml = self
+            .ml
+            .assess(path, &fd.text, &mut stat, self.analyzer.rule_enabled_at(path, "ML001"));
+        let accepted = self.accept(&allow.trust, path, &mut stat, ml.as_mut());
         let effective = effective_of(&fd, &targets);
         let parents: Vec<ParentInfo> = ctx.parents.iter().filter_map(|p| self.parent_info(enricher, allow, p)).collect();
         let parent_refs: Vec<&ParentInfo> = parents.iter().collect();
@@ -834,7 +840,12 @@ impl<'a> Engine<'a> {
                                             let ctx = enricher.enrich_archived(fd, p);
                                             let extra = contents.companions(fd, p, analyzer);
                                             let mut stat = analyze_with(analyzer, scan_cfg, fd, extra);
-                                            let ml = ml_engine.assess(&fd.path, &fd.text, &mut stat);
+                                            let ml = ml_engine.assess(
+                                                &fd.path,
+                                                &fd.text,
+                                                &mut stat,
+                                                analyzer.rule_enabled_at(&fd.path, "ML001"),
+                                            );
                                             Analyzed::new(fd.clone(), stat, ml, ctx, vec![])
                                         }));
                                         // Locked or damaged entries hide what they hold: say so.
@@ -855,7 +866,8 @@ impl<'a> Engine<'a> {
                                     Ok(ReadOutcome::Read(fd)) => {
                                         let ctx = enricher.enrich(&fd);
                                         let (mut stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
-                                        let ml = ml_engine.assess(&fd.path, &fd.text, &mut stat);
+                                        let ml =
+                                            ml_engine.assess(&fd.path, &fd.text, &mut stat, analyzer.rule_enabled_at(&fd.path, "ML001"));
                                         a.push(Analyzed::new(fd, stat, ml, ctx, targets));
                                     }
                                     Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
@@ -906,7 +918,7 @@ impl<'a> Engine<'a> {
         }
         // Accepted findings go before anything is scored, acted on or recorded.
         for a in &mut analyzed {
-            a.accepted = self.accept(&allow.trust, &a.fd.path, &mut a.stat);
+            a.accepted = self.accept(&allow.trust, &a.fd.path, &mut a.stat, a.ml.as_mut());
             out.accepted += a.accepted;
         }
 
@@ -1166,6 +1178,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut cfg = Config::default();
         cfg.provenance.use_git = false;
+        // A model the user downloaded must not change results.
+        cfg.ml.enabled = false;
         let store = Store::open(&tmp.path().join("state.db")).unwrap();
         Fixture { tmp, root, cfg, store }
     }

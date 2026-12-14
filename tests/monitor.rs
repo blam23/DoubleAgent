@@ -69,6 +69,8 @@ impl Monitor {
         // Only live events and commands can trigger work during a test.
         cfg.watch.reconcile_minutes = 60;
         cfg.provenance.use_git = false;
+        // A model the user downloaded must not change results.
+        cfg.ml.enabled = false;
         if quarantine {
             cfg.policy.quarantine_at = Some(Severity::High);
             cfg.policy.quarantine_dir = Some(tmp.path().join("quarantine"));
@@ -289,6 +291,7 @@ fn a_lowered_quarantine_threshold_reaches_unchanged_files_on_the_next_reconcile(
     };
     let mut cfg = Config::default();
     cfg.provenance.use_git = false;
+    cfg.ml.enabled = false;
 
     assert_eq!(reconcile(&cfg).reports.len(), 2);
     let idle = reconcile(&cfg);

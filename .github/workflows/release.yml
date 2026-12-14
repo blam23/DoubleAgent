@@ -111,7 +111,12 @@ jobs:
         cp target/release/doubleagent${{ matrix.ext }} target/release/doubleagent-lsp${{ matrix.ext }} "dist/$NAME/"
         if [ "${{ matrix.gui }}" = "true" ]; then cp target/release/doubleagent-gui.exe "dist/$NAME/"; fi
         cp target/release/*onnxruntime* "dist/$NAME/" 2>/dev/null || true
-        target/release/doubleagent${{ matrix.ext }} ml download --output "dist/$NAME/models/da-linear-v1.bin.gz"
+        # Hugging Face can be briefly unavailable: retry before failing the release.
+        for attempt in 1 2 3 4; do
+          target/release/doubleagent${{ matrix.ext }} ml download --output "dist/$NAME/models/da-linear-v1.bin.gz" && break
+          if [ "$attempt" = 4 ]; then exit 1; fi
+          sleep $((attempt * 15))
+        done
         cp README.md CHANGELOG.md LICENSE "dist/$NAME/"
         cp examples/config.toml "dist/$NAME/config.example.toml"
         cd dist

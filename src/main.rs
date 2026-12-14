@@ -305,7 +305,7 @@ enum MlCmd {
         /// Re-download even if a verified copy is already installed.
         #[arg(long)]
         force: bool,
-        /// Write the model to a custom path (tier 1a) or directory (tier 1b).
+        /// Write the model to a custom path (tier 1a) or directory (tier 1b and all).
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
@@ -863,13 +863,13 @@ fn run() -> Result<i32> {
                     }
                 }
                 "all" | "hybrid" => {
-                    let (path, model, downloaded) = ml::download_default_model(None, *force)?;
+                    let linear_dest = output.as_deref().map(|d| d.join(ml::DEFAULT_MODEL_FILE));
+                    let (path, _, downloaded) = ml::download_default_model(linear_dest.as_deref(), *force)?;
                     println!(
                         "Tier 1A: {} ({})",
                         if downloaded { "downloaded" } else { "verified" },
                         path.display()
                     );
-                    let _ = model;
                     let (mp, tp, downloaded) = ml::download_onnx_model(output.as_deref(), *force)?;
                     println!(
                         "Tier 1B: {} ({}, {})",
