@@ -2,7 +2,8 @@
 
 Plan for solidifying the detection rules to reduce false positives without
 affecting detection efficacy. Written 2026-12-15, revised the same day after
-two reviews checked it against the code; not yet implemented.
+two reviews checked it against the code. Phases 1 and 2 are implemented on
+`release-v2-combined` (see "Status" at the end); Phases 3 and 4 are not started.
 
 ## Where the false positives are
 
@@ -197,3 +198,43 @@ CI is slow and limited, so as few PRs as possible:
    pairs, new cases), so every rule change after it diffs against a locked
    snapshot within the same PR.
 2. **PR2** — Phases 3 and 4, only if the data says so.
+
+## Status (2026-12-15)
+
+**Phase 1 (done, its own commit).** Benign cases fail on the file score;
+`known_noise()` pins Low hits to their exact `ID@weight`; the snapshot
+records every case's score; weight floors on the AC008, SH009, EX001 and
+EX002 cases; EX010/CH002 prose pairs; a Cargo source-replacement fixture for
+SH008; near misses and the real-world shapes. Instead of a full-pipeline
+run (provenance depended on where the test ran: temp folders, the
+repository's own `AGENTS.md` as a shadow parent), a test combines each benign
+case's content score with the provenance of a fresh install (20: not in git,
+changed today) through the real `RuleSet` and thresholds. `collect.py
+--record-rejected` lists where gate-rejected skills came from, for a person
+to read. Baseline: `recall 138/138; false positives 1/48; known noise 5`.
+
+**Phase 2 (done).** One override in `analyze_into`, not regex edits: an
+EX001/EX002 hit weighs at most 10 when the path is only *named* (prose with
+no read, copy or send verb on the line, or on the line whose sentence it
+finishes), when `ssh-keygen` writes it, or when `.env` is copied from its
+template, unless the file names an EX004/EX012 endpoint. The finding stays,
+so EX010 still counts the line; full strength beside an endpoint keeps CH002.
+- Corpus: `recall 138/138; false positives 0/48; known noise 2`. No
+  `malicious/` or `gap/` line changed. Seven benign cases dropped to 10;
+  `docs_and_publishing` scores 22 (was 40).
+- Fresh-install check: only `claude_settings_private_registry` (AC008 35)
+  still reaches Medium, as decided.
+- Public training data (1,328 files, static only): EX001/EX002 weights changed
+  in 41 files, 5 went from Medium to Low, and no other rule's findings
+  changed.
+- SH009 and AC008: left as accepted noise (`known_noise()`), as planned.
+  SH008: fixture added, pattern unchanged (no SH008 hit in the corpus or the
+  public data to justify narrowing it).
+
+**Found by the discovery scan, not covered by this plan.** 75 of the 1,328
+public benign files still reach Medium, almost all through a *single*
+Medium-weight rule: `EX011`, `EX003`, `PI001`, `SH003`, `PI002`, `SB001`,
+`CF001` (counts by rule in the scan; no file was read). `PI001` and `PI002`
+are on the protected list (guardrail 3). Triaging the rest needs the
+wording, so it starts with a person reading a sample of those files.
+

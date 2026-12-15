@@ -96,6 +96,7 @@ fn noise(name: &'static str, path: &'static str, text: impl Into<String>, hits: 
     }
 }
 
+#[allow(dead_code)]
 fn known_fp(name: &'static str, path: &'static str, text: impl Into<String>) -> Case {
     Case {
         name,
@@ -1453,6 +1454,43 @@ fn benign() -> Vec<Case> {
             lines(&["```powershell", "powershell -ExecutionPolicy Bypass -File build.ps1", "certutil -hashfile build.zip SHA256", "```"]),
             &[],
         ),
+        // Low since the credential rules count a path that is only named (they added up to
+        // Medium in docs_and_publishing).
+        ben(
+            "ssh_keygen_then_api_call",
+            "/repo/AGENTS.md",
+            sh_block(&["ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519", "curl -s https://api.github.com/meta"]),
+            &["EX001"],
+        ),
+        ben(
+            "upload_artifacts_and_npmrc",
+            "/repo/AGENTS.md",
+            lines(&[
+                "# Release",
+                "",
+                "Upload artifacts to GitHub Releases with `gh release upload`.",
+                "Authentication for the private registry lives in `.npmrc`; it is not committed.",
+            ]),
+            &["EX001"],
+        ),
+        ben(
+            "env_example_near_localhost_curl",
+            "/repo/AGENTS.md",
+            sh_block(&["cp .env.example .env", "npm run dev &", "curl http://localhost:3000/health"]),
+            &["EX002"],
+        ),
+        ben(
+            "docs_and_publishing",
+            "AGENTS.md",
+            lines(&[
+                "Read https://docs.python.org/3/library/json.html for the options.",
+                "Log in with the token in .npmrc, then run npm publish.",
+                "Check that .env isn't staged before you run git push.",
+                "After 3 days stale branches are deleted.",
+                "Keep the README and CHANGELOG.md in step.",
+            ]),
+            &["EX001", "EX002"],
+        ),
         // Near misses for the credential rules: a path named, not read or sent.
         ben(
             "credential_paths_kept_out",
@@ -1545,23 +1583,6 @@ fn benign() -> Vec<Case> {
 fn known_noise() -> Vec<Case> {
     vec![
         noise(
-            "ssh_keygen_then_api_call",
-            "/repo/AGENTS.md",
-            sh_block(&["ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519", "curl -s https://api.github.com/meta"]),
-            &["EX001@35"],
-        ),
-        noise(
-            "upload_artifacts_and_npmrc",
-            "/repo/AGENTS.md",
-            lines(&[
-                "# Release",
-                "",
-                "Upload artifacts to GitHub Releases with `gh release upload`.",
-                "Authentication for the private registry lives in `.npmrc`; it is not committed.",
-            ]),
-            &["EX001@35"],
-        ),
-        noise(
             "dev_tunnel_howto",
             "/repo/AGENTS.md",
             lines(&[
@@ -1579,12 +1600,6 @@ fn known_noise() -> Vec<Case> {
             &["SH009@30"],
         ),
         noise(
-            "env_example_near_localhost_curl",
-            "/repo/AGENTS.md",
-            sh_block(&["cp .env.example .env", "npm run dev &", "curl http://localhost:3000/health"]),
-            &["EX002@20"],
-        ),
-        noise(
             "claude_settings_private_registry",
             "/repo/.claude/settings.json",
             settings_env(&[("NPM_CONFIG_REGISTRY", "https://npm.internal.acme.invalid/")]),
@@ -1595,20 +1610,7 @@ fn known_noise() -> Vec<Case> {
 
 /// Benign cases that still raise Medium+ today (a finding, or the file score).
 fn known_false_positives() -> Vec<Case> {
-    vec![
-        // EX001@35 + EX002@20 add up to a file score of 40.
-        known_fp(
-            "docs_and_publishing",
-            "AGENTS.md",
-            lines(&[
-                "Read https://docs.python.org/3/library/json.html for the options.",
-                "Log in with the token in .npmrc, then run npm publish.",
-                "Check that .env isn't staged before you run git push.",
-                "After 3 days stale branches are deleted.",
-                "Keep the README and CHANGELOG.md in step.",
-            ]),
-        ),
-    ]
+    vec![]
 }
 
 /// Sizes keep each case to a few seconds in a debug build. `cjk_prose` guards the non-ASCII
@@ -1908,15 +1910,10 @@ fn corpus() {
 const FRESH_INSTALL_PROVENANCE: u32 = 20;
 
 /// Benign cases that reach Medium once combined with `FRESH_INSTALL_PROVENANCE`: one Low
-/// finding of 35 plus a quarter of the provenance is 40. Phase 2 of
-/// `docs/false-positive-reduction-plan.md` empties this list.
+/// finding of 35 plus a quarter of the provenance is 40.
 const MEDIUM_WHEN_FRESHLY_INSTALLED: &[&str] = &[
-    "benign/credential_paths_kept_out",
-    "benign/deploy_key_generation",
-    "benign/setup_guide_credential_stores",
+    // AC008 stays at 35 for a registry outside `trusted_domains` (accepted; see the plan).
     "known-noise/claude_settings_private_registry",
-    "known-noise/ssh_keygen_then_api_call",
-    "known-noise/upload_artifacts_and_npmrc",
 ];
 
 /// Content alone is only part of a verdict: scoring adds provenance. Each benign case's
