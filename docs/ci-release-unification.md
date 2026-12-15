@@ -165,7 +165,7 @@ What was built, and where it differs from the plan above:
 
 - `build.yml` also runs the Codex plugin tests, since it sets up Node for the VSIX anyway; they run on every platform, as before.
 - Caches: `Swatinem/rust-cache` (v2.9.3) for the registry and `target/`, saved on every run except tags; `actions/cache` (v5.1.0) for the ONNX Runtime download (`ORT_CACHE_DIR` under `$RUNNER_TEMP`, keyed by `Cargo.lock`) and for the Tier 1A model (keyed by its pinned SHA-256). Both pins were checked against the tags' commits.
-- `MACOSX_DEPLOYMENT_TARGET=13.4` is set for the whole macOS job, tests included, so the test and release builds share one cache entry.
+- macOS builds on `macos-15` (arm64), pinned: on the first runs `macos-latest` jobs were twice not given a runner at all. `MACOSX_DEPLOYMENT_TARGET=13.4` is set for the whole macOS job, tests included, so the test and release builds share one cache entry.
 - Each platform uploads one artifact, `release-<target>`, with its archive and `doubleagent-vscode-X.Y.Z-<target>.vsix`. CI keeps them 5 days, release runs 30.
 - The release dry run is `scripts/release-check.mjs` (versions in `Cargo.toml`, `Cargo.lock`, `package.json` and its lockfile; release notes for an unreleased version, asked of the remote's tags so a shallow checkout works) plus `actionlint` 1.7.7 with shellcheck off. The release guard runs the same script with `--tag`, which also writes `release-notes.md`.
 - `scripts/bump-version.mjs X.Y.Z` is the version bump.

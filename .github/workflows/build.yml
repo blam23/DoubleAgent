@@ -38,8 +38,10 @@ jobs:
           # Pinned, not ubuntu-latest: the image sets the glibc floor. ONNX Runtime's prebuilt
           # library needs glibc 2.38, and 24.04 has 2.39.
           - { os: ubuntu-24.04, target: linux-x64, ext: "", gui: false, macos_target: "" }
-          # ONNX Runtime's prebuilt macOS library is built for macOS 13.4, so the binaries are too.
-          - { os: macos-latest, target: darwin-arm64, ext: "", gui: false, macos_target: "13.4" }
+          # ONNX Runtime's prebuilt macOS library is built for macOS 13.4, so the binaries are too
+          # (MACOSX_DEPLOYMENT_TARGET). Pinned like Linux; macos-latest runners were often not
+          # acquired at all ("capacity constraints").
+          - { os: macos-15, target: darwin-arm64, ext: "", gui: false, macos_target: "13.4" }
           # No Intel macOS: ort has no prebuilt ONNX Runtime for it (docs/ci-release-unification.md).
     runs-on: ${{ matrix.os }}
     outputs:
