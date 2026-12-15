@@ -102,6 +102,35 @@ const COPY_JS = `document.querySelectorAll("pre").forEach(function (pre) {
   };
   pre.appendChild(b);
 });
+(function () {
+  var nav = document.querySelector(".top nav");
+  if (!nav) return;
+  var root = document.documentElement;
+  var ICONS = {
+    auto: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+    light: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    dark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>'
+  };
+  var LABELS = { auto: "Auto (follow system)", light: "Light", dark: "Dark" };
+  var group = document.createElement("div");
+  group.className = "theme-switch"; group.setAttribute("role", "group"); group.setAttribute("aria-label", "Theme");
+  var buttons = {};
+  function current() { return root.dataset.theme === "light" || root.dataset.theme === "dark" ? root.dataset.theme : "auto"; }
+  function paint() { Object.keys(buttons).forEach(function (k) { buttons[k].setAttribute("aria-pressed", String(k === current())); }); }
+  function choose(k) {
+    if (k === "auto") { delete root.dataset.theme; } else { root.dataset.theme = k; }
+    try { if (k === "auto") localStorage.removeItem("theme"); else localStorage.setItem("theme", k); } catch (e) {}
+    paint();
+  }
+  ["auto", "light", "dark"].forEach(function (k) {
+    var b = document.createElement("button");
+    b.type = "button"; b.innerHTML = ICONS[k]; b.title = LABELS[k]; b.setAttribute("aria-label", LABELS[k]);
+    b.onclick = function () { choose(k); };
+    buttons[k] = b; group.appendChild(b);
+  });
+  nav.appendChild(group);
+  paint();
+})();
 `;
 
 function page({ root, title, body, active, side = "", description = "", hero = "", toc = "" }) {
@@ -113,6 +142,7 @@ function page({ root, title, body, active, side = "", description = "", hero = "
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
 ${description ? `<meta name="description" content="${esc(description)}">` : ""}
+<script>try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
 <link rel="icon" type="image/svg+xml" href="${root}assets/icons/doubleagent-jade.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>

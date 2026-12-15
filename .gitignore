@@ -46,4 +46,4 @@ rustc-ice-*.txt
 
 # GitHub Pages build
 /site/node_modules/
-/site/_out/
+/site/_out*/
