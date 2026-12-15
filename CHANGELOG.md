@@ -4,6 +4,10 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ## Unreleased
 
+### Added
+- Desktop app: with the navigation pane collapsed, a progress ring around the status dot shows how far a scan has got (its tooltip gives the file count and the current file).
+- Desktop app: Settings → About shows the version and the commit it was built from, with a button to copy them.
+
 ### Changed
 - **Every build includes Tier 1B (ONNX).** The `ml-onnx` Cargo feature is gone: `ort` and `tokenizers` are always built, so a source build has the same ML support as a release archive. Release archives are unchanged in size (they already linked ONNX Runtime); a default source build grows by the static ONNX Runtime library.
 - `ml status` shows `tier1b_state` (`installed`, `outdated` or `not installed`) instead of `tier1b_compiled`. The desktop app's settings no longer mention the feature.

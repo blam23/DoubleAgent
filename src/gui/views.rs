@@ -1941,6 +1941,20 @@ fn options_form(
             draft.cfg.output.webhook_min_severity = severity;
         }
     });
+
+    group_header(ui, "About");
+    let version = concat!("DoubleAgent ", env!("CARGO_PKG_VERSION"), " (", env!("DOUBLEAGENT_COMMIT"), ")");
+    settings_card(
+        ui,
+        Some(Icon::Info),
+        "Version",
+        concat!("Version ", env!("CARGO_PKG_VERSION"), " · commit ", env!("DOUBLEAGENT_COMMIT")),
+        |ui| {
+            if button(ui, None, "Copy").on_hover_text(version).clicked() {
+                ui.ctx().copy_text(version.to_string());
+            }
+        },
+    );
 }
 
 // Windows path rules (elsewhere `\` isn't a separator), and only Windows uses Explorer.

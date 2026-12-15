@@ -38,8 +38,32 @@ fn fingerprint() -> String {
     format!("{hash:016x}")
 }
 
+/// The commit being built (short hash), or "unknown" outside a git checkout (a source archive).
+/// Reruns when HEAD moves: a checkout, a commit on the current branch, or a fetch into packed refs.
+fn commit() -> String {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
+        for p in ["HEAD", "refs/heads", "packed-refs"] {
+            println!("cargo:rerun-if-changed={}", std::path::Path::new(&dir).join(p).display());
+        }
+    }
+    git(&["rev-parse", "--short=9", "HEAD"])
+        .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 fn main() {
     println!("cargo:rustc-env=ANALYZER_FINGERPRINT={}", fingerprint());
+    println!("cargo:rustc-env=DOUBLEAGENT_COMMIT={}", commit());
     println!("cargo:rerun-if-changed=assets/icons/doubleagent.ico");
     // ONNX Runtime's prebuilt macOS library checks the OS version at run time (`@available`),
     // which needs clang's runtime library. rustc links with -nodefaultlibs, so ask for it.
