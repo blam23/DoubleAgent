@@ -1683,9 +1683,9 @@ fn options_form(
                 ui.horizontal_wrapped(|ui| {
                     if needs_1a {
                         let l1a = if state_1a == doubleagent::ml::ModelState::Outdated {
-                            "Update Tier 1A (294 KB)"
+                            "Update Tier 1A (285 KB)"
                         } else {
-                            "Download Tier 1A (294 KB)"
+                            "Download Tier 1A (285 KB)"
                         };
                         if button_enabled(ui, !ml_downloading, Some(Icon::Download), l1a).clicked() {
                             dl_body = Some(OptionsAction::DownloadMl1a);

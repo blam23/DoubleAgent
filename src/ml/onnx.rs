@@ -31,7 +31,7 @@ impl OnnxModel {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "da-onnx-v1".to_string());
+            .unwrap_or_else(|| "da-onnx".to_string());
 
         let mut tokenizer =
             Tokenizer::from_file(tokenizer_path).map_err(|e| anyhow!("loading tokenizer {}: {e}", tokenizer_path.display()))?;

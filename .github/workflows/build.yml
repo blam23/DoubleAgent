@@ -145,13 +145,13 @@ jobs:
         cp target/release/*onnxruntime* "dist/$NAME/" 2>/dev/null || true
         # Verified against the pinned hash whether it came from the cache or the network.
         # Hugging Face can be briefly unavailable: retry before failing.
-        model="$RUNNER_TEMP/ml-models/da-linear-v1.bin.gz"
+        model="$RUNNER_TEMP/ml-models/da-linear-v2.bin.gz"
         for attempt in 1 2 3 4; do
           target/release/doubleagent${{ matrix.ext }} ml download --output "$model" && break
           if [ "$attempt" = 4 ]; then exit 1; fi
           sleep $((attempt * 15))
         done
-        cp "$model" "dist/$NAME/models/da-linear-v1.bin.gz"
+        cp "$model" "dist/$NAME/models/da-linear-v2.bin.gz"
         cp README.md CHANGELOG.md LICENSE "dist/$NAME/"
         cp examples/config.toml "dist/$NAME/config.example.toml"
         cd dist

@@ -197,14 +197,14 @@ def sha256_file(path: pathlib.Path) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Train DoubleAgent Tier 1B INT8 ONNX classifier")
     ap.add_argument("--base-model", default=BASE_MODEL)
-    ap.add_argument("--model-id", default="da-onnx-v1")
+    ap.add_argument("--model-id", default="da-onnx-v2")
     ap.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("ml-training"))
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--max-length", type=int, default=256)
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--dilution-factor", type=int, default=1, help="Instruction files each attack is spliced into")
+    ap.add_argument("--dilution-factor", type=int, default=3, help="Instruction files each attack is spliced into")
     ap.add_argument(
         "--include-local",
         action="store_true",

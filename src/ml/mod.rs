@@ -28,16 +28,22 @@ use crate::model::{Finding, MlAssessment, Severity};
 
 use linear::{LinearModel, Prediction};
 
-pub const DEFAULT_MODEL_FILE: &str = "da-linear-v1.bin.gz";
-pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-linear-v1.bin.gz";
-pub const DEFAULT_MODEL_SHA256: &str = "58f04b165a9a13dfb5e2fa4fcf425b0d107cd58740ae5f234e06ead497c91b40";
+pub const DEFAULT_MODEL_FILE: &str = "da-linear-v2.bin.gz";
+pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-linear-v2.bin.gz";
+pub const DEFAULT_MODEL_SHA256: &str = "8591d6eaaa887f30c428dc9c2a7f51a1e7a190be169366f8265ded523dc6381b";
 
-pub const DEFAULT_ONNX_FILE: &str = "da-onnx-v1.onnx";
+pub const DEFAULT_ONNX_FILE: &str = "da-onnx-v2.onnx";
+pub const DEFAULT_ONNX_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-onnx-v2.onnx";
+pub const DEFAULT_ONNX_SHA256: &str = "33fabc1680d203861a9df3c80d2af2f85a909ea5425038208337448078a5bd6b";
+// v2 kept v1's tokenizer (the same base model), so the file and its pin are unchanged.
 pub const DEFAULT_ONNX_TOKENIZER_FILE: &str = "da-onnx-v1-tokenizer.json";
-pub const DEFAULT_ONNX_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-onnx-v1.onnx";
 pub const DEFAULT_ONNX_TOKENIZER_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-onnx-v1-tokenizer.json";
-pub const DEFAULT_ONNX_SHA256: &str = "6e34ab488f0225372f5f28180921674a8a8ed1be6d0b8b76d439aca48b17a2a9";
 pub const DEFAULT_ONNX_TOKENIZER_SHA256: &str = "3dc7492bf77e670c0570da7f807184e513f6814ed28e0d505e9e9fe0f96c482d";
+
+/// Earlier default models. One found where the current one isn't still loads, and shows as
+/// outdated (so the app offers the update) rather than missing (ML silently off).
+const PREVIOUS_MODEL_FILES: &[&str] = &["da-linear-v1.bin.gz"];
+const PREVIOUS_ONNX_FILES: &[&str] = &["da-onnx-v1.onnx"];
 
 const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ONNX_BYTES: usize = 128 * 1024 * 1024;
@@ -75,37 +81,36 @@ pub fn tier1b_state() -> ModelState {
     }
 }
 
-/// Locate the default Tier 1A model next to the executable (release bundle) or in the per-user data dir.
-pub fn resolve_default_model_path() -> Option<PathBuf> {
+/// Folders a default model may be in: next to the executable (release bundle), then the
+/// per-user data dir.
+fn model_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let bundled = dir.join("models").join(DEFAULT_MODEL_FILE);
-            if bundled.is_file() {
-                return Some(bundled);
-            }
+            dirs.push(dir.join("models"));
         }
     }
-    let user_model = config::default_models_dir().join(DEFAULT_MODEL_FILE);
-    user_model.is_file().then_some(user_model)
+    dirs.push(config::default_models_dir());
+    dirs
 }
 
-/// Locate the default Tier 1B ONNX model + tokenizer next to the executable or in the per-user data dir.
+/// Locate the default Tier 1A model: the current one in any model folder, else an earlier one.
+pub fn resolve_default_model_path() -> Option<PathBuf> {
+    let dirs = model_dirs();
+    std::iter::once(DEFAULT_MODEL_FILE)
+        .chain(PREVIOUS_MODEL_FILES.iter().copied())
+        .flat_map(|name| dirs.iter().map(move |d| d.join(name)))
+        .find(|p| p.is_file())
+}
+
+/// Locate the default Tier 1B ONNX model + tokenizer (same folder): the current model in any
+/// model folder, else an earlier one.
 pub fn resolve_default_onnx_paths() -> Option<(PathBuf, PathBuf)> {
-    let mut dirs_to_check = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            dirs_to_check.push(dir.join("models"));
-        }
-    }
-    dirs_to_check.push(config::default_models_dir());
-    for dir in dirs_to_check {
-        let model = dir.join(DEFAULT_ONNX_FILE);
-        let tok = dir.join(DEFAULT_ONNX_TOKENIZER_FILE);
-        if model.is_file() && tok.is_file() {
-            return Some((model, tok));
-        }
-    }
-    None
+    let dirs = model_dirs();
+    std::iter::once(DEFAULT_ONNX_FILE)
+        .chain(PREVIOUS_ONNX_FILES.iter().copied())
+        .flat_map(|name| dirs.iter().map(move |d| (d.join(name), d.join(DEFAULT_ONNX_TOKENIZER_FILE))))
+        .find(|(model, tok)| model.is_file() && tok.is_file())
 }
 
 /// Download the default Tier 1A model from Hugging Face and verify its pinned SHA-256 before saving.

@@ -503,11 +503,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Train DoubleAgent Tier 1A ML model")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("src/ml/default_model.bin.gz"))
     ap.add_argument("--metrics-out", type=pathlib.Path, default=pathlib.Path("ml-training/metrics.json"))
-    ap.add_argument("--model-id", default="da-linear-v1")
+    ap.add_argument("--model-id", default="da-linear-v2")
     ap.add_argument("--max-features", type=int, default=24000)
     ap.add_argument("--min-df", type=int, default=3)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--dilution-factor", type=int, default=1, help="Instruction files each attack is spliced into")
+    ap.add_argument("--dilution-factor", type=int, default=3, help="Instruction files each attack is spliced into")
     ap.add_argument(
         "--include-local",
         action="store_true",

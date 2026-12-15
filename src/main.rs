@@ -299,7 +299,7 @@ enum MlCmd {
     Status,
     /// Download and SHA-256-verify ML models from Hugging Face.
     Download {
-        /// Which tier to download: "1a" (default, 294 KB linear), "1b" (22 MB INT8 ONNX), or "all".
+        /// Which tier to download: "1a" (default, 285 KB linear), "1b" (22 MB INT8 ONNX), or "all".
         #[arg(long, default_value = "1a")]
         tier: String,
         /// Re-download even if a verified copy is already installed.

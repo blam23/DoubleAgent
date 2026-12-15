@@ -32,7 +32,7 @@ Files are analyzed up to `scan.max_file_size` (4 MB default); larger files raise
 
 ## Local ML scanning (Tier 1A)
 
-Alongside deterministic rules, DoubleAgent runs an **embedded, pure-Rust Tier 1A classifier** (`da-linear-v1`, 287 KB, <1 ms per file, 100% local, zero external runtime) on prose instruction files.
+Alongside deterministic rules, DoubleAgent runs an **embedded, pure-Rust Tier 1A classifier** (`da-linear-v2`, 285 KB, <1 ms per file, 100% local, zero external runtime) on prose instruction files.
 
 - **How it works:** Extracts 64-bit FNV-1a hashed word 1–2 grams, character 3–4 grams, and non-ASCII 3-grams over overlapping line/character chunks, scoring with an L2-normalized TF-IDF logistic regression model calibrated via Platt temperature scaling.
 - **Dilution resistance:** Takes the **maximum chunk score** across the document (recording the hottest line range in `Report.ml.top_lines`), so hiding a two-line attack inside hundreds of lines of benign coding standards cannot dilute the signal.

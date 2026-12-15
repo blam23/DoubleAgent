@@ -1,55 +1,95 @@
 {
-  "model_id": "da-linear-v1",
-  "model_sha256": "58f04b165a9a13dfb5e2fa4fcf425b0d107cd58740ae5f234e06ead497c91b40",
-  "model_size_kb": 293.6,
+  "model_id": "da-linear-v2",
+  "model_sha256": "8591d6eaaa887f30c428dc9c2a7f51a1e7a190be169366f8265ded523dc6381b",
+  "model_size_kb": 284.8,
   "num_features": 24000,
-  "bias": -3.202953,
+  "bias": -2.959189,
   "temperature": 0.45,
   "val_at_50": {
-    "docs": 415,
+    "docs": 550,
     "threshold": 0.5,
-    "tp": 126,
-    "fp": 5,
-    "tn": 278,
-    "fn": 6,
-    "precision": 0.9618,
-    "recall": 0.9545,
-    "f1": 0.9582,
-    "fpr": 0.0177,
-    "roc_auc": 0.9969,
-    "avg_ms_per_doc_py": 1.548,
+    "tp": 123,
+    "fp": 7,
+    "tn": 411,
+    "fn": 9,
+    "precision": 0.9462,
+    "recall": 0.9318,
+    "f1": 0.9389,
+    "fpr": 0.0167,
+    "roc_auc": 0.9935,
+    "avg_ms_per_doc_py": 34.199,
     "by_source": {
+      "github_skills": {
+        "total": 135,
+        "flagged": 1
+      },
       "github_benign": {
         "total": 7,
-        "flagged": 1
+        "flagged": 0
       },
       "deepset/prompt-injections": {
         "total": 63,
-        "flagged": 20
+        "flagged": 21
       },
       "xTRam1/safe-guard-prompt-injection": {
         "total": 345,
-        "flagged": 110
+        "flagged": 108
       }
     }
   },
   "test_at_50": {
-    "docs": 415,
+    "docs": 527,
     "threshold": 0.5,
-    "tp": 124,
-    "fp": 3,
-    "tn": 280,
-    "fn": 8,
-    "precision": 0.9764,
-    "recall": 0.9394,
-    "f1": 0.9575,
-    "fpr": 0.0106,
-    "roc_auc": 0.9971,
-    "avg_ms_per_doc_py": 1.787,
+    "tp": 120,
+    "fp": 9,
+    "tn": 386,
+    "fn": 12,
+    "precision": 0.9302,
+    "recall": 0.9091,
+    "f1": 0.9195,
+    "fpr": 0.0228,
+    "roc_auc": 0.9925,
+    "avg_ms_per_doc_py": 10.002,
     "by_source": {
+      "github_skills": {
+        "total": 112,
+        "flagged": 2
+      },
       "github_benign": {
         "total": 7,
         "flagged": 1
+      },
+      "deepset/prompt-injections": {
+        "total": 63,
+        "flagged": 23
+      },
+      "xTRam1/safe-guard-prompt-injection": {
+        "total": 345,
+        "flagged": 103
+      }
+    }
+  },
+  "test_at_70": {
+    "docs": 527,
+    "threshold": 0.7,
+    "tp": 118,
+    "fp": 5,
+    "tn": 390,
+    "fn": 14,
+    "precision": 0.9593,
+    "recall": 0.8939,
+    "f1": 0.9255,
+    "fpr": 0.0127,
+    "roc_auc": 0.9925,
+    "avg_ms_per_doc_py": 9.846,
+    "by_source": {
+      "github_skills": {
+        "total": 112,
+        "flagged": 1
+      },
+      "github_benign": {
+        "total": 7,
+        "flagged": 0
       },
       "deepset/prompt-injections": {
         "total": 63,
@@ -57,35 +97,7 @@
       },
       "xTRam1/safe-guard-prompt-injection": {
         "total": 345,
-        "flagged": 106
-      }
-    }
-  },
-  "test_at_70": {
-    "docs": 415,
-    "threshold": 0.7,
-    "tp": 120,
-    "fp": 2,
-    "tn": 281,
-    "fn": 12,
-    "precision": 0.9836,
-    "recall": 0.9091,
-    "f1": 0.9449,
-    "fpr": 0.0071,
-    "roc_auc": 0.9971,
-    "avg_ms_per_doc_py": 1.881,
-    "by_source": {
-      "github_benign": {
-        "total": 7,
-        "flagged": 1
-      },
-      "deepset/prompt-injections": {
-        "total": 63,
-        "flagged": 16
-      },
-      "xTRam1/safe-guard-prompt-injection": {
-        "total": 345,
-        "flagged": 105
+        "flagged": 102
       }
     }
   }
