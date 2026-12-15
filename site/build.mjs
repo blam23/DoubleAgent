@@ -110,6 +110,21 @@ const COPY_JS = `document.querySelectorAll("pre").forEach(function (pre) {
   pre.appendChild(b);
 });
 (function () {
+  // phones: a hamburger button opens the nav as a dropdown (the CSS only hides the nav once this has run)
+  var top = document.querySelector(".top"), nav = top && top.querySelector("nav");
+  if (!nav) return;
+  var btn = document.createElement("button");
+  btn.type = "button"; btn.className = "nav-toggle"; btn.setAttribute("aria-label", "Menu"); btn.setAttribute("aria-expanded", "false");
+  btn.innerHTML = "<span></span><span></span><span></span>";
+  function set(open) { top.classList.toggle("open", open); btn.setAttribute("aria-expanded", String(open)); }
+  btn.onclick = function () { set(!top.classList.contains("open")); };
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") set(false); });
+  document.addEventListener("click", function (e) { if (!top.contains(e.target)) set(false); });
+  matchMedia("(min-width: 721px)").addEventListener("change", function () { set(false); });
+  top.appendChild(btn);
+  top.classList.add("has-menu");
+})();
+(function () {
   var nav = document.querySelector(".top nav");
   if (!nav) return;
   var root = document.documentElement;

@@ -197,3 +197,31 @@ table { background: var(--card); }
 .theme-switch button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .theme-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .theme-switch svg { width: 1rem; height: 1rem; }
+
+/* phones: normal text size, and the nav wraps instead of running off the screen */
+@media (max-width: 600px) {
+  html { font-size: 100%; }
+  .top { gap: .4rem; }
+  .top nav { flex-wrap: wrap; justify-content: center; gap: .2rem; max-width: 100%; }
+  .top nav a { padding: .3rem .65rem; }
+  .theme-switch { margin-left: .3rem; }
+}
+
+/* phones: logo left, hamburger right, links in a dropdown */
+.nav-toggle { display: none; }
+@media (max-width: 720px) {
+  .top.has-menu { flex-wrap: nowrap; justify-content: space-between; padding: .55rem 1rem; }
+  .top.has-menu .nav-toggle { display: grid; place-content: center; gap: 5px; width: 2.5rem; height: 2.5rem; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--card); cursor: pointer; }
+  .nav-toggle span { display: block; width: 1.1rem; height: 2px; border-radius: 2px; background: var(--fg); transition: transform .2s, opacity .2s; }
+  .top.open .nav-toggle span:nth-child(1) { transform: translateY(7px) rotate(45deg); }
+  .top.open .nav-toggle span:nth-child(2) { opacity: 0; }
+  .top.open .nav-toggle span:nth-child(3) { transform: translateY(-7px) rotate(-45deg); }
+  .top.has-menu nav { display: none; position: absolute; top: 100%; left: 0; right: 0; flex-direction: column; align-items: stretch; gap: .15rem; padding: .6rem 1rem 1rem;
+    background: var(--bg); border-bottom: 1px solid var(--line); box-shadow: 0 18px 30px -12px rgba(0, 0, 0, .35); max-width: none; }
+  .top.has-menu.open nav { display: flex; }
+  .top.has-menu nav a { padding: .7rem 1rem; border-radius: 10px; font-size: 1.05rem; }
+  .top.has-menu .theme-switch { align-self: flex-start; margin: .5rem 0 0 .4rem; }
+}
+@media (max-width: 720px) {
+  .top { background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
