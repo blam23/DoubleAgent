@@ -211,12 +211,14 @@ jobs:
       run: node --test plugins/doubleagent-project-scan/test/server.test.mjs
     - name: Package the VS Code extension
       # The language server inside is the release build the archive holds and CI just tested.
+      # The extension releases with the CLI, so its Changelog tab shows the repository's.
       shell: bash
       working-directory: vscode-extension
       run: |
         npm ci
         node scripts/bundle-server.mjs ../target/release/doubleagent-lsp${{ matrix.ext }} ${{ matrix.target }}
-        npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders --allow-missing-repository \
+        cp ../CHANGELOG.md CHANGELOG.md
+        npx vsce package --target ${{ matrix.target }} --ignore-other-target-folders \
           --out "../dist/doubleagent-vscode-$VERSION-${{ matrix.target }}.vsix"
 
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

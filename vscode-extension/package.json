@@ -1,10 +1,19 @@
 {
   "name": "doubleagent",
   "displayName": "DoubleAgent",
-  "description": "Finds and rates rogue AI agent instruction files (AGENTS.md, CLAUDE.md, Cursor and Copilot rules) as you open and edit them.",
+  "description": "Finds and rates rogue AI agent instruction files (AGENTS.md, CLAUDE.md, skills, Cursor and Copilot rules) as you open and edit them.",
   "version": "1.4.0",
   "publisher": "doubleagent",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/blam23/DoubleAgent.git",
+    "directory": "vscode-extension"
+  },
+  "homepage": "https://github.com/blam23/DoubleAgent#readme",
+  "bugs": {
+    "url": "https://github.com/blam23/DoubleAgent/issues"
+  },
   "icon": "media/icon.png",
   "engines": {
     "vscode": "^1.90.0"
@@ -12,6 +21,18 @@
   "categories": [
     "Linters",
     "Other"
+  ],
+  "keywords": [
+    "security",
+    "ai agents",
+    "agents.md",
+    "claude",
+    "copilot",
+    "cursor",
+    "skills",
+    "prompt injection",
+    "mcp",
+    "linter"
   ],
   "main": "./out/extension.js",
   "activationEvents": [
