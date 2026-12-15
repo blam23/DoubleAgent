@@ -44,13 +44,24 @@ pub struct ScanConfig {
     pub skip_network_mounts: bool,
     /// Skip cloud placeholder files (OneDrive "online-only") so they are never hydrated.
     pub skip_cloud_placeholders: bool,
-    /// Walker threads. 0 = automatic.
+    /// Threads that walk folders and analyze files. 0 = one per core (at most 16); 1 scans
+    /// one file at a time; a smaller number leaves cores free while a scan runs.
     pub threads: usize,
     /// `scan` also looks inside .zip files for instruction files (read in memory, never extracted).
     pub archives: bool,
     /// Copy of `provenance.use_git` (not a setting): whether reads may ask git about a file.
     #[serde(skip)]
     pub use_git: bool,
+}
+
+impl ScanConfig {
+    /// Analysis workers for `threads`.
+    pub fn workers(&self) -> usize {
+        match self.threads {
+            0 => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16),
+            n => n,
+        }
+    }
 }
 
 impl Default for ScanConfig {
