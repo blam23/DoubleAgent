@@ -41,6 +41,11 @@ fn fingerprint() -> String {
 fn main() {
     println!("cargo:rustc-env=ANALYZER_FINGERPRINT={}", fingerprint());
     println!("cargo:rerun-if-changed=assets/icons/doubleagent.ico");
+    // ONNX Runtime's prebuilt macOS library checks the OS version at run time (`@available`),
+    // which needs clang's runtime library. rustc links with -nodefaultlibs, so ask for it.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") && std::env::var_os("CARGO_FEATURE_ML_ONNX").is_some() {
+        println!("cargo:rustc-link-arg=-fapple-link-rtlib");
+    }
     #[cfg(windows)]
     {
         let mut resource = winresource::WindowsResource::new();

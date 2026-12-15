@@ -58,14 +58,17 @@ jobs:
   package:
     needs: guard
     strategy:
+      # Every platform reports its own result: one failure must not hide another's.
+      fail-fast: false
       matrix:
         include:
           # The desktop app ships on Windows only for now; the CLI and language server everywhere.
-          - { os: windows-latest, target: win32-x64, ext: .exe, gui: true }
+          - { os: windows-latest, target: win32-x64, ext: .exe, gui: true, onnx: true }
           # Built on Ubuntu 24.04 (glibc 2.39): ONNX Runtime's prebuilt library (Tier 1B) needs glibc 2.38 or later.
-          - { os: ubuntu-24.04, target: linux-x64, ext: "", gui: false }
-          - { os: macos-latest, target: darwin-arm64, ext: "", gui: false }
-          - { os: macos-15-intel, target: darwin-x64, ext: "", gui: false }
+          - { os: ubuntu-24.04, target: linux-x64, ext: "", gui: false, onnx: true }
+          - { os: macos-latest, target: darwin-arm64, ext: "", gui: false, onnx: true }
+          # No prebuilt ONNX Runtime exists for Intel Macs, so no Tier 1B there.
+          - { os: macos-15-intel, target: darwin-x64, ext: "", gui: false, onnx: false }
     runs-on: ${{ matrix.os }}
     env:
       NAME: doubleagent-${{ needs.guard.outputs.version }}-${{ matrix.target }}
@@ -89,7 +92,13 @@ jobs:
       run: |
         bins="--bin doubleagent --bin doubleagent-lsp"
         if [ "${{ matrix.gui }}" = "true" ]; then bins="$bins --bin doubleagent-gui"; fi
-        cargo build --release --locked --features ml-onnx $bins
+        features=""
+        if [ "${{ matrix.onnx }}" = "true" ]; then
+          features="--features ml-onnx"
+          # ONNX Runtime's prebuilt macOS library is built for macOS 13.4, so the binaries are too.
+          if [ "${{ runner.os }}" = "macOS" ]; then export MACOSX_DEPLOYMENT_TARGET=13.4; fi
+        fi
+        cargo build --release --locked $features $bins
     - name: The CLI and language server must not need desktop libraries
       if: runner.os == 'Linux'
       run: |

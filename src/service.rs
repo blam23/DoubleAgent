@@ -680,7 +680,16 @@ mod tests {
         let stale = temp.path().join("ipc").join("stale.sock");
         drop(bind(&stale).unwrap());
         assert!(std::fs::symlink_metadata(&stale).is_ok(), "the file outlives its listener");
-        let listener = bind(&stale).expect("a stale socket is replaced");
+        // A process another test forks at the same moment holds a copy of the lock file's
+        // descriptor until it execs, and with it the lock: give that a moment to pass.
+        let by = Instant::now() + Duration::from_secs(5);
+        let listener = loop {
+            match bind(&stale) {
+                Ok(l) => break l,
+                Err(e) if Instant::now() < by && e.to_string().contains("already listening") => thread::sleep(Duration::from_millis(50)),
+                Err(e) => panic!("a stale socket is replaced: {e:#}"),
+            }
+        };
         drop(listener);
     }
 
