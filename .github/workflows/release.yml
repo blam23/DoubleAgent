@@ -117,7 +117,9 @@ jobs:
       with:
         subject-path: release/doubleagent-*
     - name: Create or update the GitHub Release
-      # On a re-run the existing release is updated and its files replaced.
+      # On a re-run the existing release is updated and its files replaced. release-notes.md
+      # (the release-notes artifact also matches release-*) is attached on purpose, beside the
+      # archives and packages.
       uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
       with:
         tag_name: ${{ github.ref_name }}
@@ -159,12 +161,13 @@ jobs:
     needs: [ guard, build, marketplace ]
     if: needs.guard.outputs.publish == 'all'
     runs-on: ubuntu-24.04
-    # The open-vsx environment holds OVSX_PAT and only admits v* tags.
-    # For trusted publishing instead: drop OVSX_PAT below and add `id-token: write`;
-    # ovsx then exchanges this job's OIDC token on its own.
+    # Trusted Publishing: Open VSX accepts this workflow's OIDC token (publisher
+    # registration for DoubleAgent/doubleagent: blam23/DoubleAgent, release.yml), so no
+    # access token is needed. The open-vsx environment only admits v* tags.
     environment: open-vsx
     permissions:
       contents: read
+      id-token: write
     steps:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
@@ -175,7 +178,6 @@ jobs:
         path: release
         merge-multiple: true
     - name: Publish every platform package
-      # --skip-duplicate: a re-run skips a version Open VSX already has.
-      env:
-        OVSX_PAT: ${{ secrets.OVSX_PAT }}
-      run: npx --yes ovsx@1.4.0 publish --skip-duplicate --packagePath release/*.vsix
+      # --trusted-publishing fails rather than falling back to a token if the OIDC exchange
+      # doesn't work. --skip-duplicate: a re-run skips a version Open VSX already has.
+      run: npx --yes ovsx@1.4.0 publish --trusted-publishing --skip-duplicate --packagePath release/*.vsix
