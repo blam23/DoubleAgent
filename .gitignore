@@ -43,3 +43,7 @@ rustc-ice-*.txt
 /ml-training/*.onnx
 /ml-training/*-tokenizer.json
 
+
+# GitHub Pages build
+/site/node_modules/
+/site/_out/

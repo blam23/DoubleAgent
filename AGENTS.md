@@ -38,6 +38,7 @@ CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pu
 | `src/gitdiff.rs`, `src/baseline.rs` | `scan --diff`, baselines and `git-hook install` |
 | `src/analyzer/userrules.rs` | User line rules from `rules.d` / `analyzer.rule_dirs` (`USR…` IDs) |
 | `src/config.rs` | TOML config; every field has a default |
+| `site/` | GitHub Pages site: `build.mjs` renders `README.md`, `docs/` and `CHANGELOG.md` (the releases page) to `site/_out`; deployed by `.github/workflows/pages.yml` |
 
 ## Rules
 
