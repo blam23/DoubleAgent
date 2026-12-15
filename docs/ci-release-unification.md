@@ -35,6 +35,20 @@ The fix that shipped (`1392e10`) moved the Linux release build to `ubuntu-24.04`
 - `release.yml`: drop `--features ml-onnx` (until Part 2 replaces the build step).
 - Docs: `README.md` (two places), `docs/building.md`, `docs/detection.md`, the `CHANGELOG.md` entry for the next version, and `AGENTS.md`'s build section if it needs a note about the ONNX Runtime download.
 
+### Blocker found during the v1.3.0 release: Intel Macs
+
+`ort` has **no prebuilt ONNX Runtime for `x86_64-apple-darwin`**, so building with ONNX fails there outright (`no prebuilt binaries available for target x86_64-apple-darwin`). v1.3.0 ships the Intel macOS archive without Tier 1B (`onnx: false` in the release matrix). Removing the feature outright would break Intel Mac builds. Pick one before starting Part 1:
+
+- Keep ONNX behind a target `cfg` instead of a feature: on for every target except `x86_64-apple-darwin`, decided in `Cargo.toml` (`[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]`), with no feature flag.
+- Build ONNX Runtime from source for Intel Macs in CI (`ORT_LIB_LOCATION`), with a long build and a cache.
+- Drop Intel macOS release archives.
+
+Other lessons from the same night, already fixed on `main`:
+
+- Apple silicon: the prebuilt library needs clang's runtime library (`___isPlatformVersionAtLeast`); `build.rs` passes `-fapple-link-rtlib` when ONNX is on. It is built for macOS 13.4, so macOS release builds set `MACOSX_DEPLOYMENT_TARGET=13.4`. Part 2's `build.yml` must keep both.
+- Linux: the prebuilt library needs glibc 2.38, so Linux builds on `ubuntu-24.04`.
+- `macos-latest` (arm64) runners are sometimes unavailable ("not acquired … capacity constraints"); a re-run fixes it. Part 2's PR builds will hit this too.
+
 ### Consequences to accept or handle
 
 - **Every binary links ONNX Runtime**: the CLI, `doubleagent-lsp` and the desktop app. The binaries grow by the size of the static library (tens of MB). Measure before and after, and say so in the changelog.
