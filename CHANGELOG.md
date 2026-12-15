@@ -2,6 +2,17 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## Unreleased
+
+### Changed
+- **Every build includes Tier 1B (ONNX).** The `ml-onnx` Cargo feature is gone: `ort` and `tokenizers` are always built, so a source build has the same ML support as a release archive. Release archives are unchanged in size (they already linked ONNX Runtime); a default source build grows by the static ONNX Runtime library.
+- `ml status` shows `tier1b_state` (`installed`, `outdated` or `not installed`) instead of `tier1b_compiled`. The desktop app's settings no longer mention the feature.
+
+### Upgrading
+- **No Intel macOS release.** There is no prebuilt ONNX Runtime for `x86_64-apple-darwin`, so the release no longer has a `darwin-x64` archive or VS Code extension package. Build from source against your own ONNX Runtime (`ORT_LIB_LOCATION`, see `docs/building.md`).
+- **Building from source needs network access** the first time: `ort` downloads a prebuilt ONNX Runtime and caches it. Offline or behind a proxy, set `ORT_LIB_LOCATION` to a local ONNX Runtime (see `docs/building.md`).
+- Source builds on Linux need glibc 2.38 or later for the prebuilt ONNX Runtime, as release archives already did. The `--features ml-onnx` flag no longer exists; remove it from build scripts (cargo rejects unknown features).
+
 ## v1.3.0
 
 Detection tuning: fewer false positives on security-minded files, and wider coverage of evasions and Windows droppers. Checked against the regression corpus: every existing case keeps its findings except the ones listed under Upgrading.

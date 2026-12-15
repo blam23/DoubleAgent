@@ -1633,11 +1633,7 @@ fn options_form(
             toggle(ui, true, &mut draft.cfg.ml.enabled);
         },
     );
-    let mode_desc = if !doubleagent::ml::ONNX_COMPILED && matches!(draft.cfg.ml.mode, MlMode::Onnx | MlMode::Hybrid) {
-        "Note: this build does not include the `ml-onnx` feature; Tier 1B ONNX modes will fall back to Tier 1A / static rules."
-    } else {
-        "Linear (Tier 1A, <1 ms) · Hybrid (Tier 1A fast path escalating to Tier 1B ONNX) · ONNX (Tier 1B transformer)."
-    };
+    let mode_desc = "Linear (Tier 1A, <1 ms) · Hybrid (Tier 1A fast path escalating to Tier 1B ONNX) · ONNX (Tier 1B transformer).";
     settings_card(ui, Some(Icon::Settings), "Classifier mode", mode_desc, |ui| {
         ml_mode_picker(ui, &mut draft.cfg.ml.mode);
     });
@@ -1681,9 +1677,6 @@ fn options_form(
                     doubleagent::ml::ModelState::Missing => ("Tier 1B ONNX: not downloaded", p.neutral),
                 };
                 badge(ui, t1b_txt, t1b_col);
-                if !doubleagent::ml::ONNX_COMPILED {
-                    badge(ui, "ml-onnx not compiled", p.neutral);
-                }
             });
             if needs_any {
                 ui.add_space(6.0);

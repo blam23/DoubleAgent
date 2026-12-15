@@ -567,7 +567,7 @@ pub enum MlMode {
 pub struct MlConfig {
     /// Run the local ML classifier alongside deterministic static rules.
     pub enabled: bool,
-    /// Classifier backend: "linear" (Tier 1A), "onnx" (Tier 1B, requires `ml-onnx`),
+    /// Classifier backend: "linear" (Tier 1A), "onnx" (Tier 1B),
     /// "hybrid" (Tier 1A fast path escalating to Tier 1B), or "off".
     pub mode: MlMode,
     /// Minimum ML threat score (0-100) to emit an `ML001` recall-boost finding.

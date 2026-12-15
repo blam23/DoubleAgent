@@ -12,8 +12,19 @@ The CLI and desktop app share one SQLite state database.
 
 - **Rust toolchain:** Rust 1.95+ (`rust-version` in `Cargo.toml`).
 - **Windows:** The MSVC toolchain (Visual Studio Build Tools with **"Desktop development with C++"**) is required because SQLite (`rusqlite` with `bundled`) is compiled from source.
-- **Linux:** Standard C compiler (`cc`/`gcc`) and OpenGL/windowing headers if building `doubleagent-gui`. Release binaries target glibc 2.35+ (Ubuntu 22.04, Debian 12 and later).
-- **macOS:** Xcode Command Line Tools.
+- **Linux:** Standard C compiler (`cc`/`gcc`) and OpenGL/windowing headers if building `doubleagent-gui`. Release binaries need glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 and later), because ONNX Runtime's prebuilt library needs glibc 2.38.
+- **macOS:** Xcode Command Line Tools. Apple silicon only: there is no prebuilt ONNX Runtime for Intel Macs (see below). Release builds set `MACOSX_DEPLOYMENT_TARGET=13.4`, the version ONNX Runtime's prebuilt library is built for.
+- **Network access to ONNX Runtime.** Every build links ONNX Runtime (Tier 1B). The `ort` crate downloads a prebuilt static library at build time and caches it (`ORT_CACHE_DIR`, by default under your user cache folder), so the first build needs network access.
+
+### Building without the ONNX Runtime download
+
+Offline, behind a proxy that blocks the download, or on a platform without a prebuilt library (Intel macOS), build or install ONNX Runtime yourself and point `ort` at it:
+
+```sh
+ORT_LIB_LOCATION=/path/to/onnxruntime/lib cargo build --release
+```
+
+`ORT_PREFER_DYNAMIC_LINK=1` links a shared `libonnxruntime` instead of a static one; the library must then be next to the binaries or on the loader path at run time. The `ort` crate's documentation covers the other linking options.
 
 ## Build and test
 

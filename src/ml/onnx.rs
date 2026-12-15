@@ -1,4 +1,4 @@
-//! Tier 1B local quantized ONNX transformer classifier (opt-in via `--features ml-onnx`).
+//! Tier 1B local quantized ONNX transformer classifier.
 //!
 //! Runs a fine-tuned INT8 MiniLM-L6 encoder over overlapping text chunks using ONNX Runtime
 //! (`ort`) and Hugging Face `tokenizers`, with batched per-line heatmap attribution.
