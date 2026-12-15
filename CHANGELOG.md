@@ -4,6 +4,10 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ## Unreleased
 
+### Added
+- Desktop app: with the navigation pane collapsed, a progress ring around the status dot shows how far a scan has got (its tooltip gives the file count and the current file).
+- Desktop app: Settings → About shows the version and the commit it was built from, with a button to copy them.
+
 ### Changed
 - **New ML models, `da-linear-v2` (Tier 1A) and `da-onnx-v2` (Tier 1B), that understand skills.** Skills, subagents and slash commands are written as direct, tool-heavy instructions, much like an attack. v2 learns to tell them apart: its training adds 1,251 permissively licensed files of that kind from the publishers' own collections (Anthropic, OpenAI, GitHub, Microsoft, Hugging Face; licenses checked per skill, see `ml-training/DATA_SOURCES.md`) and splices each training attack into three instruction files, skills included. On 112 held-out skills, files rated high or above fall from 22 to 1 (Tier 1A) and from 37 to 5 (Tier 1B). On 120 attacks hidden inside held-out skills, Tier 1A rates 84 high or above (v1: 91) and Tier 1B 118 (v1: 114). On the prompt-injection test set, Tier 1A recall at 0.5 is 90.9% (v1: 93.9%) with a 2.3% false-positive rate (v1: 1.1%). The Tier 1B tokenizer is unchanged.
 - **Every build supports Tier 1B (ONNX).** The `ml-onnx` Cargo feature is gone: `ort` and `tokenizers` are always built, so a source build can run Tier 1B like a release archive. The Tier 1B model itself is still not bundled: it stays an optional download (`doubleagent ml download --tier 1b`). Release archives are unchanged in size (they already linked ONNX Runtime); a default source build grows by the static ONNX Runtime library.
