@@ -9,6 +9,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - `ml status` shows `tier1b_state` (`installed`, `outdated` or `not installed`) instead of `tier1b_compiled`. The desktop app's settings no longer mention the feature.
 - **One release for everything.** The CLI archives, the desktop app and the VS Code extension now share one version, one `vX.Y.Z` tag and one GitHub Release, which carries every archive and every platform's `.vsix` with one `SHA256SUMS` and build provenance for all of them. `vscode-v*` tags are no longer used.
 - The VS Code extension is now also published to Open VSX (for VSCodium, Cursor and other editors that use it).
+- The VS Code extension is bundled into one file with esbuild: the package drops from 324 files (166 of them JavaScript under `node_modules`) to 7.
 - The extension's bundled language server is now the same `doubleagent-lsp` binary as in that platform's CLI archive, built and tested by the same job. On Linux it needs glibc 2.39 or later, like the archive.
 - Every pull request now builds, checks and packages every platform exactly as a release does (`.github/workflows/build.yml`), including a glibc floor check on Linux, and checks that the versions agree and the release notes exist. Its archives and `.vsix` files can be downloaded from the run.
 

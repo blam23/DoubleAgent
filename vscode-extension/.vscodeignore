@@ -2,4 +2,6 @@ src/**
 scripts/**
 tsconfig.json
 **/*.map
-node_modules/.bin/**
+# out/extension.js is bundled by esbuild (npm run bundle): no runtime node_modules.
+node_modules/**
+.gitignore
