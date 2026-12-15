@@ -419,24 +419,39 @@ def gate_static(texts: list[tuple[str, str]], doubleagent: pathlib.Path) -> list
         shutil.rmtree(work, ignore_errors=True)
 
 
-def write_skill_records(out_dir: pathlib.Path, source: str, records: list[tuple[str, str, str]], doubleagent: pathlib.Path) -> tuple[int, int]:
-    """Gate (kind, group, text) records and write the kept ones. Returns (saved, gated out)."""
+def write_skill_records(
+    out_dir: pathlib.Path,
+    source: str,
+    records: list[tuple[str, str, str, str]],
+    doubleagent: pathlib.Path,
+    record_rejected: bool = False,
+) -> tuple[int, int]:
+    """Gate (kind, group, text, origin) records and write the kept ones. Returns (saved, gated out).
+
+    With `record_rejected`, where each file the gate left out came from (repo/path, or a local
+    path) goes to `rejected.txt` beside them, for a person to read: never the contents, and
+    nothing is printed. Files the static rules rate High are what an agent shouldn't open."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    keep = gate_static([(k, t) for k, _, t in records], doubleagent) if records else []
+    keep = gate_static([(k, t) for k, _, t, _ in records], doubleagent) if records else []
     saved = 0
+    rejected: list[str] = []
     with (out_dir / "skills.jsonl").open("w", encoding="utf-8") as f:
-        for (kind, group, text), ok in zip(records, keep):
+        for (kind, group, text, origin), ok in zip(records, keep):
             if ok:
                 h = sha256_bytes(text.encode("utf-8"))
                 f.write(json.dumps({"sha256": h, "label": 0, "source": source, "group": group, "text": text}, ensure_ascii=False) + "\n")
                 saved += 1
+            else:
+                rejected.append(origin)
+    if record_rejected:
+        (out_dir / "rejected.txt").write_text("".join(f"{o}\n" for o in rejected), encoding="utf-8")
     return saved, len(records) - saved
 
 
-def collect_github_skills(doubleagent: pathlib.Path) -> int:
+def collect_github_skills(doubleagent: pathlib.Path, record_rejected: bool = False) -> int:
     """Skill-like files from SKILL_REPOS, permissive at both repo and skill-folder level."""
     licenses: dict[str, dict] = {}
-    records: list[tuple[str, str, str]] = []
+    records: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     folder_license: dict[str, str | None] = {}
     for repo in SKILL_REPOS:
@@ -489,20 +504,20 @@ def collect_github_skills(doubleagent: pathlib.Path) -> int:
                 continue
             seen.add(h)
             kind = skill_kind(rel)
-            records.append((kind, skill_group(rel, kind), text))
+            records.append((kind, skill_group(rel, kind), text, f"{repo}/{rel}"))
             kept += 1
         licenses[repo] = {"license": label, "files": kept, "skipped_other_license": other_license}
         print(f"[github_skills] {repo} ({label}): {kept} files, {other_license} skipped for their own license")
-    saved, gated = write_skill_records(SKILLS_DIR, "github_skills", records, doubleagent)
+    saved, gated = write_skill_records(SKILLS_DIR, "github_skills", records, doubleagent, record_rejected)
     (DATA_DIR / "github_skills_licenses.json").write_text(json.dumps(licenses, indent=2) + "\n", encoding="utf-8")
     print(f"[github_skills] saved {saved} unique files; {gated} left out because static rules rate them high or above")
     return saved
 
 
-def collect_local_skills(doubleagent: pathlib.Path) -> int:
+def collect_local_skills(doubleagent: pathlib.Path, record_rejected: bool = False) -> int:
     """Installed skills from LOCAL_SKILL_ROOTS (private model only). Counts only are printed."""
     home = pathlib.Path.home()
-    records: list[tuple[str, str, str]] = []
+    records: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     for label, rels in LOCAL_SKILL_ROOTS.items():
         found = 0
@@ -529,10 +544,10 @@ def collect_local_skills(doubleagent: pathlib.Path) -> int:
                     if h in seen:
                         continue
                     seen.add(h)
-                    records.append((kind, skill_group(rel, kind), text))
+                    records.append((kind, skill_group(rel, kind), text, str(fp)))
                     found += 1
         print(f"[local_skills] {label}: {found} unique files")
-    saved, gated = write_skill_records(LOCAL_SKILLS_DIR, "local_skills", records, doubleagent)
+    saved, gated = write_skill_records(LOCAL_SKILLS_DIR, "local_skills", records, doubleagent, record_rejected)
     print(f"[local_skills] saved {saved} unique files; {gated} left out because static rules rate them high or above")
     return saved
 
@@ -736,6 +751,11 @@ def main() -> int:
         action="store_true",
         help="Also collect installed skills from trusted publishers and your own (private model only)",
     )
+    ap.add_argument(
+        "--record-rejected",
+        action="store_true",
+        help="Write where the skill files the static gate left out came from to data/*/rejected.txt (paths only, for a person to read)",
+    )
     exe = "doubleagent.exe" if os.name == "nt" else "doubleagent"
     ap.add_argument(
         "--doubleagent",
@@ -748,9 +768,9 @@ def main() -> int:
     if not args.no_github:
         collect_github()
     if not args.no_skills:
-        collect_github_skills(args.doubleagent)
+        collect_github_skills(args.doubleagent, args.record_rejected)
     if args.include_local_skills:
-        collect_local_skills(args.doubleagent)
+        collect_local_skills(args.doubleagent, args.record_rejected)
     if not args.no_hf:
         collect_hf()
     if args.include_local:
