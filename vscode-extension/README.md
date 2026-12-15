@@ -26,7 +26,11 @@ npm run bundle-server          # copies the binary into server/<platform>-<archi
 npm run package                # one VSIX for this platform
 ```
 
-For other platforms build `doubleagent-lsp` there and run `vsce package --target <win32-x64|linux-x64|darwin-arm64|darwin-x64|…>`; `.github/workflows/vscode.yml` does this for Windows x64, Linux x64, and both macOS architectures. To try it, open this folder in VS Code and press F5, or install the VSIX.
+For other platforms build `doubleagent-lsp` there and run `vsce package --target <win32-x64|linux-x64|darwin-arm64|…>`. To try it, open this folder in VS Code and press F5, or install the VSIX.
+
+## Releases
+
+The extension releases with the CLI: same version, same `vX.Y.Z` tag, same GitHub Release. `.github/workflows/build.yml` packages one VSIX per platform (Windows x64, Linux x64, macOS Apple Silicon) with the `doubleagent-lsp` from that platform's release build, on every pull request as well as on release. `.github/workflows/release.yml` attaches them to the GitHub Release and publishes them to the VS Code Marketplace and Open VSX. The version in `package.json` is set by `node scripts/bump-version.mjs X.Y.Z` from the repository root, never by hand.
 
 ## Settings
 

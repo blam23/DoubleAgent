@@ -5,7 +5,7 @@ DoubleAgent includes a VS Code extension ([`vscode-extension/`](../vscode-extens
 ## Install
 
 - **Visual Studio Marketplace:** [DoubleAgent on Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=doubleagent.doubleagent)
-- **GitHub Releases:** Released separately under `vscode-v*` tags (`.vsix`).
+- **GitHub Releases:** One `.vsix` per platform (Windows x64, Linux x64, macOS Apple Silicon) in each `vX.Y.Z` release, next to the CLI archives. The extension has the same version as the CLI. Up to 1.3.0 it was released separately under `vscode-v*` tags.
 
 The extension bundles its own `doubleagent-lsp` binary, so no separate CLI install is required.
 

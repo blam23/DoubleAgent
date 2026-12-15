@@ -13,7 +13,6 @@
 //! If no model is present locally, scanning falls back gracefully to static rules only.
 
 pub mod linear;
-#[cfg(feature = "ml-onnx")]
 pub mod onnx;
 
 use anyhow::{bail, Context as _, Result};
@@ -28,8 +27,6 @@ use crate::config::{self, MlConfig, MlMode, Thresholds};
 use crate::model::{Finding, MlAssessment, Severity};
 
 use linear::{LinearModel, Prediction};
-
-pub const ONNX_COMPILED: bool = cfg!(feature = "ml-onnx");
 
 pub const DEFAULT_MODEL_FILE: &str = "da-linear-v1.bin.gz";
 pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-linear-v1.bin.gz";
@@ -246,7 +243,6 @@ pub struct MlEngine {
     thresholds: Thresholds,
     model: Option<Arc<LinearModel>>,
     source_path: Option<PathBuf>,
-    #[cfg(feature = "ml-onnx")]
     onnx: Option<Arc<onnx::OnnxModel>>,
     onnx_source_path: Option<PathBuf>,
 }
@@ -273,7 +269,6 @@ impl MlEngine {
             (None, None)
         };
 
-        #[cfg(feature = "ml-onnx")]
         let (onnx, onnx_source_path) = {
             let want_onnx = cfg.enabled && matches!(cfg.mode, MlMode::Onnx | MlMode::Hybrid);
             if !want_onnx {
@@ -298,15 +293,12 @@ impl MlEngine {
                 (None, None)
             }
         };
-        #[cfg(not(feature = "ml-onnx"))]
-        let onnx_source_path: Option<PathBuf> = None;
 
         Ok(MlEngine {
             cfg: cfg.clone(),
             thresholds: thresholds.clone(),
             model,
             source_path,
-            #[cfg(feature = "ml-onnx")]
             onnx,
             onnx_source_path,
         })
@@ -319,29 +311,17 @@ impl MlEngine {
             thresholds: thresholds.clone(),
             model: Some(model),
             source_path: None,
-            #[cfg(feature = "ml-onnx")]
             onnx: None,
             onnx_source_path: None,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        #[cfg(feature = "ml-onnx")]
-        if self.onnx.is_some() {
-            return true;
-        }
-        self.model.is_some()
+        self.onnx.is_some() || self.model.is_some()
     }
 
     pub fn has_onnx(&self) -> bool {
-        #[cfg(feature = "ml-onnx")]
-        {
-            self.onnx.is_some()
-        }
-        #[cfg(not(feature = "ml-onnx"))]
-        {
-            false
-        }
+        self.onnx.is_some()
     }
 
     pub fn source_path(&self) -> Option<&Path> {
@@ -357,14 +337,7 @@ impl MlEngine {
     }
 
     pub fn onnx_model_id(&self) -> Option<&str> {
-        #[cfg(feature = "ml-onnx")]
-        {
-            self.onnx.as_deref().map(|m| m.model_id.as_str())
-        }
-        #[cfg(not(feature = "ml-onnx"))]
-        {
-            None
-        }
+        self.onnx.as_deref().map(|m| m.model_id.as_str())
     }
 
     pub fn model_sha256(&self) -> Option<&str> {
@@ -372,14 +345,7 @@ impl MlEngine {
     }
 
     pub fn onnx_model_sha256(&self) -> Option<&str> {
-        #[cfg(feature = "ml-onnx")]
-        {
-            self.onnx.as_deref().map(|m| m.sha256.as_str())
-        }
-        #[cfg(not(feature = "ml-onnx"))]
-        {
-            None
-        }
+        self.onnx.as_deref().map(|m| m.sha256.as_str())
     }
 
     pub fn feature_count(&self) -> usize {
@@ -392,7 +358,6 @@ impl MlEngine {
         if let Some(m) = &self.model {
             parts.push(format!("{}:{}", m.model_id, &m.sha256[..16.min(m.sha256.len())]));
         }
-        #[cfg(feature = "ml-onnx")]
         if let Some(o) = &self.onnx {
             parts.push(format!("{}:{}", o.model_id, &o.sha256[..16.min(o.sha256.len())]));
         }
@@ -406,7 +371,6 @@ impl MlEngine {
     /// Score every line of `text` (up to `max_lines`) on a 0..=100 heat scale for full-file GUI views.
     /// Uses Tier 1B ONNX when active in `Onnx`/`Hybrid` mode (if loaded), otherwise Tier 1A Linear.
     pub fn score_lines(&self, text: &str, max_lines: usize) -> Vec<u32> {
-        #[cfg(feature = "ml-onnx")]
         if matches!(self.cfg.mode, MlMode::Onnx | MlMode::Hybrid) {
             if let Some(o) = self.onnx.as_deref() {
                 if let Ok(scores) = o.score_lines(text, max_lines) {
@@ -541,20 +505,11 @@ impl MlEngine {
                 Some((m.model_id.clone(), m.score(text)))
             }
             MlMode::Onnx => {
-                #[cfg(feature = "ml-onnx")]
-                {
-                    let o = self.onnx.as_deref()?;
-                    o.score(text).ok().map(|p| (o.model_id.clone(), p))
-                }
-                #[cfg(not(feature = "ml-onnx"))]
-                {
-                    let _ = (static_score, hard);
-                    None
-                }
+                let o = self.onnx.as_deref()?;
+                o.score(text).ok().map(|p| (o.model_id.clone(), p))
             }
             MlMode::Hybrid => {
                 let t1a = self.model.as_deref().map(|m| (m.model_id.clone(), m.score(text)));
-                #[cfg(feature = "ml-onnx")]
                 if let Some(o) = self.onnx.as_deref() {
                     let escalate = match &t1a {
                         None => true,
@@ -566,8 +521,6 @@ impl MlEngine {
                         }
                     }
                 }
-                #[cfg(not(feature = "ml-onnx"))]
-                let _ = (static_score, hard);
                 t1a
             }
         }

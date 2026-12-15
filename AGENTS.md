@@ -11,7 +11,9 @@ cargo clippy --all-targets       # keep it at zero warnings
 cargo test                       # unit tests + tests/{e2e,cli,coverage,watch,monitor,lsp,workflow,corpus}.rs
 ```
 
-Run all four before calling a change done. On Windows the build needs the MSVC toolchain (SQLite is compiled from source).
+Run all four before calling a change done. On Windows the build needs the MSVC toolchain (SQLite is compiled from source). Every build links ONNX Runtime, which the `ort` crate downloads on the first build (offline builds: `ORT_LIB_LOCATION`, see `docs/building.md`).
+
+CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pull request: the same checks, release build, archive and VSIX packaging as a release, on Windows x64, Linux x64 (`ubuntu-24.04`, glibc floor 2.39) and macOS arm64. Change platforms, runners, system packages or packaging there, not in a caller.
 
 ## Layout
 
@@ -55,9 +57,10 @@ Run all four before calling a change done. On Windows the build needs the MSVC t
 
 ## Releases
 
-- Release tags (`vscode-v*`) go only on commits that are already on `main`, and must match the version in `vscode-extension/package.json`. Merge first, then bump and tag on `main`. The `guard` job in `.github/workflows/vscode.yml` fails any other tag before it builds or publishes.
-- CLI release tags (`v1.2.3`) follow the same rule against the version in `Cargo.toml`. `.github/workflows/release.yml` checks it, builds the archives and publishes the GitHub Release.
-- Both workflows take the release notes from the `## vX.Y.Z` section of `CHANGELOG.md`. Add that section before tagging: the CLI release fails without it, and the extension release falls back to generated notes.
+- One release for the CLI, the desktop app and the VS Code extension: one version, one `vX.Y.Z` tag, one GitHub Release. `vscode-v*` tags are retired.
+- Set the version with `node scripts/bump-version.mjs X.Y.Z`: it updates `Cargo.toml`, `Cargo.lock`, `vscode-extension/package.json` and its lockfile, and renames `## Unreleased` in `CHANGELOG.md` to `## vX.Y.Z`. Don't edit the versions by hand; `node scripts/release-check.mjs` (run by CI) fails when they differ, or when a version that isn't released yet has no `## vX.Y.Z` section.
+- Release tags go only on commits that are already on `main` and must match that version. Merge first, then tag on `main`. The `guard` job in `.github/workflows/release.yml` fails any other tag before it builds or publishes.
+- `release.yml` builds with `build.yml` (the same build CI runs), then creates the GitHub Release with the notes from `CHANGELOG.md`, then publishes the extension to the VS Code Marketplace and Open VSX. To finish a failed publish, re-run the failed jobs.
 
 ## Tests
 

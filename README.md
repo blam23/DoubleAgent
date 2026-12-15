@@ -4,8 +4,8 @@
   <a href="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml">
     <img src="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml/badge.svg" alt="Rust">
   </a>
-  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/vscode.yml">
-    <img src="https://github.com/blam23/DoubleAgent/actions/workflows/vscode.yml/badge.svg" alt="VS Code extension">
+  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml">
+    <img src="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml/badge.svg" alt="Release">
   </a>
   <br/>
   <a href="https://marketplace.visualstudio.com/items?itemName=doubleagent.doubleagent">
@@ -31,15 +31,15 @@ DoubleAgent finds AI coding-agent instruction files, configs, hooks, skills, and
 
 ## Download
 
-[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`) and Linux x64, macOS Apple Silicon, and macOS Intel (`.tar.gz`). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app (experimental, Windows-only for now). A `config.example.toml`, the README, the changelog, and the license are included. The VS Code extension is released separately (`vscode-v*` releases and the Marketplace) and bundles its own language server.
+[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`), Linux x64 and macOS Apple Silicon (`.tar.gz`). There is no Intel macOS build: ONNX Runtime has no prebuilt library for it, so build from source there (see [`docs/building.md`](docs/building.md)). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app (experimental, Windows-only for now). A `config.example.toml`, the README, the changelog, and the license are included. The same release has the VS Code extension packages (`.vsix`, one per platform), which are also on the Marketplace and bundle the same language server.
 
 Check a download against `SHA256SUMS`, or confirm it was built by this repository's release workflow with `gh attestation verify <file> --repo blam23/DoubleAgent`.
 
-The binaries aren't code-signed. Windows SmartScreen may warn on first run ("More info" → "Run anyway"), and macOS blocks a downloaded binary until you clear its quarantine flag: `xattr -d com.apple.quarantine doubleagent doubleagent-lsp`. The Linux binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later).
+The binaries aren't code-signed. Windows SmartScreen may warn on first run ("More info" → "Run anyway"), and macOS blocks a downloaded binary until you clear its quarantine flag: `xattr -d com.apple.quarantine doubleagent doubleagent-lsp`. The Linux binaries need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 and later), and the macOS binaries macOS 13.4 or newer.
 
 ### Local ML models (Tier 1A & Tier 1B)
 
-Release builds include the `ml-onnx` runtime and bundle the fast **Tier 1A** linear classifier (`da-linear-v1`, 294 KB, <1 ms/file) under `models/` so offline ML works out of the box.
+Every build includes the ONNX Runtime for Tier 1B. Release archives also bundle the fast **Tier 1A** linear classifier (`da-linear-v1`, 294 KB, <1 ms/file) under `models/` so offline ML works out of the box.
 
 For stronger semantic detection and fewer false positives on benign docs, you can optionally download the **Tier 1B** quantized INT8 transformer (`da-onnx-v1`, 22 MB, ~9 ms/file on CPU) from [Hugging Face (`Blam23/DoubleAgent`)](https://huggingface.co/Blam23/DoubleAgent):
 
@@ -51,7 +51,7 @@ For stronger semantic detection and fewer false positives on benign docs, you ca
   Then set `mode = "hybrid"` (fast Tier 1A escalating to Tier 1B) or `mode = "onnx"` under `[ml]` in `config.toml`.
 - **Desktop app (`doubleagent-gui`):** Open **Settings → Machine learning**, click **Download Tier 1B ONNX (22 MB)**, choose **Hybrid** or **ONNX** under **Classifier mode**, and click **Save & apply**.
 
-All downloads are verified against pinned SHA-256 hashes before installation. When building from source, pass `--features ml-onnx` to enable Tier 1B and run `doubleagent ml download --tier all`.
+All downloads are verified against pinned SHA-256 hashes before installation. When building from source, run `doubleagent ml download --tier all` to install both models.
 
 ## Quick start
 

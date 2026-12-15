@@ -821,7 +821,12 @@ fn run() -> Result<i32> {
                 } else {
                     println!("models_dir:       {}", config::default_models_dir().display());
                 }
-                println!("tier1b_compiled:  {}", ml::ONNX_COMPILED);
+                let tier1b = match ml::tier1b_state() {
+                    ml::ModelState::UpToDate => "installed",
+                    ml::ModelState::Outdated => "outdated",
+                    ml::ModelState::Missing => "not installed",
+                };
+                println!("tier1b_state:     {tier1b}");
                 if engine.has_onnx() {
                     println!("tier1b_model:     {}", engine.onnx_model_id().unwrap_or("none"));
                     println!("tier1b_sha256:    {}", engine.onnx_model_sha256().unwrap_or("none"));
