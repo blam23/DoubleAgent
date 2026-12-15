@@ -23,7 +23,7 @@ const DOCS = [
 ];
 
 const slug = (text) =>
-  text.toLowerCase().replace(/<[^>]*>/g, "").replace(/&[a-z]+;/g, "").replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().replace(/\s+/g, "-");
+  text.toLowerCase().replace(/&[a-z]+;/g, "").replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().replace(/\s+/g, "-");
 
 // Where a repository-relative link from `fromFile` (e.g. "docs/cli.md") ends up. `root` is the
 // prefix back to the site root from the page being rendered ("" or "../").
@@ -43,13 +43,20 @@ function mapLink(href, fromFile, root) {
   return `${REPO}/blob/main/${target}${frag}`;
 }
 
+// The text of inline tokens without their markup (already HTML-escaped by marked).
+const plainText = (tokens) => tokens.map((t) => (t.tokens ? plainText(t.tokens) : t.text ?? "")).join("");
+// The h2s of the page rendered last, for the "On this page" list.
+let lastH2 = [];
+
 function render(markdown, fromFile, root) {
+  lastH2 = [];
   const marked = new Marked({ gfm: true });
   marked.use({
     renderer: {
       heading({ tokens, depth }) {
         const inner = this.parser.parseInline(tokens);
-        const id = slug(inner);
+        const id = slug(plainText(tokens));
+        if (depth === 2) lastH2.push({ id, text: plainText(tokens) });
         return `<h${depth} id="${id}"><a class="anchor" href="#${id}" aria-label="Link to this section">#</a>${inner}</h${depth}>\n`;
       },
       link({ href, title, tokens }) {
@@ -86,9 +93,9 @@ const titleOf = (md, fallback) => /^#\s+(.+)$/m.exec(md)?.[1].replace(/`/g, "") 
 
 const NAV = [["index.html", "Home"], ["docs/", "Docs"], ["releases/", "Releases"]];
 
-// "On this page": the h2s of a rendered body.
-const tocOf = (html) => {
-  const items = [...html.matchAll(/<h2 id="([^"]+)">(?:<a class="anchor"[^>]*>#<\/a>)?(.*?)<\/h2>/g)].map(([, id, t]) => `<li><a href="#${id}">${t.replace(/<[^>]+>/g, "")}</a></li>`);
+// "On this page": the h2s of the page rendered last.
+const tocOf = () => {
+  const items = lastH2.map(({ id, text }) => `<li><a href="#${id}">${text}</a></li>`);
   return items.length > 2 ? `<aside class="toc"><h2>On this page</h2><ul>${items.join("")}</ul></aside>` : "";
 };
 
@@ -253,7 +260,7 @@ for (const [i, d] of docMeta.entries()) {
   const pn = `<nav class="pn">${prev ? `<a href="${prev.name}.html"><small>Previous</small>${esc(prev.title)}</a>` : "<span></span>"}${next ? `<a class="next" href="${next.name}.html"><small>Next</small>${esc(next.title)}</a>` : ""}</nav>`;
   const html = render(d.md, `docs/${d.name}.md`, "../");
   write(`docs/${d.name}.html`, page({
-    root: "../", title: `${d.title} · DoubleAgent`, active: "Docs", description: d.blurb, side: docSide(d.name), toc: tocOf(html),
+    root: "../", title: `${d.title} · DoubleAgent`, active: "Docs", description: d.blurb, side: docSide(d.name), toc: tocOf(),
     body: html + pn + `<p class="edit"><a href="${REPO}/edit/main/docs/${d.name}.md" rel="noopener">Edit this page on GitHub</a></p>`,
   }));
 }
