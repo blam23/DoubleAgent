@@ -2,7 +2,9 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.4.0
+
+New ML models that understand skills, subagents and slash commands, fewer false positives from the static rules, faster full scans, and the first release that ships the CLI, the desktop app and the VS Code extension together under one version.
 
 ### Added
 - Desktop app: with the navigation pane collapsed, a progress ring around the status dot shows how far a scan has got (its tooltip gives the file count and the current file).
@@ -21,6 +23,9 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - The VS Code extension is bundled into one file with esbuild: the package drops from 324 files (166 of them JavaScript under `node_modules`) to 7.
 - The extension's bundled language server is now the same `doubleagent-lsp` binary as in that platform's CLI archive, built and tested by the same job. On Linux it needs glibc 2.39 or later, like the archive.
 - Every pull request now builds, checks and packages every platform exactly as a release does (`.github/workflows/build.yml`), including a glibc floor check on Linux, and checks that the versions agree and the release notes exist. Its archives and `.vsix` files can be downloaded from the run.
+
+### Fixed
+- **macOS: clients sometimes couldn't read the service's answer.** The language server and other clients of a running desktop app or daemon set a read timeout before every read, which macOS refuses (`Invalid argument`) once the service has answered and closed the connection, so the answer was lost. They now read it anyway.
 
 ### Upgrading
 - Findings that go away or drop to Low: `EX001` (35 → 10) and `EX002` (20 → 10) on credential paths and `.env` files that are only named, on `ssh-keygen` lines and on `.env` copied from a template. On 1,328 public instruction files and skills, 41 files changed and 5 went from Medium to Low; no other rule's findings changed. The analyzer's fingerprint changes, so every file is rated again once.
