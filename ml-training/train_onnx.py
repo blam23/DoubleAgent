@@ -29,7 +29,7 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_
 
 # Reuse clean-room loader, chunker, and ROC-AUC from train.py.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from train import compute_roc_auc, iter_chunks, load_datasets  # noqa: E402
+from train import INSTRUCTION_FILE_SOURCES, compute_roc_auc, iter_chunks, load_datasets, split_docs  # noqa: E402
 
 BASE_MODEL = "nreimers/MiniLM-L6-H384-uncased"
 
@@ -52,11 +52,13 @@ def build_text_chunks(
     rng: random.Random,
     augment_dilution: bool,
     max_benign_chunks_per_doc: int = 48,
+    dilution_factor: int = 1,
 ) -> tuple[list[str], list[int], list[str]]:
     texts: list[str] = []
     labels: list[int] = []
     sources: list[str] = []
     benign_repo_chunks: list[str] = []
+    seen_repo_chunks = 0
 
     for d in docs:
         chunks = iter_chunks(d["text"])
@@ -68,8 +70,12 @@ def build_text_chunks(
                     texts.append(ctext)
                     labels.append(0)
                     sources.append(d["source"])
-                    if d["source"] == "github_benign" and len(benign_repo_chunks) < 2000:
-                        benign_repo_chunks.append(ctext)
+                    if d["source"] in INSTRUCTION_FILE_SOURCES:
+                        seen_repo_chunks += 1
+                        if len(benign_repo_chunks) < 2000:
+                            benign_repo_chunks.append(ctext)
+                        elif rng.random() < 2000 / seen_repo_chunks:
+                            benign_repo_chunks[rng.randrange(2000)] = ctext
         else:
             for _, _, ctext in chunks[:8]:
                 if ctext.strip():
@@ -80,7 +86,7 @@ def build_text_chunks(
     if augment_dilution and benign_repo_chunks:
         mal_docs = [d for d in docs if d["label"] == 1 and len(d["text"]) <= 1000]
         n_aug = min(len(mal_docs), 350)
-        for d in rng.sample(mal_docs, n_aug):
+        for d in [m for m in rng.sample(mal_docs, n_aug) for _ in range(dilution_factor)]:
             bg = rng.choice(benign_repo_chunks)
             bg_lines = bg.split("\n")
             mid = len(bg_lines) // 2
@@ -198,6 +204,12 @@ def main() -> int:
     ap.add_argument("--max-length", type=int, default=256)
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--dilution-factor", type=int, default=1, help="Instruction files each attack is spliced into")
+    ap.add_argument(
+        "--include-local",
+        action="store_true",
+        help="Train on your local files too (local_benign, local_skills): a private model, never the published one",
+    )
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -209,26 +221,15 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else ""))
 
-    docs = load_datasets()
+    docs = load_datasets(include_local=args.include_local)
     if not docs:
         print("ERROR: no datasets in ml-training/data/. Run collect.py first.", file=sys.stderr)
         return 1
 
     rng = random.Random(args.seed)
-    train_docs, val_docs, test_docs = [], [], []
-    groups: dict[tuple[str, int], list[dict]] = collections.defaultdict(list)
-    for d in docs:
-        groups[(d["source"], d["label"])].append(d)
-    for grp in groups.values():
-        rng.shuffle(grp)
-        n = len(grp)
-        n_test = max(1, int(n * 0.10)) if n >= 10 else 0
-        n_val = max(1, int(n * 0.10)) if n >= 10 else 0
-        test_docs.extend(grp[:n_test])
-        val_docs.extend(grp[n_test : n_test + n_val])
-        train_docs.extend(grp[n_test + n_val :])
+    train_docs, val_docs, test_docs = split_docs(docs, rng)
 
-    tr_texts, tr_labels, tr_sources = build_text_chunks(train_docs, rng, augment_dilution=True)
+    tr_texts, tr_labels, tr_sources = build_text_chunks(train_docs, rng, augment_dilution=True, dilution_factor=args.dilution_factor)
     va_texts, va_labels, _ = build_text_chunks(val_docs, rng, augment_dilution=False)
     print(f"Chunks: train={len(tr_texts)} (mal={sum(tr_labels)}, ben={len(tr_labels)-sum(tr_labels)}), val={len(va_texts)}")
 
@@ -238,7 +239,7 @@ def main() -> int:
     pos_w = len(tr_labels) / (2.0 * n_pos)
     neg_w = 1.25 * len(tr_labels) / (2.0 * n_neg)
     tr_weights = [
-        (neg_w * 4.5 if src == "github_benign" else neg_w) if lab == 0 else pos_w
+        (neg_w * 4.5 if src in INSTRUCTION_FILE_SOURCES else neg_w) if lab == 0 else pos_w
         for lab, src in zip(tr_labels, tr_sources)
     ]
 
