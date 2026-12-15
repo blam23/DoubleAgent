@@ -217,6 +217,8 @@ max_file_size = 4194304
 follow_symlinks = false
 skip_network_mounts = true
 skip_cloud_placeholders = true
+# Threads that walk folders and analyze files. 0 = one per core (at most 16); lower it to
+# leave cores free while a scan runs.
 threads = 0
 archives = false
 

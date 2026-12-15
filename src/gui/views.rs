@@ -1787,6 +1787,15 @@ fn options_form(
             toggle(ui, true, &mut draft.cfg.scan.skip_cloud_placeholders);
         },
     );
+    settings_card(
+        ui,
+        None,
+        "Scan threads",
+        "Files walked and analyzed at once. 0 uses every core (up to 16); fewer leaves the PC more responsive during a full scan.",
+        |ui| {
+            number(ui, &mut draft.cfg.scan.threads, 0..=64, "");
+        },
+    );
 
     group_header(ui, "Monitoring");
     settings_card(

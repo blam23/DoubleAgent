@@ -5,6 +5,9 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 ## Unreleased
 
 ### Changed
+- **Full scans keep every core busy.** Workers take the next file from a shared queue instead of a fixed share each, so a few slow files (large ones, archives) no longer leave one worker finishing alone. A file whose analysis panics is listed as skipped on its own, without the rest of its worker's share.
+- `scan.threads` sets how many files are analyzed at once as well as the folder walkers (0 = one per core, up to 16; 1 = one at a time), and is in the desktop app's Settings under Scanning.
+- **The monitor rates changes during a full scan.** `watch`, the daemon and the desktop app scan in parts of 512 files and, between parts, rate files that changed and take Pause and Quit, instead of holding both until the scan ends. A scan stopped by Pause or Quit still reports what it rated; Scan now during a scan is ignored. Results are the same as a scan in one pass.
 - **Every build includes Tier 1B (ONNX).** The `ml-onnx` Cargo feature is gone: `ort` and `tokenizers` are always built, so a source build has the same ML support as a release archive. Release archives are unchanged in size (they already linked ONNX Runtime); a default source build grows by the static ONNX Runtime library.
 - `ml status` shows `tier1b_state` (`installed`, `outdated` or `not installed`) instead of `tier1b_compiled`. The desktop app's settings no longer mention the feature.
 - **One release for everything.** The CLI archives, the desktop app and the VS Code extension now share one version, one `vX.Y.Z` tag and one GitHub Release, which carries every archive and every platform's `.vsix` with one `SHA256SUMS` and build provenance for all of them. `vscode-v*` tags are no longer used.
