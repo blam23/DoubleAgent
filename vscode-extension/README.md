@@ -30,7 +30,7 @@ For other platforms build `doubleagent-lsp` there and run `vsce package --target
 
 ## Releases
 
-The extension releases with the CLI: same version, same `vX.Y.Z` tag, same GitHub Release. `.github/workflows/build.yml` packages one VSIX per platform (Windows x64, Linux x64, macOS Apple Silicon) with the `doubleagent-lsp` from that platform's release build, on every pull request as well as on release. `.github/workflows/release.yml` attaches them to the GitHub Release and publishes them to the Marketplace. The version in `package.json` is set by `node scripts/bump-version.mjs X.Y.Z` from the repository root, never by hand.
+The extension releases with the CLI: same version, same `vX.Y.Z` tag, same GitHub Release. `.github/workflows/build.yml` packages one VSIX per platform (Windows x64, Linux x64, macOS Apple Silicon) with the `doubleagent-lsp` from that platform's release build, on every pull request as well as on release. `.github/workflows/release.yml` attaches them to the GitHub Release and publishes them to the VS Code Marketplace and Open VSX. The version in `package.json` is set by `node scripts/bump-version.mjs X.Y.Z` from the repository root, never by hand.
 
 ## Settings
 

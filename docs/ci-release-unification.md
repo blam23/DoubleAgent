@@ -136,7 +136,7 @@ The `release` job:
 1. Downloads every artifact from `build.yml`: the three CLI archives and the three platform VSIX files.
 2. Writes `SHA256SUMS` over all of them and attests build provenance for all of them in one step.
 3. Creates one GitHub Release, `DoubleAgent vX.Y.Z`, with the notes from `CHANGELOG.md` and every archive, VSIX and `SHA256SUMS` attached.
-4. Publishes the VSIX files to the VS Code Marketplace with the OIDC trusted publishing that `vscode.yml` uses today (`vsce publish --oidc --packagePath …`). **The Marketplace's trusted-publisher policy names the workflow file, so it must be changed from `vscode.yml` to `release.yml` before the first release.** `vscode.yml` never published to Open VSX; adding it needs an `OVSX_PAT` secret and is left out here.
+4. Publishes the VSIX files to the VS Code Marketplace with the OIDC trusted publishing that `vscode.yml` uses today (`vsce publish --oidc --packagePath …`). **The Marketplace's trusted-publisher policy names the workflow file, so it must be changed from `vscode.yml` to `release.yml` before the first release.** Then the same VSIX files go to Open VSX (`ovsx publish --packagePath …`), new with this change.
 
 ### Partial failures
 
@@ -169,7 +169,7 @@ What was built, and where it differs from the plan above:
 - Each platform uploads one artifact, `release-<target>`, with its archive and `doubleagent-vscode-X.Y.Z-<target>.vsix`. CI keeps them 5 days, release runs 30.
 - The release dry run is `scripts/release-check.mjs` (versions in `Cargo.toml`, `Cargo.lock`, `package.json` and its lockfile; release notes for an unreleased version, asked of the remote's tags so a shallow checkout works) plus `actionlint` 1.7.7 with shellcheck off. The release guard runs the same script with `--tag`, which also writes `release-notes.md`.
 - `scripts/bump-version.mjs X.Y.Z` is the version bump.
-- `release.yml` jobs: `guard` → `build` → `github-release` → `marketplace`. `vscode-v*` tags still trigger it, only so the guard can refuse them with a message. The `publish` input defaults to `none`; anything else needs the run started on a `vX.Y.Z` tag. Re-running failed jobs finishes a release without rebuilding; `vsce publish --skip-duplicate` and the GitHub Release update make that safe.
+- `release.yml` jobs: `guard` → `build` → `github-release` → `marketplace` → `open-vsx`. The `open-vsx` job runs in the `open-vsx` environment (secret `OVSX_PAT`, `v*` tags only), with `ovsx` pinned to 1.4.0. To move it to trusted publishing once Open VSX grants the namespace: remove the `OVSX_PAT` env line and give the job `id-token: write`; `ovsx` then exchanges the OIDC token by itself. `vscode-v*` tags still trigger it, only so the guard can refuse them with a message. The `publish` input defaults to `none`; anything else needs the run started on a `vX.Y.Z` tag. Re-running failed jobs finishes a release without rebuilding; `vsce publish --skip-duplicate` and the GitHub Release update make that safe.
 - `vscode.yml` and the extension's `publish:all` npm script are gone.
 
 Done outside the code: the Marketplace trusted-publisher policy ("Unified Release") names `release.yml` for `blam23/doubleagent`.

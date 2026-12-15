@@ -3,7 +3,8 @@ name: Release
 # One release for everything. A vX.Y.Z tag on a commit already on main, matching the version in
 # Cargo.toml and the VS Code extension, builds every platform with build.yml (the same build CI
 # runs on every pull request), then publishes the CLI archives, the desktop app and the
-# extension packages as one GitHub Release, then the extension to the VS Code Marketplace.
+# extension packages as one GitHub Release, then the extension to the VS Code Marketplace and
+# Open VSX.
 # The release notes are the version's section of CHANGELOG.md.
 #
 # vscode-v* tags are retired: the guard fails them with a pointer to vX.Y.Z.
@@ -153,3 +154,28 @@ jobs:
       run: |
         npm ci
         npx vsce publish --oidc --skip-duplicate --packagePath ../release/*.vsix
+
+  open-vsx:
+    needs: [ guard, build, marketplace ]
+    if: needs.guard.outputs.publish == 'all'
+    runs-on: ubuntu-24.04
+    # The open-vsx environment holds OVSX_PAT and only admits v* tags.
+    # For trusted publishing instead: drop OVSX_PAT below and add `id-token: write`;
+    # ovsx then exchanges this job's OIDC token on its own.
+    environment: open-vsx
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 22
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: release-*
+        path: release
+        merge-multiple: true
+    - name: Publish every platform package
+      # --skip-duplicate: a re-run skips a version Open VSX already has.
+      env:
+        OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      run: npx --yes ovsx@1.4.0 publish --skip-duplicate --packagePath release/*.vsix

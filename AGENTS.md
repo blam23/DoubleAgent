@@ -60,7 +60,7 @@ CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pu
 - One release for the CLI, the desktop app and the VS Code extension: one version, one `vX.Y.Z` tag, one GitHub Release. `vscode-v*` tags are retired.
 - Set the version with `node scripts/bump-version.mjs X.Y.Z`: it updates `Cargo.toml`, `Cargo.lock`, `vscode-extension/package.json` and its lockfile, and renames `## Unreleased` in `CHANGELOG.md` to `## vX.Y.Z`. Don't edit the versions by hand; `node scripts/release-check.mjs` (run by CI) fails when they differ, or when a version that isn't released yet has no `## vX.Y.Z` section.
 - Release tags go only on commits that are already on `main` and must match that version. Merge first, then tag on `main`. The `guard` job in `.github/workflows/release.yml` fails any other tag before it builds or publishes.
-- `release.yml` builds with `build.yml` (the same build CI runs), then creates the GitHub Release with the notes from `CHANGELOG.md`, then publishes the extension to the Marketplace. To finish a failed publish, re-run the failed jobs.
+- `release.yml` builds with `build.yml` (the same build CI runs), then creates the GitHub Release with the notes from `CHANGELOG.md`, then publishes the extension to the VS Code Marketplace and Open VSX. To finish a failed publish, re-run the failed jobs.
 
 ## Tests
 
