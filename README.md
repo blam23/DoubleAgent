@@ -4,8 +4,8 @@
   <a href="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml">
     <img src="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml/badge.svg" alt="Rust">
   </a>
-  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/vscode.yml">
-    <img src="https://github.com/blam23/DoubleAgent/actions/workflows/vscode.yml/badge.svg" alt="VS Code extension">
+  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml">
+    <img src="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml/badge.svg" alt="Release">
   </a>
   <br/>
   <a href="https://marketplace.visualstudio.com/items?itemName=doubleagent.doubleagent">
@@ -31,7 +31,7 @@ DoubleAgent finds AI coding-agent instruction files, configs, hooks, skills, and
 
 ## Download
 
-[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`) and Linux x64, macOS Apple Silicon, and macOS Intel (`.tar.gz`). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app (experimental, Windows-only for now). A `config.example.toml`, the README, the changelog, and the license are included. The VS Code extension is released separately (`vscode-v*` releases and the Marketplace) and bundles its own language server.
+[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`), Linux x64 and macOS Apple Silicon (`.tar.gz`). There is no Intel macOS build: ONNX Runtime has no prebuilt library for it, so build from source there (see [`docs/building.md`](docs/building.md)). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app (experimental, Windows-only for now). A `config.example.toml`, the README, the changelog, and the license are included. The same release has the VS Code extension packages (`.vsix`, one per platform), which are also on the Marketplace and bundle the same language server.
 
 Check a download against `SHA256SUMS`, or confirm it was built by this repository's release workflow with `gh attestation verify <file> --repo blam23/DoubleAgent`.
 

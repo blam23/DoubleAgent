@@ -1,6 +1,6 @@
 # Plan: ONNX always on, one build for CI and releases, one release for everything
 
-Status: decided, being implemented on the `ci-release-unification` branch. Follows the v1.3.0 release, whose first tag run failed on Linux.
+Status: implemented on the `ci-release-unification` branch, not yet run in GitHub Actions (see Implementation notes). Follows the v1.3.0 release, whose first tag run failed on Linux.
 
 ## Decisions
 
@@ -77,7 +77,7 @@ One reusable workflow, `build.yml` (`on: workflow_call`), owns everything that p
 
 | Caller | Trigger | Adds on top of `build.yml` |
 |---|---|---|
-| `rust.yml` (CI) | push to `main`, pull requests | release dry run (below), Codex plugin tests, advisories |
+| `rust.yml` (CI) | push to `main`, pull requests | release dry run (below), advisories |
 | `release.yml` | `v*` tag, manual | tag guard, attestation, GitHub Release, Marketplace/Open VSX publish (Part 3) |
 
 A PR then builds the same archives and VSIX files, on the same runners and with the same commands, as a release. The only steps left untested on a PR are attestation and publishing, which don't depend on the code.
@@ -158,6 +158,25 @@ The `release` job:
 4. Add the release dry run and the glibc floor check.
 5. Update `AGENTS.md` (Build and check, Releases), `docs/building.md` and `vscode-extension/README.md` to describe the single pipeline and the single release.
 6. The first release after this (v1.4.0 or v1.3.1) uses one tag. Watch it end to end, including the Marketplace and Open VSX listings.
+
+## Implementation notes
+
+What was built, and where it differs from the plan above:
+
+- `build.yml` also runs the Codex plugin tests, since it sets up Node for the VSIX anyway; they run on every platform, as before.
+- Caches: `Swatinem/rust-cache` (v2.7.8) for the registry and `target/`, saved on every run except tags; `actions/cache` (v4.2.3) for the ONNX Runtime download (`ORT_CACHE_DIR` under `$RUNNER_TEMP`, keyed by `Cargo.lock`) and for the Tier 1A model (keyed by its pinned SHA-256). **Both action pins were written without looking them up; check the SHAs against the tags before merging.**
+- `MACOSX_DEPLOYMENT_TARGET=13.4` is set for the whole macOS job, tests included, so the test and release builds share one cache entry.
+- Each platform uploads one artifact, `release-<target>`, with its archive and `doubleagent-vscode-X.Y.Z-<target>.vsix`. CI keeps them 5 days, release runs 30.
+- The release dry run is `scripts/release-check.mjs` (versions in `Cargo.toml`, `Cargo.lock`, `package.json` and its lockfile; release notes for an unreleased version, asked of the remote's tags so a shallow checkout works) plus `actionlint` 1.7.7 with shellcheck off. The release guard runs the same script with `--tag`, which also writes `release-notes.md`.
+- `scripts/bump-version.mjs X.Y.Z` is the version bump.
+- `release.yml` jobs: `guard` → `build` → `github-release` → `marketplace`. `vscode-v*` tags still trigger it, only so the guard can refuse them with a message. The `publish` input defaults to `none`; anything else needs the run started on a `vX.Y.Z` tag. Re-running failed jobs finishes a release without rebuilding; `vsce publish --skip-duplicate` and the GitHub Release update make that safe.
+- `vscode.yml` and the extension's `publish:all` npm script are gone.
+
+Still to do outside the code:
+
+- **Change the Marketplace trusted-publisher policy from `vscode.yml` to `release.yml`**, or the first `marketplace` job fails to authenticate.
+- Measure CI time on the first runs and the archive sizes against v1.3.0 (they should match: v1.3.0 already linked ONNX Runtime on these three platforms).
+- Try `release.yml` by hand on the branch (`publish: none`) and compare the artifacts with the v1.3.0 release.
 
 ## Resolved questions
 

@@ -7,6 +7,9 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 ### Changed
 - **Every build includes Tier 1B (ONNX).** The `ml-onnx` Cargo feature is gone: `ort` and `tokenizers` are always built, so a source build has the same ML support as a release archive. Release archives are unchanged in size (they already linked ONNX Runtime); a default source build grows by the static ONNX Runtime library.
 - `ml status` shows `tier1b_state` (`installed`, `outdated` or `not installed`) instead of `tier1b_compiled`. The desktop app's settings no longer mention the feature.
+- **One release for everything.** The CLI archives, the desktop app and the VS Code extension now share one version, one `vX.Y.Z` tag and one GitHub Release, which carries every archive and every platform's `.vsix` with one `SHA256SUMS` and build provenance for all of them. `vscode-v*` tags are no longer used.
+- The extension's bundled language server is now the same `doubleagent-lsp` binary as in that platform's CLI archive, built and tested by the same job. On Linux it needs glibc 2.39 or later, like the archive.
+- Every pull request now builds, checks and packages every platform exactly as a release does (`.github/workflows/build.yml`), including a glibc floor check on Linux, and checks that the versions agree and the release notes exist. Its archives and `.vsix` files can be downloaded from the run.
 
 ### Upgrading
 - **No Intel macOS release.** There is no prebuilt ONNX Runtime for `x86_64-apple-darwin`, so the release no longer has a `darwin-x64` archive or VS Code extension package. Build from source against your own ONNX Runtime (`ORT_LIB_LOCATION`, see `docs/building.md`).
