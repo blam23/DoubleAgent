@@ -1,12 +1,8 @@
 <p align="center">
   <img src="assets/icons/doubleagent-jade.svg" width="200">
   <br/>
-  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml">
-    <img src="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml/badge.svg" alt="Rust">
-  </a>
-  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml">
-    <img src="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml/badge.svg" alt="Release">
-  </a>
+  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml"><img src="https://github.com/blam23/DoubleAgent/actions/workflows/rust.yml/badge.svg" alt="Rust"></a>
+  <a href="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml"><img src="https://github.com/blam23/DoubleAgent/actions/workflows/release.yml/badge.svg" alt="Release"></a>
   <br/>
   <a href="https://marketplace.visualstudio.com/items?itemName=doubleagent.doubleagent">
     <b>View On Visual Studio Marketplace</b>

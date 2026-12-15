@@ -1,0 +1,56 @@
+name: Pages
+
+# Builds the site (site/build.mjs: README.md, docs/ and CHANGELOG.md) and deploys it to GitHub Pages.
+# One-time setup: Settings → Pages → Source: "GitHub Actions".
+# Pull requests build the site without deploying it, so a broken page fails the check.
+on:
+  push:
+    branches: [ main ]
+    paths: [ "README.md", "CHANGELOG.md", "docs/**", "assets/**", ".github/screens/**", "Cargo.toml", "site/**", ".github/workflows/pages.yml" ]
+  pull_request:
+    paths: [ "README.md", "CHANGELOG.md", "docs/**", "assets/**", ".github/screens/**", "Cargo.toml", "site/**", ".github/workflows/pages.yml" ]
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0 # the releases page takes its dates from the version tags
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: site/package-lock.json
+    - run: npm ci
+      working-directory: site
+    - run: npm run build
+      working-directory: site
+    - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      if: github.event_name != 'pull_request'
+      with:
+        path: site/_out
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - id: deployment
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
