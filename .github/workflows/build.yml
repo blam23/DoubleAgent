@@ -132,16 +132,25 @@ jobs:
       run: cargo fmt --check
     - name: Clippy
       run: cargo clippy --all-targets --locked -- -D warnings
+    # nextest runs every test in its own process, across all test binaries at once
+    # (.config/nextest.toml). That pays off on Windows (tests 495 s -> 380 s with the Dev
+    # Drive) but not on the small Linux and macOS runners, where each process rebuilding the
+    # analyzer costs more than the parallelism gains (370 -> 527 s and 676 -> 1,098 s).
     - name: Install cargo-nextest
+      if: runner.os == 'Windows'
       uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
       with:
         tool: cargo-nextest
     - name: Run tests
-      # nextest runs every test in its own process, across all test binaries at once
-      # (.config/nextest.toml); it doesn't run doc tests, so those run separately.
-      run: cargo nextest run --locked --profile ci
-    - name: Run doc tests
-      run: cargo test --locked --doc
+      shell: bash
+      run: |
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          cargo nextest run --locked --profile ci
+          # nextest doesn't run doc tests.
+          cargo test --locked --doc
+        else
+          cargo test --locked
+        fi
 
     - name: Release build
       shell: bash
