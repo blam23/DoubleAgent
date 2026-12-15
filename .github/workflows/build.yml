@@ -61,6 +61,35 @@ jobs:
         # ort downloads ONNX Runtime here; cached below so cold builds don't fetch it again.
         echo "ORT_CACHE_DIR=$RUNNER_TEMP/ort-cache" >> "$GITHUB_ENV"
         echo "model_sha=$(sed -n 's/.*DEFAULT_MODEL_SHA256: &str = "\([0-9a-f]*\)".*/\1/p' src/ml/mod.rs)" >> "$GITHUB_OUTPUT"
+    - name: "Windows: no real-time scanning, temp files on a Dev Drive"
+      # The tests write tens of thousands of small files and start many processes, which is
+      # where Windows is slowest. Defender's real-time scan is off (the runner is a throwaway
+      # VM), and TMP/TEMP move to a ReFS Dev Drive. The build output stays in the workspace:
+      # rust-cache can only cache a target folder inside it. Without a Dev Drive the job
+      # carries on with the default temp folder.
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        try { Set-MpPreference -DisableRealtimeMonitoring $true } catch { "::warning::Defender real-time scanning left on: $_" }
+        $vhd = if (Test-Path D:\) { "D:\dev-drive.vhdx" } else { "C:\dev-drive.vhdx" }
+        $made = $false
+        foreach ($devDrive in $true, $false) {
+          try {
+            if (Test-Path $vhd) { Dismount-VHD -Path $vhd -ErrorAction SilentlyContinue; Remove-Item $vhd -Force }
+            $part = New-VHD -Path $vhd -SizeBytes 40GB -Dynamic | Mount-VHD -Passthru | Initialize-Disk -Passthru |
+              New-Partition -DriveLetter Z -UseMaximumSize
+            if ($devDrive) { $part | Format-Volume -FileSystem ReFS -DevDrive -Confirm:$false -Force | Out-Null }
+            else { $part | Format-Volume -FileSystem ReFS -Confirm:$false -Force | Out-Null }
+            $made = $true
+            break
+          } catch { "::warning::Could not make a $(if ($devDrive) { 'Dev Drive' } else { 'ReFS volume' }): $_" }
+        }
+        if ($made) {
+          New-Item -ItemType Directory -Force Z:\tmp | Out-Null
+          "TMP=Z:\tmp" >> $env:GITHUB_ENV
+          "TEMP=Z:\tmp" >> $env:GITHUB_ENV
+          Get-Volume -DriveLetter Z | Format-List FileSystem, Size
+        }
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       with:
@@ -103,8 +132,16 @@ jobs:
       run: cargo fmt --check
     - name: Clippy
       run: cargo clippy --all-targets --locked -- -D warnings
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      with:
+        tool: cargo-nextest
     - name: Run tests
-      run: cargo test --locked
+      # nextest runs every test in its own process, across all test binaries at once
+      # (.config/nextest.toml); it doesn't run doc tests, so those run separately.
+      run: cargo nextest run --locked --profile ci
+    - name: Run doc tests
+      run: cargo test --locked --doc
 
     - name: Release build
       shell: bash

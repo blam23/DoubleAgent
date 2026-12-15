@@ -13,7 +13,7 @@ cargo test                       # unit tests + tests/{e2e,cli,coverage,watch,mo
 
 Run all four before calling a change done. On Windows the build needs the MSVC toolchain (SQLite is compiled from source). Every build links ONNX Runtime, which the `ort` crate downloads on the first build (offline builds: `ORT_LIB_LOCATION`, see `docs/building.md`).
 
-CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pull request: the same checks, release build, archive and VSIX packaging as a release, on Windows x64, Linux x64 (`ubuntu-24.04`, glibc floor 2.39) and macOS arm64. Change platforms, runners, system packages or packaging there, not in a caller.
+CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pull request: the same checks, release build, archive and VSIX packaging as a release, on Windows x64, Linux x64 (`ubuntu-24.04`, glibc floor 2.39) and macOS arm64. Change platforms, runners, system packages or packaging there, not in a caller. CI runs the tests with `cargo nextest run --profile ci` (`.config/nextest.toml`), each test in its own process; `cargo test` runs the same tests locally, so a test must not rely on sharing a process with another.
 
 ## Layout
 
