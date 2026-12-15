@@ -1,6 +1,13 @@
 # Plan: ONNX always on, one build for CI and releases, one release for everything
 
-Status: proposed, not started. Follows the v1.3.0 release, whose first tag run failed on Linux.
+Status: decided, being implemented on the `ci-release-unification` branch. Follows the v1.3.0 release, whose first tag run failed on Linux.
+
+## Decisions
+
+- **Intel Macs are dropped from the release.** No `darwin-x64` CLI archive and no `darwin-x64` VSIX from the next release on. `ort` has no prebuilt ONNX Runtime for that target, and we won't keep a feature flag or a second build for it. Source builds there need a local ONNX Runtime (`ORT_LIB_LOCATION`, see `docs/building.md`).
+- **CI time and cost: accepted.** Every PR and push to `main` runs the full release build on every shipped platform. No draft-PR shortcuts.
+- **Hugging Face: trusted.** The model download is cached by its pinned hash and keeps its retries on a miss. No mirror unless it proves unreliable.
+- **Linux glibc floor: 2.39.** Built on `ubuntu-24.04`; older distributions are not supported by the release archives. The floor check enforces it.
 
 ## Why
 
@@ -37,17 +44,16 @@ The fix that shipped (`1392e10`) moved the Linux release build to `ubuntu-24.04`
 
 ### Blocker found during the v1.3.0 release: Intel Macs
 
-`ort` has **no prebuilt ONNX Runtime for `x86_64-apple-darwin`**, so building with ONNX fails there outright (`no prebuilt binaries available for target x86_64-apple-darwin`). v1.3.0 ships the Intel macOS archive without Tier 1B (`onnx: false` in the release matrix). Removing the feature outright would break Intel Mac builds. Pick one before starting Part 1:
+`ort` has **no prebuilt ONNX Runtime for `x86_64-apple-darwin`**, so building with ONNX fails there outright (`no prebuilt binaries available for target x86_64-apple-darwin`). v1.3.0 ships the Intel macOS archive without Tier 1B (`onnx: false` in the release matrix). Removing the feature outright breaks Intel Mac builds that have no local ONNX Runtime. Options were a target `cfg` instead of a feature, building ONNX Runtime from source in CI, or dropping Intel macOS from the release.
 
-- Keep ONNX behind a target `cfg` instead of a feature: on for every target except `x86_64-apple-darwin`, decided in `Cargo.toml` (`[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]`), with no feature flag.
-- Build ONNX Runtime from source for Intel Macs in CI (`ORT_LIB_LOCATION`), with a long build and a cache.
-- Drop Intel macOS release archives.
+**Decided: drop Intel macOS** (CLI archive and VSIX). The platform matrix is Windows x64, Linux x64 and macOS arm64.
 
 Other lessons from the same night, already fixed on `main`:
 
 - Apple silicon: the prebuilt library needs clang's runtime library (`___isPlatformVersionAtLeast`); `build.rs` passes `-fapple-link-rtlib` when ONNX is on. It is built for macOS 13.4, so macOS release builds set `MACOSX_DEPLOYMENT_TARGET=13.4`. Part 2's `build.yml` must keep both.
 - Linux: the prebuilt library needs glibc 2.38, so Linux builds on `ubuntu-24.04`.
 - `macos-latest` (arm64) runners are sometimes unavailable ("not acquired … capacity constraints"); a re-run fixes it. Part 2's PR builds will hit this too.
+- With the feature gone, `build.rs` passes `-fapple-link-rtlib` on every macOS build, not only when a feature is on.
 
 ### Consequences to accept or handle
 
@@ -78,7 +84,7 @@ A PR then builds the same archives and VSIX files, on the same runners and with 
 
 ### `build.yml` contents
 
-- **One platform matrix**, defined once: `windows-latest` (win32-x64, with the desktop app), `ubuntu-24.04` (linux-x64), `macos-latest` (darwin-arm64) and `macos-15-intel` (darwin-x64). Pin the Linux image rather than using `ubuntu-latest`: the glibc floor is a product decision and should change only on purpose. `fail-fast: false`, so one platform's failure doesn't hide another's.
+- **One platform matrix**, defined once: `windows-latest` (win32-x64, with the desktop app), `ubuntu-24.04` (linux-x64), and `macos-latest` (darwin-arm64). No Intel macOS (see Decisions). Pin the Linux image rather than using `ubuntu-latest`: the glibc floor is a product decision and should change only on purpose. `fail-fast: false`, so one platform's failure doesn't hide another's.
 - **One system-package step** for Linux, taken from `rust.yml` (it has the timeouts and retries) plus `libxdo-dev` from `release.yml`.
 - **Checks**: `cargo fmt --check` (Linux only), `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
 - **Release build**: `cargo build --release --locked` for exactly the binaries each platform ships. Never a second, different build command for releases.
@@ -127,16 +133,16 @@ Today a release is two tags (`v1.3.0`, `vscode-v1.3.0`), two workflows (`release
 
 The `release` job:
 
-1. Downloads every artifact from `build.yml`: the four CLI archives and the four platform VSIX files.
+1. Downloads every artifact from `build.yml`: the three CLI archives and the three platform VSIX files.
 2. Writes `SHA256SUMS` over all of them and attests build provenance for all of them in one step.
 3. Creates one GitHub Release, `DoubleAgent vX.Y.Z`, with the notes from `CHANGELOG.md` and every archive, VSIX and `SHA256SUMS` attached.
-4. Publishes the VSIX files to the VS Code Marketplace and Open VSX, using the publishing steps and secrets that `vscode.yml` uses today.
+4. Publishes the VSIX files to the VS Code Marketplace with the OIDC trusted publishing that `vscode.yml` uses today (`vsce publish --oidc --packagePath …`). **The Marketplace's trusted-publisher policy names the workflow file, so it must be changed from `vscode.yml` to `release.yml` before the first release.** `vscode.yml` never published to Open VSX; adding it needs an `OVSX_PAT` secret and is left out here.
 
 ### Partial failures
 
 - Nothing is published until every platform has built, packaged and passed its checks. That is already true for the CLI and becomes true for the extension.
-- Order the publishing so a failure is easy to finish by hand: the GitHub Release first (it can be edited or re-run), then the Marketplace, then Open VSX. Each publishing step is idempotent: re-running the workflow skips a target that already has this version, instead of failing.
-- A `workflow_dispatch` input (`publish: none | github | all`) allows a rerun that only finishes the publishing, without rebuilding.
+- Order the publishing so a failure is easy to finish by hand: the GitHub Release first (it can be edited or re-run), then the Marketplace. Each publishing step is idempotent: re-running skips a target that already has this version (`vsce --skip-duplicate`; the GitHub Release is updated in place), instead of failing.
+- Finishing a failed publish without rebuilding is GitHub's "Re-run failed jobs": the build artifacts stay with the run. A `workflow_dispatch` input (`publish: none | github | all`, default `none`) controls what a manual run publishes; anything other than `none` needs the run to be started on a `vX.Y.Z` tag, and passes the same guard.
 
 ### Docs and rules to update
 
@@ -146,15 +152,15 @@ The `release` job:
 
 ## Order of work
 
-1. Part 1 on its own PR, so the ONNX change and the pipeline change can be judged separately.
+1. Part 1 as its own commits on this branch, so the ONNX change and the pipeline change can be judged separately.
 2. Add `build.yml` and switch `rust.yml` to it. CI on the PR proves the matrix, caching and packaging, and it produces archives and VSIX files to download and try.
 3. Part 3: switch `release.yml` to `build.yml`, move the extension's publishing into it, delete `vscode.yml`, and add the version bump script and the version-match check. Test with `workflow_dispatch` on the branch (no tag, `publish: none`), and compare the artifacts and archive contents with the v1.3.0 release.
 4. Add the release dry run and the glibc floor check.
 5. Update `AGENTS.md` (Build and check, Releases), `docs/building.md` and `vscode-extension/README.md` to describe the single pipeline and the single release.
 6. The first release after this (v1.4.0 or v1.3.1) uses one tag. Watch it end to end, including the Marketplace and Open VSX listings.
 
-## Open questions
+## Resolved questions
 
-- **CI time and cost.** Four platforms building release binaries on every PR, macOS Intel included, is slower and costs more runner minutes. Option: run the full matrix on PRs and pushes to `main`, and skip only the macOS Intel package on draft PRs. Decide after measuring.
-- **Hugging Face in CI.** With the cache, a PR touches Hugging Face only when the pinned model changes. If that still fails too often, mirror the model as a release asset of this repository and download it from there.
-- **Linux glibc floor.** It is 2.39 now (v1.3.0). If older distributions matter later, the options are: build ONNX Runtime from source on an older image, use `ort`'s `load-dynamic` with Microsoft's `libonnxruntime.so` (built for older glibc), or ship a second Linux archive. All are out of scope here.
+- **CI time and cost.** Accepted: the full matrix runs on every PR and push to `main`.
+- **Hugging Face in CI.** Trusted, with the cache and retries. Mirror the model as a release asset only if downloads start failing.
+- **Linux glibc floor.** 2.39, the `ubuntu-24.04` floor. Older distributions are out of scope; the options if that changes are building ONNX Runtime from source on an older image, `ort`'s `load-dynamic` with Microsoft's `libonnxruntime.so`, or a second Linux archive.
