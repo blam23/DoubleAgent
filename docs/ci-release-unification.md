@@ -92,7 +92,7 @@ A PR then builds the same archives and VSIX files, on the same runners and with 
   - the Linux "must not need desktop libraries" `ldd` check;
   - the smoke test (`--version` and a scan of the repository with the example config);
   - a glibc floor check on Linux, which reads the highest `GLIBC_x.y` symbol version the binaries need (`objdump -T`) and fails if it is above the documented floor. This turns a silent glibc bump into a deliberate one.
-- **Packaging**: the CLI archive (binaries, `models/da-linear-v1.bin.gz`, README, CHANGELOG, LICENSE, example config) and the VSIX for that platform, built from the same `doubleagent-lsp` binary. The extension then ships the language server CI tested, instead of building its own on another runner.
+- **Packaging**: the CLI archive (binaries, `models/da-linear-v2.bin.gz`, README, CHANGELOG, LICENSE, example config) and the VSIX for that platform, built from the same `doubleagent-lsp` binary. The extension then ships the language server CI tested, instead of building its own on another runner.
 - **Uploads**: archives and VSIX files as workflow artifacts. CI keeps them for a few days, so anyone can try a PR's build.
 - **Caching**:
   - Cargo registry and `target/`, keyed by OS and `Cargo.lock` (Swatinem/rust-cache, pinned to a SHA like the other actions).

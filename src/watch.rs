@@ -16,6 +16,11 @@ use crate::scanner::{self, Matcher};
 /// A batch waits at most this many debounce periods, however busy the tree is.
 const MAX_WAIT_DEBOUNCES: u32 = 4;
 
+/// Files a full scan processes before it stops to handle live events and commands. Small
+/// enough that a change is rated within seconds during a long scan, large enough that each
+/// part still keeps every worker busy.
+const SCAN_PART: usize = 512;
+
 /// Commands accepted by a controllable monitor, such as the desktop app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchCommand {
@@ -213,78 +218,49 @@ fn run_inner(
         cfg.watch.reconcile_minutes
     );
 
+    let mut live = Live {
+        events: &rx,
+        commands: commands.as_ref(),
+        aliases: root_aliases(roots),
+        batcher: Batcher::new(Duration::from_millis(cfg.watch.debounce_ms.max(100))),
+        need_full: false,
+        paused: false,
+        quit: false,
+        scanning: false,
+    };
     // Initial reconcile so the store reflects the current state.
-    reconcile(engine, roots, on_outcome, "initial scan")?;
-
-    let aliases = root_aliases(roots);
-    let mut batcher = Batcher::new(Duration::from_millis(cfg.watch.debounce_ms.max(100)));
-    batcher.set_referenced(engine.store.referenced_targets()?);
+    reconcile(engine, roots, on_outcome, "initial scan", &mut live)?;
+    live.batcher.set_referenced(engine.store.referenced_targets()?);
     let reconcile_every = Duration::from_secs(cfg.watch.reconcile_minutes.max(1) * 60);
     let mut last_reconcile = Instant::now();
-    let mut need_full = false;
-    let mut paused = false;
 
-    loop {
-        let mut should_quit = false;
-        if let Some(rx) = &commands {
-            loop {
-                match rx.try_recv() {
-                    Ok(WatchCommand::ScanNow) => {
-                        paused = false;
-                        need_full = true;
-                    }
-                    Ok(WatchCommand::Pause) => paused = true,
-                    Ok(WatchCommand::Resume) => {
-                        paused = false;
-                        need_full = true;
-                    }
-                    Ok(WatchCommand::Quit) | Err(mpsc::TryRecvError::Disconnected) => {
-                        should_quit = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-        }
-        if should_quit {
+    while !live.quit {
+        live.take_commands();
+        if live.quit || live.receive(Duration::from_millis(100), engine.matcher) == Received::Gone {
             break;
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(mut ev)) => {
-                if ev.need_rescan() {
-                    need_full = true;
-                }
-                for p in &mut ev.paths {
-                    *p = as_given(p, &aliases);
-                }
-                batcher.add(&ev, engine.matcher, Instant::now());
-            }
-            Ok(Err(e)) => {
-                eprintln!("watcher error: {e}; scheduling reconcile");
-                need_full = true;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-
-        if paused {
-            if batcher.take(Instant::now()).is_some() {
-                need_full = true;
+        if live.paused {
+            if live.batcher.take(Instant::now()).is_some() {
+                live.need_full = true;
             }
             continue;
         }
-        if need_full || last_reconcile.elapsed() >= reconcile_every {
-            batcher.clear();
-            need_full = false;
-            reconcile(engine, roots, on_outcome, "reconcile")?;
-            batcher.set_referenced(engine.store.referenced_targets()?);
-            last_reconcile = Instant::now();
+        if live.need_full || last_reconcile.elapsed() >= reconcile_every {
+            live.batcher.clear();
+            live.need_full = false;
+            if reconcile(engine, roots, on_outcome, "reconcile", &mut live)? {
+                last_reconcile = Instant::now();
+            } else {
+                // Paused or quit part-way: the next scan starts over.
+                live.need_full = true;
+            }
+            live.batcher.set_referenced(engine.store.referenced_targets()?);
             continue;
         }
 
-        if let Some(batch) = batcher.take(Instant::now()) {
-            apply(engine, batch, on_outcome)?;
-            batcher.set_referenced(engine.store.referenced_targets()?);
+        if let Some(batch) = live.batcher.take(Instant::now()) {
+            apply(engine, batch, on_outcome, false)?;
+            live.batcher.set_referenced(engine.store.referenced_targets()?);
         }
     }
     drop(native);
@@ -292,7 +268,107 @@ fn run_inner(
     Ok(())
 }
 
-fn apply(engine: &Engine, batch: Batch, on_outcome: &mut impl FnMut(&Outcome, &str)) -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+enum Received {
+    Event,
+    Nothing,
+    /// The watcher is gone (its channel closed).
+    Gone,
+}
+
+/// The monitor's inputs: watcher events, batched, and the controller's commands.
+struct Live<'a> {
+    events: &'a mpsc::Receiver<notify::Result<Event>>,
+    commands: Option<&'a mpsc::Receiver<WatchCommand>>,
+    aliases: Vec<(PathBuf, PathBuf)>,
+    batcher: Batcher,
+    need_full: bool,
+    paused: bool,
+    quit: bool,
+    /// A full scan is running: Scan now has nothing to add.
+    scanning: bool,
+}
+
+impl Live<'_> {
+    fn take_commands(&mut self) {
+        let Some(rx) = self.commands else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(WatchCommand::ScanNow) => {
+                    self.paused = false;
+                    self.need_full |= !self.scanning;
+                }
+                Ok(WatchCommand::Pause) => self.paused = true,
+                Ok(WatchCommand::Resume) => {
+                    self.paused = false;
+                    self.need_full = true;
+                }
+                Ok(WatchCommand::Quit) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.quit = true;
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+    }
+
+    /// Wait up to `wait` for one watcher event and batch it.
+    fn receive(&mut self, wait: Duration, matcher: &Matcher) -> Received {
+        let next = if wait.is_zero() {
+            self.events.try_recv().map_err(|e| match e {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            })
+        } else {
+            self.events.recv_timeout(wait)
+        };
+        match next {
+            Ok(Ok(mut ev)) => {
+                if ev.need_rescan() {
+                    self.need_full = true;
+                }
+                for p in &mut ev.paths {
+                    *p = as_given(p, &self.aliases);
+                }
+                self.batcher.add(&ev, matcher, Instant::now());
+            }
+            Ok(Err(e)) => {
+                eprintln!("watcher error: {e}; scheduling reconcile");
+                self.need_full = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return Received::Nothing,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Received::Gone,
+        }
+        Received::Event
+    }
+
+    /// Between parts of a full scan: take commands and events, and rate changes that are due.
+    /// False when the scan should stop (Pause, Quit, or the watcher is gone).
+    fn between_parts(&mut self, engine: &Engine, on_outcome: &mut impl FnMut(&Outcome, &str)) -> Result<bool> {
+        self.take_commands();
+        loop {
+            match self.receive(Duration::ZERO, engine.matcher) {
+                Received::Event => {}
+                Received::Nothing => break,
+                Received::Gone => self.quit = true,
+            }
+            if self.quit {
+                break;
+            }
+        }
+        if self.quit || self.paused {
+            return Ok(false);
+        }
+        if let Some(batch) = self.batcher.take(Instant::now()) {
+            apply(engine, batch, on_outcome, true)?;
+            self.batcher.set_referenced(engine.store.referenced_targets()?);
+        }
+        Ok(true)
+    }
+}
+
+/// Rate what a batch of events touched. `quietly` during a full scan, whose progress is shown.
+fn apply(engine: &Engine, batch: Batch, on_outcome: &mut impl FnMut(&Outcome, &str), quietly: bool) -> Result<()> {
     let mut candidates = HashSet::new();
     for p in batch.files {
         if p.exists() {
@@ -317,7 +393,11 @@ fn apply(engine: &Engine, batch: Batch, on_outcome: &mut impl FnMut(&Outcome, &s
     if !candidates.is_empty() {
         let mut v: Vec<PathBuf> = candidates.into_iter().collect();
         v.sort();
-        let out = engine.process_changed(v)?;
+        let out = if quietly {
+            engine.process_changed_quietly(v)?
+        } else {
+            engine.process_changed(v)?
+        };
         on_outcome(&out, "change");
     }
     Ok(())
@@ -356,7 +436,16 @@ fn as_given(p: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
     p.to_path_buf()
 }
 
-fn reconcile(engine: &Engine, roots: &[PathBuf], on_outcome: &mut impl FnMut(&Outcome, &str), label: &str) -> Result<()> {
+/// Walk the roots and rate what changed, in parts of `SCAN_PART` files. Between parts, live
+/// changes are rated and commands taken, so a long scan doesn't hold up either. Returns false
+/// when Pause or Quit stopped it part-way; what was rated so far is still reported.
+fn reconcile(
+    engine: &Engine,
+    roots: &[PathBuf],
+    on_outcome: &mut impl FnMut(&Outcome, &str),
+    label: &str,
+    live: &mut Live,
+) -> Result<bool> {
     engine.report_progress(crate::engine::ScanProgress {
         phase: "walking",
         done: 0,
@@ -371,10 +460,24 @@ fn reconcile(engine: &Engine, roots: &[PathBuf], on_outcome: &mut impl FnMut(&Ou
             engine.store.audit("removed", &p)?;
         }
     }
-    let mut out = engine.process(found)?;
+    let total = found.len();
+    let parts: Vec<&[PathBuf]> = found.chunks(SCAN_PART).collect();
+    let mut out = Outcome::default();
+    let mut done = 0;
+    let mut finished = true;
+    live.scanning = true;
+    for (i, part) in parts.iter().enumerate() {
+        out.merge(engine.process_part(part.to_vec(), done, total)?);
+        done += part.len();
+        if i + 1 < parts.len() && !live.between_parts(engine, on_outcome)? {
+            finished = false;
+            break;
+        }
+    }
+    live.scanning = false;
     out.skipped.extend(skipped);
     on_outcome(&out, label);
-    Ok(())
+    Ok(finished)
 }
 
 fn check_inotify_limits() {

@@ -203,7 +203,15 @@ fn read_line(stream: &UnixStream, deadline: Instant, limit: u64) -> Result<Vec<u
         anyhow::ensure!((line.len() as u64) < limit, "line longer than {limit} bytes");
         let left = deadline.saturating_duration_since(Instant::now());
         anyhow::ensure!(!left.is_zero(), "nothing complete received in time");
-        stream.set_read_timeout(Some(left))?;
+        // macOS refuses to change a socket's options once the other side has closed it
+        // (EINVAL), although what it sent before closing can still be read: the service
+        // answers and closes at once. The timeout set by the previous pass, or by the caller,
+        // stays in force, and a closed socket doesn't block.
+        if let Err(e) = stream.set_read_timeout(Some(left)) {
+            if e.kind() != std::io::ErrorKind::InvalidInput {
+                return Err(e.into());
+            }
+        }
         let n = (&*stream).read(&mut chunk)?;
         if n == 0 {
             return Ok(line);
@@ -588,7 +596,8 @@ mod tests {
         let listener = bind(&socket).unwrap();
         thread::spawn(move || serve_with(listener, db, 0, REQUEST_DEADLINE));
         assert!(probe(&socket), "busy is still running");
-        let err = fetch_reports(&socket).unwrap_err().to_string();
+        // With every cause, so a failure says why the answer wasn't read.
+        let err = format!("{:#}", fetch_reports(&socket).unwrap_err());
         assert!(err.contains("busy"), "{err}");
     }
 

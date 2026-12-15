@@ -240,6 +240,35 @@ fn scan_progress_bar(ui: &mut Ui, p: &Palette, fraction: Option<f32>) {
     }
 }
 
+/// Fluent ProgressRing: a faint track with an accent arc, filling clockwise from 12 o'clock.
+/// Without a fraction it spins, like the bar's indeterminate state.
+fn progress_ring(ui: &Ui, p: &Palette, center: egui::Pos2, radius: f32, fraction: Option<f32>) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let width = 2.0;
+    let painter = ui.painter();
+    let track = with_alpha(p.text_tertiary, if p.dark { 60 } else { 45 });
+    painter.circle_stroke(center, radius, egui::Stroke::new(width, track));
+    let (start, sweep) = match fraction {
+        Some(frac) => (-FRAC_PI_2, frac.clamp(0.0, 1.0) * TAU),
+        None => {
+            let t = ui.ctx().input(|i| i.time) as f32;
+            ((t * 1.2).fract() * TAU - FRAC_PI_2, 0.3 * TAU)
+        }
+    };
+    if sweep > 0.0 {
+        let steps = ((sweep / TAU) * 48.0).ceil().max(2.0) as usize;
+        let points = (0..=steps)
+            .map(|i| {
+                let a = start + sweep * i as f32 / steps as f32;
+                center + radius * egui::vec2(a.cos(), a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, egui::Stroke::new(width, p.accent)));
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(if fraction.is_some() { 50 } else { 16 }));
+}
+
 fn ml_heat_style(p: &Palette, score: u32) -> (Color32, Color32, Color32) {
     if score >= 70 {
         let frac = (score.saturating_sub(70)) as f32 / 30.0;
@@ -907,15 +936,37 @@ impl DoubleAgentApp {
             });
     }
 
+    /// What a running scan is doing, and how far along it is (None: no count yet).
+    fn scan_progress_detail(&self) -> (String, Option<f32>) {
+        match &self.scan_progress {
+            Some(pr) if pr.phase == "analyzing" && pr.total > 0 => {
+                let pct = (pr.done * 100 / pr.total).min(100);
+                let tail = pr.current.as_deref().map(|f| format!(" · {f}")).unwrap_or_default();
+                (
+                    format!("Analyzing {} / {} ({pct}%){tail}", pr.done, pr.total),
+                    Some(pr.done as f32 / pr.total as f32),
+                )
+            }
+            Some(pr) if pr.phase == "scoring" && pr.total > 0 => (format!("Scoring & saving {} file(s)…", pr.total), Some(1.0)),
+            Some(pr) if pr.phase == "walking" => ("Walking folders…".to_string(), None),
+            _ => (self.status.clone(), None),
+        }
+    }
+
     /// Monitor state at the foot of the navigation pane.
     fn status_block(&self, ui: &mut Ui, p: &Palette, compact: bool) {
         let status = self.status();
         let color = status_color(status, p);
+        let progress = self.scanning.then(|| self.scan_progress_detail());
         if compact {
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::hover());
-            ui.painter()
-                .circle_filled(egui::pos2(rect.left() + 24.0, rect.center().y), 5.0, color);
-            response.on_hover_text(&self.status);
+            // The collapsed pane has no room for the bar: a ring around the dot carries it.
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+            let center = egui::pos2(rect.left() + 24.0, rect.center().y);
+            ui.painter().circle_filled(center, 5.0, color);
+            if let Some((_, frac)) = &progress {
+                progress_ring(ui, p, center, 10.0, *frac);
+            }
+            response.on_hover_text(progress.map(|(detail, _)| detail).unwrap_or_else(|| self.status.clone()));
             return;
         }
         Frame::new().inner_margin(Margin::symmetric(14, 4)).show(ui, |ui| {
@@ -927,20 +978,7 @@ impl DoubleAgentApp {
                 let label = status.label();
                 ui.label(semibold(label[..1].to_uppercase() + &label[1..], 13.0));
             });
-            if self.scanning {
-                let (detail, frac) = match &self.scan_progress {
-                    Some(pr) if pr.phase == "analyzing" && pr.total > 0 => {
-                        let pct = (pr.done * 100 / pr.total).min(100);
-                        let tail = pr.current.as_deref().map(|f| format!(" · {f}")).unwrap_or_default();
-                        (
-                            format!("Analyzing {} / {} ({pct}%){tail}", pr.done, pr.total),
-                            Some(pr.done as f32 / pr.total as f32),
-                        )
-                    }
-                    Some(pr) if pr.phase == "scoring" && pr.total > 0 => (format!("Scoring & saving {} file(s)…", pr.total), Some(1.0)),
-                    Some(pr) if pr.phase == "walking" => ("Walking folders…".to_string(), None),
-                    _ => (self.status.clone(), None),
-                };
+            if let Some((detail, frac)) = progress {
                 ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p.text_secondary)).truncate())
                     .on_hover_text(detail);
                 ui.add_space(6.0);
@@ -1683,9 +1721,9 @@ fn options_form(
                 ui.horizontal_wrapped(|ui| {
                     if needs_1a {
                         let l1a = if state_1a == doubleagent::ml::ModelState::Outdated {
-                            "Update Tier 1A (294 KB)"
+                            "Update Tier 1A (285 KB)"
                         } else {
-                            "Download Tier 1A (294 KB)"
+                            "Download Tier 1A (285 KB)"
                         };
                         if button_enabled(ui, !ml_downloading, Some(Icon::Download), l1a).clicked() {
                             dl_body = Some(OptionsAction::DownloadMl1a);
@@ -1785,6 +1823,15 @@ fn options_form(
         "Avoids downloading files that are only in the cloud.",
         |ui| {
             toggle(ui, true, &mut draft.cfg.scan.skip_cloud_placeholders);
+        },
+    );
+    settings_card(
+        ui,
+        None,
+        "Scan threads",
+        "Files walked and analyzed at once. 0 uses every core (up to 16); fewer leaves the PC more responsive during a full scan.",
+        |ui| {
+            number(ui, &mut draft.cfg.scan.threads, 0..=64, "");
         },
     );
 
@@ -1903,6 +1950,20 @@ fn options_form(
             draft.cfg.output.webhook_min_severity = severity;
         }
     });
+
+    group_header(ui, "About");
+    let version = concat!("DoubleAgent ", env!("CARGO_PKG_VERSION"), " (", env!("DOUBLEAGENT_COMMIT"), ")");
+    settings_card(
+        ui,
+        Some(Icon::Info),
+        "Version",
+        concat!("Version ", env!("CARGO_PKG_VERSION"), " · commit ", env!("DOUBLEAGENT_COMMIT")),
+        |ui| {
+            if button(ui, None, "Copy").on_hover_text(version).clicked() {
+                ui.ctx().copy_text(version.to_string());
+            }
+        },
+    );
 }
 
 // Windows path rules (elsewhere `\` isn't a separator), and only Windows uses Explorer.

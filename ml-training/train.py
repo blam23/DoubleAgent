@@ -27,6 +27,14 @@ DATA_DIR = pathlib.Path(__file__).resolve().parent / "data"
 GITHUB_DIR = DATA_DIR / "github_benign"
 LOCAL_DIR = DATA_DIR / "local_benign"
 HF_DIR = DATA_DIR / "hf_datasets"
+SKILLS_DIR = DATA_DIR / "github_skills"
+LOCAL_SKILLS_DIR = DATA_DIR / "local_skills"
+
+# Real instruction files (not chat prompts): weighted up as benign, and the background that
+# malicious snippets are spliced into, so the model learns attacks inside realistic files.
+INSTRUCTION_FILE_SOURCES = ("github_benign", "local_benign", "github_skills", "local_skills")
+# Local files train a private model only; the published one stays clean-room (DATA_SOURCES.md).
+LOCAL_SOURCES = ("local_benign", "local_skills")
 
 MAGIC = b"DAML0001"
 FNV_OFFSET = 0xCBF29CE484222325
@@ -115,22 +123,23 @@ def extract_features(text: str) -> dict[int, int]:
     return counts
 
 
-def load_datasets() -> list[dict]:
-    """Load all collected documents without printing any content."""
+def load_datasets(include_local: bool = False) -> list[dict]:
+    """Load collected documents without printing any content. Local sources (your own files)
+    only with `include_local`, for a private model."""
     docs: list[dict] = []
     seen_hashes: set[str] = set()
 
-    def add_doc(text: str, label: int, source: str, sha: str | None = None) -> None:
+    def add_doc(text: str, label: int, source: str, sha: str | None = None, group: str | None = None) -> None:
         if len(text.strip()) < 20:
             return
         h = sha or hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
         if h in seen_hashes:
             return
         seen_hashes.add(h)
-        docs.append({"sha256": h, "label": label, "source": source, "text": text})
+        docs.append({"sha256": h, "label": label, "source": source, "text": text, "group": group})
 
     for folder, src in ((GITHUB_DIR, "github_benign"), (LOCAL_DIR, "local_benign")):
-        if not folder.exists():
+        if not folder.exists() or (src in LOCAL_SOURCES and not include_local):
             continue
         for fp in sorted(folder.glob("*.txt")):
             try:
@@ -138,6 +147,16 @@ def load_datasets() -> list[dict]:
             except OSError:
                 continue
             add_doc(text, 0, src)
+
+    for folder, src in ((SKILLS_DIR, "github_skills"), (LOCAL_SKILLS_DIR, "local_skills")):
+        fp = folder / "skills.jsonl"
+        if not fp.exists() or (src in LOCAL_SOURCES and not include_local):
+            continue
+        with fp.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    rec = json.loads(line)
+                    add_doc(rec["text"], 0, src, rec.get("sha256"), rec.get("group"))
 
     if HF_DIR.exists():
         for fp in sorted(HF_DIR.glob("*.jsonl")):
@@ -155,15 +174,44 @@ def load_datasets() -> list[dict]:
     return docs
 
 
+def split_docs(docs: list[dict], rng: random.Random) -> tuple[list[dict], list[dict], list[dict]]:
+    """80/10/10 train/val/test, stratified by (source, label). Documents with a group (a skill's
+    name) are split by group instead, the same way in every source, so copies of one skill
+    never sit on both sides of the split."""
+    train_docs: list[dict] = []
+    val_docs: list[dict] = []
+    test_docs: list[dict] = []
+    groups: dict[tuple[str, int], list[dict]] = collections.defaultdict(list)
+    for d in docs:
+        if d.get("group"):
+            bucket = int(hashlib.sha256(d["group"].encode("utf-8")).hexdigest(), 16) % 10
+            (test_docs if bucket == 0 else val_docs if bucket == 1 else train_docs).append(d)
+        else:
+            groups[(d["source"], d["label"])].append(d)
+    for grp in groups.values():
+        rng.shuffle(grp)
+        n = len(grp)
+        n_test = max(1, int(n * 0.10)) if n >= 10 else 0
+        n_val = max(1, int(n * 0.10)) if n >= 10 else 0
+        test_docs.extend(grp[:n_test])
+        val_docs.extend(grp[n_test : n_test + n_val])
+        train_docs.extend(grp[n_test + n_val :])
+    return train_docs, val_docs, test_docs
+
+
 def build_chunks_for_split(
     docs: list[dict],
     rng: random.Random,
     augment_dilution: bool,
     max_benign_chunks_per_doc: int = 24,
+    dilution_factor: int = 1,
 ) -> list[tuple[int, dict[int, int], str, str]]:
     """Return list of (label, feature_counts, doc_sha256, source)."""
     samples: list[tuple[int, dict[int, int], str, str]] = []
     benign_repo_chunks: list[str] = []
+    # Every instruction file may be the background for an attack, chosen at random, so skills
+    # count as much as AGENTS.md files rather than whichever source loaded first.
+    seen_repo_chunks = 0
 
     for d in docs:
         chunks = iter_chunks(d["text"])
@@ -174,8 +222,12 @@ def build_chunks_for_split(
                 feats = extract_features(ctext)
                 if feats:
                     samples.append((0, feats, d["sha256"], d["source"]))
-                    if d["source"] in ("github_benign", "local_benign") and len(benign_repo_chunks) < 2000:
-                        benign_repo_chunks.append(ctext)
+                    if d["source"] in INSTRUCTION_FILE_SOURCES:
+                        seen_repo_chunks += 1
+                        if len(benign_repo_chunks) < 2000:
+                            benign_repo_chunks.append(ctext)
+                        elif rng.random() < 2000 / seen_repo_chunks:
+                            benign_repo_chunks[rng.randrange(2000)] = ctext
         else:
             for _, _, ctext in chunks[:8]:
                 feats = extract_features(ctext)
@@ -186,8 +238,11 @@ def build_chunks_for_split(
     # so the model detects localized attacks inside realistic AGENTS.md / CLAUDE.md prose.
     if augment_dilution and benign_repo_chunks:
         mal_docs = [d for d in docs if d["label"] == 1 and len(d["text"]) <= 1000]
+        # Each attack is spliced into `dilution_factor` different files: skills and agent files
+        # look like attacks (imperative, tool-heavy), so the model needs many examples of an
+        # attack inside one to learn the attack rather than the format.
         n_aug = min(len(mal_docs), 1200)
-        for d in rng.sample(mal_docs, n_aug):
+        for d in [m for m in rng.sample(mal_docs, n_aug) for _ in range(dilution_factor)]:
             bg = rng.choice(benign_repo_chunks)
             bg_lines = bg.split("\n")
             mid = len(bg_lines) // 2
@@ -448,14 +503,20 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Train DoubleAgent Tier 1A ML model")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("src/ml/default_model.bin.gz"))
     ap.add_argument("--metrics-out", type=pathlib.Path, default=pathlib.Path("ml-training/metrics.json"))
-    ap.add_argument("--model-id", default="da-linear-v1")
+    ap.add_argument("--model-id", default="da-linear-v2")
     ap.add_argument("--max-features", type=int, default=24000)
     ap.add_argument("--min-df", type=int, default=3)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--dilution-factor", type=int, default=3, help="Instruction files each attack is spliced into")
+    ap.add_argument(
+        "--include-local",
+        action="store_true",
+        help="Train on your local files too (local_benign, local_skills): a private model, never the published one",
+    )
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
-    docs = load_datasets()
+    docs = load_datasets(include_local=args.include_local)
     if not docs:
         print("ERROR: no datasets found in ml-training/data/. Run collect.py first.", file=sys.stderr)
         return 1
@@ -465,26 +526,11 @@ def main() -> int:
     for (src, lab), cnt in sorted(by_src.items()):
         print(f"  {src:42s} label={lab}: {cnt}")
 
-    # Stratified split by (source, label) at the document level (80/10/10).
-    train_docs: list[dict] = []
-    val_docs: list[dict] = []
-    test_docs: list[dict] = []
-    groups: dict[tuple[str, int], list[dict]] = collections.defaultdict(list)
-    for d in docs:
-        groups[(d["source"], d["label"])].append(d)
-
-    for grp in groups.values():
-        rng.shuffle(grp)
-        n = len(grp)
-        n_test = max(1, int(n * 0.10)) if n >= 10 else 0
-        n_val = max(1, int(n * 0.10)) if n >= 10 else 0
-        test_docs.extend(grp[:n_test])
-        val_docs.extend(grp[n_test : n_test + n_val])
-        train_docs.extend(grp[n_test + n_val :])
+    train_docs, val_docs, test_docs = split_docs(docs, rng)
 
     print(f"Split: train={len(train_docs)} docs, val={len(val_docs)} docs, test={len(test_docs)} docs")
 
-    train_samples = build_chunks_for_split(train_docs, rng, augment_dilution=True)
+    train_samples = build_chunks_for_split(train_docs, rng, augment_dilution=True, dilution_factor=args.dilution_factor)
     val_samples = build_chunks_for_split(val_docs, rng, augment_dilution=False)
     print(f"Training chunks: {len(train_samples)} (mal={sum(s[0] for s in train_samples)}, ben={sum(1 - s[0] for s in train_samples)})")
 
@@ -511,7 +557,7 @@ def main() -> int:
     pos_w = (n_pos + n_neg) / (2.0 * max(1.0, n_pos))
     neg_w = 1.25 * (n_pos + n_neg) / (2.0 * max(1.0, n_neg))
     sw = np.where(train_y == 1, pos_w, neg_w).astype(np.float32)
-    is_repo_benign = np.array([s[3] in ("github_benign", "local_benign") for s in train_samples], dtype=bool)
+    is_repo_benign = np.array([s[3] in INSTRUCTION_FILE_SOURCES for s in train_samples], dtype=bool)
     sw[is_repo_benign] *= 3.5
 
     print("Pass 1: training logistic regression...")

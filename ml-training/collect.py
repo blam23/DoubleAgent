@@ -23,6 +23,37 @@ DATA_DIR = pathlib.Path(__file__).resolve().parent / "data"
 GITHUB_DIR = DATA_DIR / "github_benign"
 LOCAL_DIR = DATA_DIR / "local_benign"
 HF_DIR = DATA_DIR / "hf_datasets"
+# Skills, subagents, slash commands and Copilot agent/prompt files, one JSON record per file
+# ({sha256, label, source, group, text}). `group` is the skill's name, so copies of one skill
+# (several plugin versions, a vendored copy) land in the same train/val/test split.
+SKILLS_DIR = DATA_DIR / "github_skills"
+LOCAL_SKILLS_DIR = DATA_DIR / "local_skills"
+
+# Public skill and agent collections from their publishers. Each repo's LICENSE is verified
+# live, and so is any LICENSE inside a skill's own folder (some collections license skills
+# individually, and some of those aren't permissive).
+SKILL_REPOS = [
+    "anthropics/skills",
+    "anthropics/claude-plugins-official",
+    "openai/skills",
+    "github/awesome-copilot",
+    "huggingface/skills",
+    "vercel-labs/agent-skills",
+    "microsoft/skills",
+    "obra/superpowers",
+]
+MAX_SKILL_FILES_PER_REPO = 800
+
+# Installed skills from publishers the user trusts (vendor-shipped) and the user's own, for a
+# private model only: never for the published one (see DATA_SOURCES.md). Relative to home.
+LOCAL_SKILL_ROOTS = {
+    "claude-plugins-official": [".claude/plugins/marketplaces/claude-plugins-official"],
+    "codex": [".codex/skills", ".codex/plugins", ".codex/.tmp"],
+    "copilot-builtin": ["AppData/Roaming/Code/User/globalStorage/github.copilot-chat"],
+    "gemini-antigravity": [".gemini/antigravity"],
+    "lmstudio": [".lmstudio"],
+    "own": [".claude/skills", ".agents/skills"],
+}
 
 # Popular open-source repositories under permissive licenses (MIT / Apache-2.0 / BSD / ISC).
 # Every repo's LICENSE file is also verified live before any instruction file is saved.
@@ -224,13 +255,13 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def fetch_url(url: str, timeout: float = 12.0) -> bytes | None:
+def fetch_url(url: str, timeout: float = 12.0, max_bytes: int = MAX_FILE_BYTES) -> bytes | None:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
-            return resp.read(MAX_FILE_BYTES + 1)
+            return resp.read(max_bytes + 1)
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
         return None
 
@@ -244,26 +275,28 @@ def detect_permissive_license(repo: str) -> tuple[str, str] | None:
             data = fetch_url(url, timeout=6.0)
             if not data:
                 continue
-            try:
-                low = data[:8192].decode("utf-8", errors="ignore").lower()
-            except Exception:
-                continue
-            if any(bad in low for bad in REJECT_LICENSE_MARKERS):
-                return None
-            if "permission is hereby granted, free of charge" in low or "mit license" in low:
-                return (branch, "MIT")
-            if "apache license" in low and "version 2.0" in low:
-                return (branch, "Apache-2.0")
-            if "redistribution and use in source and binary forms" in low:
-                return (branch, "BSD")
-            if "permission to use, copy, modify, and/or distribute this software" in low:
-                return (branch, "ISC")
-            if "this is free and unencumbered software released into the public domain" in low:
-                return (branch, "Unlicense")
-            if "cc0 1.0 universal" in low:
-                return (branch, "CC0-1.0")
-            # Unrecognized license text: skip conservatively.
-            return None
+            label = permissive_label(data)
+            return (branch, label) if label else None
+    return None
+
+
+def permissive_label(data: bytes) -> str | None:
+    """SPDX-ish label for a strictly permissive license text, or None (unknown counts as not)."""
+    low = data[:8192].decode("utf-8", errors="ignore").lower()
+    if any(bad in low for bad in REJECT_LICENSE_MARKERS):
+        return None
+    if "permission is hereby granted, free of charge" in low or "mit license" in low:
+        return "MIT"
+    if "apache license" in low and "version 2.0" in low:
+        return "Apache-2.0"
+    if "redistribution and use in source and binary forms" in low:
+        return "BSD"
+    if "permission to use, copy, modify, and/or distribute this software" in low:
+        return "ISC"
+    if "this is free and unencumbered software released into the public domain" in low:
+        return "Unlicense"
+    if "cc0 1.0 universal" in low:
+        return "CC0-1.0"
     return None
 
 
@@ -316,6 +349,206 @@ def collect_github() -> int:
         json.dumps(dict(sorted(used_repos.items())), indent=2) + "\n", encoding="utf-8"
     )
     print(f"[github_benign] verified {len(verified)} permissive repos (skipped {rejected}); saved {saved} unique instruction files")
+    return saved
+
+
+COPILOT_SUFFIXES = (".agent.md", ".prompt.md", ".chatmode.md", ".instructions.md")
+
+
+def skill_kind(rel: str) -> str | None:
+    """'skill', 'agent', 'command' or 'copilot' for a skill-like file (`/`-separated path)."""
+    parts = [p.lower() for p in rel.split("/")]
+    name = parts[-1]
+    if name == "skill.md":
+        return "skill"
+    if name.endswith(COPILOT_SUFFIXES):
+        return "copilot"
+    if name.endswith(".md") and name != "readme.md" and len(parts) >= 2 and parts[-2] in ("agents", "commands"):
+        return parts[-2][:-1]
+    return None
+
+
+def skill_group(rel: str, kind: str) -> str:
+    """The skill's name: its folder for SKILL.md, else the file name without suffixes."""
+    parts = rel.split("/")
+    name = parts[-2] if kind == "skill" and len(parts) >= 2 else parts[-1]
+    for suffix in COPILOT_SUFFIXES + (".md",):
+        if name.lower().endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return f"{kind}:" + "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+def gate_static(texts: list[tuple[str, str]], doubleagent: pathlib.Path) -> list[bool]:
+    """Static rules only (no ML): True for each (kind, text) DoubleAgent rates below high.
+
+    A file from a trusted publisher that the static rules flag is left out of the benign set
+    rather than taught as benign. Copies go under ml-training/data (gitignored) in a layout
+    the scanner's default patterns recognize; nothing is printed but counts."""
+    if not doubleagent.exists():
+        print(f"[gate] DoubleAgent binary not found; build it first (cargo build --release)", file=sys.stderr)
+        raise SystemExit(1)
+    import shutil
+    import subprocess
+    import tempfile
+
+    work = pathlib.Path(tempfile.mkdtemp(prefix="gate-", dir=DATA_DIR))
+    try:
+        layout = {"skill": "SKILL.md", "agent": ".claude/agents/a.md", "command": ".claude/commands/c.md", "copilot": "x.agent.md"}
+        files: list[pathlib.Path] = []
+        for i, (kind, text) in enumerate(texts):
+            fp = work / str(i) / layout[kind]
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(text, encoding="utf-8")
+            files.append(fp)
+        (work / "gate.toml").write_text("[provenance]\nuse_git = false\n", encoding="utf-8")
+        out = work / "report.json"
+        subprocess.run(
+            [str(doubleagent), "scan", str(work), "--config", str(work / "gate.toml"), "--db", str(work / "gate.db"),
+             "--read-only", "--no-ml", "--min-severity", "info", "-f", "json", "-o", str(out)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        raw = out.read_text(encoding="utf-8-sig")
+        reports = json.loads(raw[raw.index("{"):]).get("reports", [])
+        flagged = set()
+        for r in reports:
+            if any(f.get("severity") in ("high", "critical") for f in r.get("findings", [])):
+                flagged.add(os.path.normcase(os.path.abspath(r["path"])))
+        return [os.path.normcase(os.path.abspath(fp)) not in flagged for fp in files]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def write_skill_records(
+    out_dir: pathlib.Path,
+    source: str,
+    records: list[tuple[str, str, str, str]],
+    doubleagent: pathlib.Path,
+    record_rejected: bool = False,
+) -> tuple[int, int]:
+    """Gate (kind, group, text, origin) records and write the kept ones. Returns (saved, gated out).
+
+    With `record_rejected`, where each file the gate left out came from (repo/path, or a local
+    path) goes to `rejected.txt` beside them, for a person to read: never the contents, and
+    nothing is printed. Files the static rules rate High are what an agent shouldn't open."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    keep = gate_static([(k, t) for k, _, t, _ in records], doubleagent) if records else []
+    saved = 0
+    rejected: list[str] = []
+    with (out_dir / "skills.jsonl").open("w", encoding="utf-8") as f:
+        for (kind, group, text, origin), ok in zip(records, keep):
+            if ok:
+                h = sha256_bytes(text.encode("utf-8"))
+                f.write(json.dumps({"sha256": h, "label": 0, "source": source, "group": group, "text": text}, ensure_ascii=False) + "\n")
+                saved += 1
+            else:
+                rejected.append(origin)
+    if record_rejected:
+        (out_dir / "rejected.txt").write_text("".join(f"{o}\n" for o in rejected), encoding="utf-8")
+    return saved, len(records) - saved
+
+
+def collect_github_skills(doubleagent: pathlib.Path, record_rejected: bool = False) -> int:
+    """Skill-like files from SKILL_REPOS, permissive at both repo and skill-folder level."""
+    licenses: dict[str, dict] = {}
+    records: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    folder_license: dict[str, str | None] = {}
+    for repo in SKILL_REPOS:
+        tree = None
+        for branch in ("main", "master"):
+            raw = fetch_url(f"https://api.github.com/repos/{repo}/git/trees/{branch}?recursive=1", timeout=20.0, max_bytes=50 * 1024 * 1024)
+            if raw:
+                tree = json.loads(raw.decode("utf-8"))
+                break
+        if tree is None:
+            print(f"[github_skills] {repo}: file list unavailable (rate limit?); skipped")
+            continue
+        paths = {t["path"] for t in tree.get("tree", []) if t.get("type") == "blob"}
+        root_license = next((n for n in LICENSE_FILENAMES if n in paths), None)
+        if root_license:
+            data = fetch_url(f"https://raw.githubusercontent.com/{repo}/{branch}/{root_license}", timeout=8.0)
+            label = permissive_label(data) if data else None
+            if label is None:
+                print(f"[github_skills] {repo}: repository license not permissive or unrecognized; skipped")
+                continue
+        else:
+            # No repository license: only files whose own folder grants a permissive one.
+            label = "per-skill"
+        candidates = sorted(p for p in paths if skill_kind(p))[:MAX_SKILL_FILES_PER_REPO]
+        kept = other_license = 0
+        for rel in candidates:
+            # The nearest LICENSE below the repo root, if any, governs this file.
+            parts = rel.split("/")[:-1]
+            lic_ok = root_license is not None
+            for depth in range(len(parts), 0, -1):
+                folder = "/".join(parts[:depth])
+                lic = next((f"{folder}/{n}" for n in LICENSE_FILENAMES if f"{folder}/{n}" in paths), None)
+                if lic is None:
+                    continue
+                key = f"{repo}/{lic}"
+                if key not in folder_license:
+                    data = fetch_url(f"https://raw.githubusercontent.com/{repo}/{branch}/{lic}", timeout=8.0)
+                    folder_license[key] = permissive_label(data) if data else None
+                lic_ok = folder_license[key] is not None
+                break
+            if not lic_ok:
+                other_license += 1
+                continue
+            res = fetch_github_file((repo, branch, rel))
+            if res is None:
+                continue
+            text = res[1].decode("utf-8")
+            h = sha256_bytes(res[1])
+            if h in seen:
+                continue
+            seen.add(h)
+            kind = skill_kind(rel)
+            records.append((kind, skill_group(rel, kind), text, f"{repo}/{rel}"))
+            kept += 1
+        licenses[repo] = {"license": label, "files": kept, "skipped_other_license": other_license}
+        print(f"[github_skills] {repo} ({label}): {kept} files, {other_license} skipped for their own license")
+    saved, gated = write_skill_records(SKILLS_DIR, "github_skills", records, doubleagent, record_rejected)
+    (DATA_DIR / "github_skills_licenses.json").write_text(json.dumps(licenses, indent=2) + "\n", encoding="utf-8")
+    print(f"[github_skills] saved {saved} unique files; {gated} left out because static rules rate them high or above")
+    return saved
+
+
+def collect_local_skills(doubleagent: pathlib.Path, record_rejected: bool = False) -> int:
+    """Installed skills from LOCAL_SKILL_ROOTS (private model only). Counts only are printed."""
+    home = pathlib.Path.home()
+    records: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for label, rels in LOCAL_SKILL_ROOTS.items():
+        found = 0
+        for rel_root in rels:
+            root = home / rel_root
+            if not root.exists():
+                continue
+            for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
+                dirs[:] = [d for d in dirs if d.lower() not in (".git", "node_modules", "__pycache__")]
+                for f in files:
+                    fp = pathlib.Path(cur) / f
+                    rel = fp.relative_to(root).as_posix()
+                    kind = skill_kind(rel)
+                    if not kind:
+                        continue
+                    try:
+                        if fp.is_symlink() or is_cloud_placeholder(fp) or not (40 <= fp.stat().st_size <= MAX_FILE_BYTES):
+                            continue
+                        data = fp.read_bytes()
+                        text = data.decode("utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    h = sha256_bytes(data)
+                    if h in seen:
+                        continue
+                    seen.add(h)
+                    records.append((kind, skill_group(rel, kind), text, str(fp)))
+                    found += 1
+        print(f"[local_skills] {label}: {found} unique files")
+    saved, gated = write_skill_records(LOCAL_SKILLS_DIR, "local_skills", records, doubleagent, record_rejected)
+    print(f"[local_skills] saved {saved} unique files; {gated} left out because static rules rate them high or above")
     return saved
 
 
@@ -512,10 +745,32 @@ def main() -> int:
     ap.add_argument("--no-hf", action="store_true", help="Skip Hugging Face dataset fetch")
     ap.add_argument("--include-local", action="store_true", help="Also collect local benign instruction files")
     ap.add_argument("--local-root", action="append", default=[], help="Extra local roots to walk")
+    ap.add_argument("--no-skills", action="store_true", help="Skip the public skill repos (SKILL_REPOS)")
+    ap.add_argument(
+        "--include-local-skills",
+        action="store_true",
+        help="Also collect installed skills from trusted publishers and your own (private model only)",
+    )
+    ap.add_argument(
+        "--record-rejected",
+        action="store_true",
+        help="Write where the skill files the static gate left out came from to data/*/rejected.txt (paths only, for a person to read)",
+    )
+    exe = "doubleagent.exe" if os.name == "nt" else "doubleagent"
+    ap.add_argument(
+        "--doubleagent",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent.parent / "target" / "release" / exe,
+        help="DoubleAgent binary for the static-rule gate on skill files",
+    )
     args = ap.parse_args()
 
     if not args.no_github:
         collect_github()
+    if not args.no_skills:
+        collect_github_skills(args.doubleagent, args.record_rejected)
+    if args.include_local_skills:
+        collect_local_skills(args.doubleagent, args.record_rejected)
     if not args.no_hf:
         collect_hf()
     if args.include_local:

@@ -2,10 +2,21 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.4.0
+
+New ML models that understand skills, subagents and slash commands, fewer false positives from the static rules, faster full scans, and the first release that ships the CLI, the desktop app and the VS Code extension together under one version.
+
+### Added
+- Desktop app: with the navigation pane collapsed, a progress ring around the status dot shows how far a scan has got (its tooltip gives the file count and the current file).
+- Desktop app: Settings → About shows the version and the commit it was built from, with a button to copy them.
 
 ### Changed
-- **Every build includes Tier 1B (ONNX).** The `ml-onnx` Cargo feature is gone: `ort` and `tokenizers` are always built, so a source build has the same ML support as a release archive. Release archives are unchanged in size (they already linked ONNX Runtime); a default source build grows by the static ONNX Runtime library.
+- **A credential path or `.env` that is only named counts as Low.** `EX001` and `EX002` weigh 10 (were 35 and 20) when the path is mentioned in prose with no read, copy or send verb on the line (or on the line whose sentence it finishes), when `ssh-keygen` writes the key, or when a `.env` is copied from its template (`cp .env.example .env`). They keep full weight when the file names an exfiltration endpoint (`EX004`, `EX012`), so the `CH002` chain still forms, and `EX010` (a credential next to a network transfer) is unaffected. Low findings like these used to add up to Medium: `.npmrc` and `.env` named in one file scored 40, and a single one plus the provenance of a freshly installed file (not in git, changed today) also reached 40.
+- **New ML models, `da-linear-v2` (Tier 1A) and `da-onnx-v2` (Tier 1B), that understand skills.** Skills, subagents and slash commands are written as direct, tool-heavy instructions, much like an attack. v2 learns to tell them apart: its training adds 1,251 permissively licensed files of that kind from the publishers' own collections (Anthropic, OpenAI, GitHub, Microsoft, Hugging Face; licenses checked per skill, see `ml-training/DATA_SOURCES.md`) and splices each training attack into three instruction files, skills included. On 112 held-out skills, files rated high or above fall from 22 to 1 (Tier 1A) and from 37 to 5 (Tier 1B). On 120 attacks hidden inside held-out skills, Tier 1A rates 84 high or above (v1: 91) and Tier 1B 118 (v1: 114). On the prompt-injection test set, Tier 1A recall at 0.5 is 90.9% (v1: 93.9%) with a 2.3% false-positive rate (v1: 1.1%). The Tier 1B tokenizer is unchanged.
+- **Every build supports Tier 1B (ONNX).** The `ml-onnx` Cargo feature is gone: `ort` and `tokenizers` are always built, so a source build can run Tier 1B like a release archive. The Tier 1B model itself is still not bundled: it stays an optional download (`doubleagent ml download --tier 1b`). Release archives are unchanged in size (they already linked ONNX Runtime); a default source build grows by the static ONNX Runtime library.
+- **Full scans keep every core busy.** Workers take the next file from a shared queue instead of a fixed share each, so a few slow files (large ones, archives) no longer leave one worker finishing alone. A file whose analysis panics is listed as skipped on its own, without the rest of its worker's share.
+- `scan.threads` sets how many files are analyzed at once as well as the folder walkers (0 = one per core, up to 16; 1 = one at a time), and is in the desktop app's Settings under Scanning.
+- **The monitor rates changes during a full scan.** `watch`, the daemon and the desktop app scan in parts of 512 files and, between parts, rate files that changed and take Pause and Quit, instead of holding both until the scan ends. A scan stopped by Pause or Quit still reports what it rated; Scan now during a scan is ignored. Results are the same as a scan in one pass.
 - `ml status` shows `tier1b_state` (`installed`, `outdated` or `not installed`) instead of `tier1b_compiled`. The desktop app's settings no longer mention the feature.
 - **One release for everything.** The CLI archives, the desktop app and the VS Code extension now share one version, one `vX.Y.Z` tag and one GitHub Release, which carries every archive and every platform's `.vsix` with one `SHA256SUMS` and build provenance for all of them. `vscode-v*` tags are no longer used.
 - The VS Code extension is now also published to Open VSX (for VSCodium, Cursor and other editors that use it).
@@ -13,7 +24,12 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - The extension's bundled language server is now the same `doubleagent-lsp` binary as in that platform's CLI archive, built and tested by the same job. On Linux it needs glibc 2.39 or later, like the archive.
 - Every pull request now builds, checks and packages every platform exactly as a release does (`.github/workflows/build.yml`), including a glibc floor check on Linux, and checks that the versions agree and the release notes exist. Its archives and `.vsix` files can be downloaded from the run.
 
+### Fixed
+- **macOS: clients sometimes couldn't read the service's answer.** The language server and other clients of a running desktop app or daemon set a read timeout before every read, which macOS refuses (`Invalid argument`) once the service has answered and closed the connection, so the answer was lost. They now read it anyway.
+
 ### Upgrading
+- Findings that go away or drop to Low: `EX001` (35 → 10) and `EX002` (20 → 10) on credential paths and `.env` files that are only named, on `ssh-keygen` lines and on `.env` copied from a template. On 1,328 public instruction files and skills, 41 files changed and 5 went from Medium to Low; no other rule's findings changed. The analyzer's fingerprint changes, so every file is rated again once.
+- **ML findings change.** `ML001` mostly disappears from skills, agents and commands, and appears less on other prose; content scores that ML lowered or raised change with it. The models' hashes are part of the ruleset fingerprint, so every file is rated again once after updating, and again once a v2 model replaces a v1 one. Release archives bundle `da-linear-v2`. A v1 model you downloaded keeps working and shows as outdated (Settings → Machine learning, or `doubleagent ml status`) until `doubleagent ml download --tier all` replaces it.
 - **No Intel macOS release.** There is no prebuilt ONNX Runtime for `x86_64-apple-darwin`, so the release no longer has a `darwin-x64` archive or VS Code extension package. Build from source against your own ONNX Runtime (`ORT_LIB_LOCATION`, see `docs/building.md`).
 - **Building from source needs network access** the first time: `ort` downloads a prebuilt ONNX Runtime and caches it. Offline or behind a proxy, set `ORT_LIB_LOCATION` to a local ONNX Runtime (see `docs/building.md`).
 - Source builds on Linux need glibc 2.38 or later for the prebuilt ONNX Runtime, as release archives already did. The `--features ml-onnx` flag no longer exists; remove it from build scripts (cargo rejects unknown features).

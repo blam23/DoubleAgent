@@ -21,7 +21,7 @@ doubleagent inspect .                    # everything an agent started here woul
 doubleagent launch -- claude             # check what the agent loads at start, then launch it
 doubleagent mcp-tools tools.json         # rate a saved MCP tools/list response
 doubleagent ml status                    # active ML model ID, SHA-256, features, thresholds
-doubleagent ml download                  # download & SHA-256-verify da-linear-v1 from Hugging Face
+doubleagent ml download                  # download & SHA-256-verify da-linear-v2 from Hugging Face
 doubleagent ml verify                    # verify the installed ML model against its pinned hash
 doubleagent config init                  # write a config file with every default
 doubleagent config path                  # show config, database, and quarantine paths

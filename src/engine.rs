@@ -107,6 +107,20 @@ pub struct Outcome {
     pub not_agent: Vec<PathBuf>,
 }
 
+impl Outcome {
+    /// Add another part's results (a scan processed in parts reports as one).
+    pub fn merge(&mut self, other: Outcome) {
+        self.reports.extend(other.reports);
+        self.skipped.extend(other.skipped);
+        self.unchanged += other.unchanged;
+        self.notes.extend(other.notes);
+        self.accepted += other.accepted;
+        self.rerated += other.rerated;
+        self.review += other.review;
+        self.not_agent.extend(other.not_agent);
+    }
+}
+
 /// Static analysis of a file together with what it imports or runs, and the files followed.
 fn analyze_with_references(
     analyzer: &Analyzer,
@@ -752,17 +766,31 @@ impl<'a> Engine<'a> {
     }
 
     pub fn process(&self, paths: Vec<PathBuf>) -> Result<Outcome> {
-        self.run(paths, self.opts.skip_unchanged)
+        self.run(paths, self.opts.skip_unchanged, None, true)
+    }
+
+    /// Process `paths` as one part of a larger scan of `total` files, `done_before` of them
+    /// already processed: progress counts across the whole scan. Results are the same as
+    /// processing everything at once (a parent outside this part is read from disk).
+    pub fn process_part(&self, paths: Vec<PathBuf>, done_before: usize, total: usize) -> Result<Outcome> {
+        self.run(paths, self.opts.skip_unchanged, Some((done_before, total)), true)
     }
 
     /// Process files a watcher reported as changed. Never takes the size/mtime fast
     /// path: a same-size rewrite with its mtime restored would look unchanged.
     pub fn process_changed(&self, paths: Vec<PathBuf>) -> Result<Outcome> {
-        self.run(paths, false)
+        self.run(paths, false, None, true)
     }
 
-    fn run(&self, paths: Vec<PathBuf>, skip_unchanged: bool) -> Result<Outcome> {
+    /// `process_changed` without progress reports: for changes handled while a larger scan is
+    /// running, whose progress is the one being shown.
+    pub fn process_changed_quietly(&self, paths: Vec<PathBuf>) -> Result<Outcome> {
+        self.run(paths, false, None, false)
+    }
+
+    fn run(&self, paths: Vec<PathBuf>, skip_unchanged: bool, part: Option<(usize, usize)>, report: bool) -> Result<Outcome> {
         let mut out = Outcome::default();
+        let given = paths.len();
         let allow = Allow::load(self.store, self.trust_all)?;
         let enricher = Enricher::new(&self.cfg.provenance, self.matcher).with_trust(&allow.trust);
 
@@ -801,15 +829,25 @@ impl<'a> Engine<'a> {
 
         // 1. Read, analyze and enrich in parallel.
         let total = todo.len();
-        self.report_progress(ScanProgress {
-            phase: "analyzing",
-            done: 0,
-            total,
-            current: None,
-        });
+        // Part of a larger scan: the files skipped as unchanged count as done.
+        let (progress_base, progress_total) = match part {
+            Some((before, all)) => (before + given - total, Some(all)),
+            None => (0, None),
+        };
+        let progress_cb = self.progress.as_ref().filter(|_| report);
+        if let Some(cb) = progress_cb {
+            cb(ScanProgress {
+                phase: "analyzing",
+                done: progress_base,
+                total: progress_total.unwrap_or(total),
+                current: None,
+            });
+        }
         enricher.prefetch(&todo);
-        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
-        let chunk = todo.len().div_ceil(workers).max(1);
+        // Workers take the next file from a shared counter, so a few slow files (large ones,
+        // archives) don't leave the other workers idle while one works through its share.
+        let workers = self.cfg.scan.workers().min(todo.len()).max(1);
+        let next = AtomicUsize::new(0);
         let mut analyzed: Vec<Analyzed> = Vec::new();
         let mut not_agent: Vec<FileData> = Vec::new();
         let scan_cfg = &self.cfg.scan;
@@ -817,14 +855,14 @@ impl<'a> Engine<'a> {
         let ml_engine = &self.ml;
         let matcher = self.matcher;
         let done_count = AtomicUsize::new(0);
-        let progress_cb = self.progress.as_ref();
         std::thread::scope(|s| {
-            let handles: Vec<_> = todo
-                .chunks(chunk)
-                .map(|ch| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
                     let enricher = &enricher;
                     let done_ref = &done_count;
-                    let handle = s.spawn(move || {
+                    let next = &next;
+                    let todo = &todo;
+                    s.spawn(move || {
                         // Each regex keeps the search caches of every thread that used it until the
                         // regex is dropped. A clone per worker frees them with the worker, instead of
                         // the long-lived analyzer holding one set per worker (~1 GB on a home folder).
@@ -832,82 +870,104 @@ impl<'a> Engine<'a> {
                         let mut a = Vec::new();
                         let mut sk = Vec::new();
                         let mut na = Vec::new();
-                        for p in ch {
-                            if scan_cfg.archives && crate::archive::is_archive(p) {
-                                match crate::archive::read_entries(p, scan_cfg, matcher) {
-                                    Ok(contents) => {
-                                        a.extend(contents.files.iter().filter(|fd| !not_agent_file(fd)).map(|fd| {
-                                            let ctx = enricher.enrich_archived(fd, p);
-                                            let extra = contents.companions(fd, p, analyzer);
-                                            let mut stat = analyze_with(analyzer, scan_cfg, fd, extra);
+                        while let Some(p) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            // One file's panic skips that file, not the rest of the worker's queue.
+                            let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let mut a = Vec::new();
+                                let mut sk = Vec::new();
+                                let mut na = Vec::new();
+                                if scan_cfg.archives && crate::archive::is_archive(p) {
+                                    match crate::archive::read_entries(p, scan_cfg, matcher) {
+                                        Ok(contents) => {
+                                            a.extend(contents.files.iter().filter(|fd| !not_agent_file(fd)).map(|fd| {
+                                                let ctx = enricher.enrich_archived(fd, p);
+                                                let extra = contents.companions(fd, p, analyzer);
+                                                let mut stat = analyze_with(analyzer, scan_cfg, fd, extra);
+                                                let ml = ml_engine.assess(
+                                                    &fd.path,
+                                                    &fd.text,
+                                                    &mut stat,
+                                                    analyzer.rule_enabled_at(&fd.path, "ML001"),
+                                                );
+                                                Analyzed::new(fd.clone(), stat, ml, ctx, vec![])
+                                            }));
+                                            // Locked or damaged entries hide what they hold: say so.
+                                            sk.extend(contents.unread.into_iter().map(|(name, reason)| Skipped {
+                                                path: p.join(name),
+                                                reason,
+                                            }));
+                                        }
+                                        Err(e) => sk.push(Skipped {
+                                            path: p.clone(),
+                                            reason: format!("{e:#}"),
+                                        }),
+                                    }
+                                } else {
+                                    match read_for_analysis(p, scan_cfg) {
+                                        // Checked before enrichment, so a dropped file costs no git calls.
+                                        Ok(ReadOutcome::Read(fd)) if not_agent_file(&fd) => na.push(fd),
+                                        Ok(ReadOutcome::Read(fd)) => {
+                                            let ctx = enricher.enrich(&fd);
+                                            let (mut stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
                                             let ml = ml_engine.assess(
                                                 &fd.path,
                                                 &fd.text,
                                                 &mut stat,
                                                 analyzer.rule_enabled_at(&fd.path, "ML001"),
                                             );
-                                            Analyzed::new(fd.clone(), stat, ml, ctx, vec![])
-                                        }));
-                                        // Locked or damaged entries hide what they hold: say so.
-                                        sk.extend(contents.unread.into_iter().map(|(name, reason)| Skipped {
-                                            path: p.join(name),
-                                            reason,
-                                        }));
+                                            a.push(Analyzed::new(fd, stat, ml, ctx, targets));
+                                        }
+                                        Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
+                                        Err(e) => sk.push(Skipped {
+                                            path: p.clone(),
+                                            reason: e.to_string(),
+                                        }),
                                     }
-                                    Err(e) => sk.push(Skipped {
-                                        path: p.clone(),
-                                        reason: format!("{e:#}"),
-                                    }),
                                 }
-                            } else {
-                                match read_for_analysis(p, scan_cfg) {
-                                    // Checked before enrichment, so a dropped file costs no git calls.
-                                    Ok(ReadOutcome::Read(fd)) if not_agent_file(&fd) => na.push(fd),
-                                    Ok(ReadOutcome::Read(fd)) => {
-                                        let ctx = enricher.enrich(&fd);
-                                        let (mut stat, targets) = analyze_with_references(analyzer, enricher, scan_cfg, &fd, &ctx);
-                                        let ml =
-                                            ml_engine.assess(&fd.path, &fd.text, &mut stat, analyzer.rule_enabled_at(&fd.path, "ML001"));
-                                        a.push(Analyzed::new(fd, stat, ml, ctx, targets));
-                                    }
-                                    Ok(ReadOutcome::Skip(reason)) => sk.push(Skipped { path: p.clone(), reason }),
-                                    Err(e) => sk.push(Skipped {
-                                        path: p.clone(),
-                                        reason: e.to_string(),
-                                    }),
+                                (a, sk, na)
+                            }));
+                            match one {
+                                Ok((one_a, one_sk, one_na)) => {
+                                    a.extend(one_a);
+                                    sk.extend(one_sk);
+                                    na.extend(one_na);
                                 }
+                                // Listed as skipped rather than dropped without a word.
+                                Err(_) => sk.push(Skipped {
+                                    path: p.clone(),
+                                    reason: "internal error while analyzing (worker panicked)".into(),
+                                }),
                             }
                             let done = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
                             if let Some(cb) = progress_cb {
-                                cb(ScanProgress {
-                                    phase: "analyzing",
-                                    done,
-                                    total,
-                                    current: p.file_name().map(|n| n.to_string_lossy().into_owned()),
-                                });
+                                // A failing progress display must not lose this worker's results.
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    cb(ScanProgress {
+                                        phase: "analyzing",
+                                        done: progress_base + done,
+                                        total: progress_total.unwrap_or(total),
+                                        current: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                                    })
+                                }));
                             }
                         }
                         (a, sk, na)
-                    });
-                    (ch, handle)
+                    })
                 })
                 .collect();
-            for (ch, h) in handles {
-                match h.join() {
-                    Ok((a, sk, na)) => {
-                        analyzed.extend(a);
-                        out.skipped.extend(sk);
-                        not_agent.extend(na);
-                    }
-                    // A panic would otherwise drop these files without a word: list them as skipped.
-                    Err(_) => out.skipped.extend(ch.iter().map(|p| Skipped {
-                        path: p.clone(),
-                        reason: "internal error while analyzing (worker panicked)".into(),
-                    })),
+            for h in handles {
+                // Panics are caught per file and around the progress callback above.
+                if let Ok((a, sk, na)) = h.join() {
+                    analyzed.extend(a);
+                    out.skipped.extend(sk);
+                    not_agent.extend(na);
                 }
             }
         });
+        // Which worker took which file varies from run to run; the results don't.
         analyzed.sort_by(|a, b| a.fd.path.cmp(&b.fd.path));
+        out.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        not_agent.sort_by(|a, b| a.path.cmp(&b.path));
         // Remembered (size, mtime, file ID) so reconcile skips them; hidden from reports.
         for fd in &not_agent {
             if self.record {
@@ -953,8 +1013,9 @@ impl<'a> Engine<'a> {
             }
         }
 
-        // 3. Per-file provenance and shadow scoring.
-        if !analyzed.is_empty() {
+        // 3. Per-file provenance and shadow scoring. A part of a larger scan doesn't announce
+        // it: the bar would jump to "scoring" and back for every part.
+        if !analyzed.is_empty() && part.is_none() && report {
             self.report_progress(ScanProgress {
                 phase: "scoring",
                 done: analyzed.len(),

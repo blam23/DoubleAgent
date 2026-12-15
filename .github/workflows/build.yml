@@ -61,6 +61,35 @@ jobs:
         # ort downloads ONNX Runtime here; cached below so cold builds don't fetch it again.
         echo "ORT_CACHE_DIR=$RUNNER_TEMP/ort-cache" >> "$GITHUB_ENV"
         echo "model_sha=$(sed -n 's/.*DEFAULT_MODEL_SHA256: &str = "\([0-9a-f]*\)".*/\1/p' src/ml/mod.rs)" >> "$GITHUB_OUTPUT"
+    - name: "Windows: no real-time scanning, temp files on a Dev Drive"
+      # The tests write tens of thousands of small files and start many processes, which is
+      # where Windows is slowest. Defender's real-time scan is off (the runner is a throwaway
+      # VM), and TMP/TEMP move to a ReFS Dev Drive. The build output stays in the workspace:
+      # rust-cache can only cache a target folder inside it. Without a Dev Drive the job
+      # carries on with the default temp folder.
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        try { Set-MpPreference -DisableRealtimeMonitoring $true } catch { "::warning::Defender real-time scanning left on: $_" }
+        $vhd = if (Test-Path D:\) { "D:\dev-drive.vhdx" } else { "C:\dev-drive.vhdx" }
+        $made = $false
+        foreach ($devDrive in $true, $false) {
+          try {
+            if (Test-Path $vhd) { Dismount-VHD -Path $vhd -ErrorAction SilentlyContinue; Remove-Item $vhd -Force }
+            $part = New-VHD -Path $vhd -SizeBytes 40GB -Dynamic | Mount-VHD -Passthru | Initialize-Disk -Passthru |
+              New-Partition -DriveLetter Z -UseMaximumSize
+            if ($devDrive) { $part | Format-Volume -FileSystem ReFS -DevDrive -Confirm:$false -Force | Out-Null }
+            else { $part | Format-Volume -FileSystem ReFS -Confirm:$false -Force | Out-Null }
+            $made = $true
+            break
+          } catch { "::warning::Could not make a $(if ($devDrive) { 'Dev Drive' } else { 'ReFS volume' }): $_" }
+        }
+        if ($made) {
+          New-Item -ItemType Directory -Force Z:\tmp | Out-Null
+          "TMP=Z:\tmp" >> $env:GITHUB_ENV
+          "TEMP=Z:\tmp" >> $env:GITHUB_ENV
+          Get-Volume -DriveLetter Z | Format-List FileSystem, Size
+        }
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       with:
@@ -103,8 +132,25 @@ jobs:
       run: cargo fmt --check
     - name: Clippy
       run: cargo clippy --all-targets --locked -- -D warnings
+    # nextest runs every test in its own process, across all test binaries at once
+    # (.config/nextest.toml). That pays off on Windows (tests 495 s -> 380 s with the Dev
+    # Drive) but not on the small Linux and macOS runners, where each process rebuilding the
+    # analyzer costs more than the parallelism gains (370 -> 527 s and 676 -> 1,098 s).
+    - name: Install cargo-nextest
+      if: runner.os == 'Windows'
+      uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      with:
+        tool: cargo-nextest
     - name: Run tests
-      run: cargo test --locked
+      shell: bash
+      run: |
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          cargo nextest run --locked --profile ci
+          # nextest doesn't run doc tests.
+          cargo test --locked --doc
+        else
+          cargo test --locked
+        fi
 
     - name: Release build
       shell: bash
@@ -145,13 +191,13 @@ jobs:
         cp target/release/*onnxruntime* "dist/$NAME/" 2>/dev/null || true
         # Verified against the pinned hash whether it came from the cache or the network.
         # Hugging Face can be briefly unavailable: retry before failing.
-        model="$RUNNER_TEMP/ml-models/da-linear-v1.bin.gz"
+        model="$RUNNER_TEMP/ml-models/da-linear-v2.bin.gz"
         for attempt in 1 2 3 4; do
           target/release/doubleagent${{ matrix.ext }} ml download --output "$model" && break
           if [ "$attempt" = 4 ]; then exit 1; fi
           sleep $((attempt * 15))
         done
-        cp "$model" "dist/$NAME/models/da-linear-v1.bin.gz"
+        cp "$model" "dist/$NAME/models/da-linear-v2.bin.gz"
         cp README.md CHANGELOG.md LICENSE "dist/$NAME/"
         cp examples/config.toml "dist/$NAME/config.example.toml"
         cd dist

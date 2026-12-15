@@ -110,6 +110,9 @@ struct DoubleAgentApp {
     scanning: bool,
     /// Latest live scan progress (phase, done/total, current filename).
     scan_progress: Option<ScanProgress>,
+    /// A full scan is running (it walked the folders). Changes rated in between its parts
+    /// update the results without ending it.
+    full_scan: bool,
     paused: bool,
     /// False once the monitor thread has failed.
     monitor_alive: bool,
@@ -168,6 +171,7 @@ impl DoubleAgentApp {
             match message {
                 AppMessage::Progress(progress) => {
                     self.scanning = true;
+                    self.full_scan |= progress.phase == "walking";
                     self.scan_progress = Some(progress);
                 }
                 AppMessage::Update {
@@ -176,8 +180,11 @@ impl DoubleAgentApp {
                     alerts,
                     notify_errors,
                 } => {
-                    self.scanning = false;
-                    self.scan_progress = None;
+                    if !(self.full_scan && label == "change") {
+                        self.scanning = false;
+                        self.full_scan = false;
+                        self.scan_progress = None;
+                    }
                     self.reports = reports;
                     self.status = format!("Monitoring · {label} · {} files", self.reports.len());
                     if let Some(error) = notify_errors.first() {
@@ -187,6 +194,7 @@ impl DoubleAgentApp {
                 }
                 AppMessage::Error(error) => {
                     self.scanning = false;
+                    self.full_scan = false;
                     self.scan_progress = None;
                     self.monitor_alive = false;
                     self.status = format!("Monitor error: {error}");
@@ -265,6 +273,7 @@ impl DoubleAgentApp {
         self.paused = paused;
         if paused {
             self.scanning = false;
+            self.full_scan = false;
             self.scan_progress = None;
         }
         let _ = self
@@ -721,6 +730,7 @@ fn main() -> Result<()> {
                 status,
                 scanning: true,
                 scan_progress: None,
+                full_scan: false,
                 paused: false,
                 monitor_alive: true,
                 unread: false,

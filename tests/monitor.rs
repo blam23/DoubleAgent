@@ -321,3 +321,72 @@ fn closing_the_command_channel_stops_the_monitor() {
     thread.join().unwrap().expect("monitor ended without an error");
     drop(tmp);
 }
+
+/// More files than one part of a full scan (512), so the scan stops between parts.
+const MANY: usize = 1100;
+
+/// (done, total) of one analyzing progress report.
+type Progress = (usize, usize);
+
+/// Run the monitor over `MANY` benign files and quit after its first report, or before the
+/// scan starts with `quit_first`. Returns the analyzing progress (done, total) it reported and
+/// its outcomes (label, files rated).
+fn scan_many(quit_first: bool) -> (Vec<Progress>, Vec<(String, usize)>) {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let root = tmp.path().join("root");
+    for i in 0..MANY {
+        write(&root.join(format!("p{i:04}/AGENTS.md")), BENIGN);
+    }
+    let mut cfg = Config::default();
+    cfg.watch.reconcile_minutes = 60;
+    cfg.provenance.use_git = false;
+    cfg.ml.enabled = false;
+    let store = Store::open(&tmp.path().join("state.db")).unwrap();
+    let matcher = Matcher::new(&cfg.scan).unwrap();
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = progress.clone();
+    let opts = RunOptions {
+        apply_actions: true,
+        skip_unchanged: true,
+    };
+    let engine = Engine::new(&cfg, &store, &matcher, opts).unwrap().with_progress(move |p| {
+        if p.phase == "analyzing" {
+            seen.lock().unwrap().push((p.done, p.total));
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    if quit_first {
+        tx.send(WatchCommand::Quit).unwrap();
+    }
+    let mut outcomes = Vec::new();
+    watch::run_controlled(&engine, &[root], rx, |out, label| {
+        outcomes.push((label.to_owned(), out.reports.len()));
+        let _ = tx.send(WatchCommand::Quit);
+    })
+    .unwrap();
+    let progress = progress.lock().unwrap().clone();
+    (progress, outcomes)
+}
+
+#[test]
+fn a_scan_in_parts_reports_progress_and_results_as_one_scan() {
+    let (progress, outcomes) = scan_many(false);
+    assert_eq!(outcomes, vec![("initial scan".to_owned(), MANY)], "one report for the whole scan");
+    assert!(
+        progress.iter().all(|(_, total)| *total == MANY),
+        "one total across parts: {progress:?}"
+    );
+    // Workers report from several threads, so the order varies; the count still reaches the end.
+    assert_eq!(progress.iter().map(|(done, _)| *done).max(), Some(MANY));
+}
+
+#[test]
+fn quit_stops_a_long_scan_between_parts() {
+    let (progress, outcomes) = scan_many(true);
+    assert_eq!(
+        outcomes,
+        vec![("initial scan".to_owned(), 512)],
+        "stopped after the first part, and what it rated is still reported"
+    );
+    assert!(progress.iter().all(|(done, total)| *done <= 512 && *total == MANY), "{progress:?}");
+}
