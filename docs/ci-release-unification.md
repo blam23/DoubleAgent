@@ -172,9 +172,10 @@ What was built, and where it differs from the plan above:
 - `release.yml` jobs: `guard` → `build` → `github-release` → `marketplace`. `vscode-v*` tags still trigger it, only so the guard can refuse them with a message. The `publish` input defaults to `none`; anything else needs the run started on a `vX.Y.Z` tag. Re-running failed jobs finishes a release without rebuilding; `vsce publish --skip-duplicate` and the GitHub Release update make that safe.
 - `vscode.yml` and the extension's `publish:all` npm script are gone.
 
-Still to do outside the code:
+Done outside the code: the Marketplace trusted-publisher policy ("Unified Release") names `release.yml` for `blam23/doubleagent`.
 
-- **Change the Marketplace trusted-publisher policy from `vscode.yml` to `release.yml`**, or the first `marketplace` job fails to authenticate.
+Still to do:
+
 - Measure CI time on the first runs and the archive sizes against v1.3.0 (they should match: v1.3.0 already linked ONNX Runtime on these three platforms).
 - Try `release.yml` by hand on the branch (`publish: none`) and compare the artifacts with the v1.3.0 release.
 
