@@ -38,7 +38,7 @@ for (const path of ['vscode-extension/package.json', 'vscode-extension/package-l
   });
 }
 edit('CHANGELOG.md', (t) => {
-  if (new RegExp(`^## v${version.replace(/\./g, '\\.')}$`, 'm').test(t)) {
+  if (t.split('\n').includes(`## v${version}`)) {
     console.log(`CHANGELOG.md already has ## v${version}; left as is.`);
     return t;
   }
