@@ -176,8 +176,12 @@ Done outside the code: the Marketplace trusted-publisher policy ("Unified Releas
 
 Still to do:
 
-- Measure CI time on the first runs and the archive sizes against v1.3.0 (they should match: v1.3.0 already linked ONNX Runtime on these three platforms).
-- Try `release.yml` by hand on the branch (`publish: none`) and compare the artifacts with the v1.3.0 release.
+- Watch the first tagged release end to end, including the Marketplace and Open VSX.
+
+Measured on the branch (`release.yml` by hand, `publish: none`, run 49540555426):
+
+- Archive sizes match v1.3.0 (darwin-arm64 21.8 MB, linux-x64 26.8 MB, win32-x64 39.5 MB), with the same files. VSIX files: 10.7–12.6 MB, 8 files each.
+- Job times with a warm cache: Linux about 10 minutes, Windows and macOS about 21 minutes each. Cold, Linux took about 15.
 
 ## Resolved questions
 
