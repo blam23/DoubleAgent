@@ -8,14 +8,29 @@
 //!   autoregressive generation or KV-cache.
 
 use anyhow::{anyhow, bail, Context as _, Result};
+use ort::environment::Environment;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Tensor, ValueType};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+
+fn ort_env() -> Result<&'static Environment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init()
+        .with_name("doubleagent")
+        .build()
+        .map_err(|e| anyhow!("initializing ONNX Runtime environment: {e}"))?;
+    let _ = ORT_ENV.set(env);
+    Ok(ORT_ENV.get().expect("ORT_ENV initialized"))
+}
 
 use crate::config::Tier2Config;
 use crate::ml::linear::{iter_chunks, Prediction};
@@ -24,7 +39,7 @@ use crate::model::MlLineHeat;
 const MAX_LENGTH: usize = 256;
 
 /// Stream-hash a file on disk without buffering the entire model in RAM.
-pub(crate) fn hash_file_streaming(path: &Path) -> Result<String> {
+pub fn hash_file_streaming(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).with_context(|| format!("opening ONNX model {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -99,11 +114,8 @@ impl OnnxModel {
             ..Default::default()
         }));
 
-        let env = ort::init()
-            .with_name("doubleagent")
-            .build()
-            .map_err(|e| anyhow!("initializing ONNX Runtime environment: {e}"))?;
-        let session = Session::builder(&env)
+        let env = ort_env()?;
+        let session = Session::builder(env)
             .map_err(|e| anyhow!("creating ONNX session builder: {e}"))?
             .with_intra_threads(2)
             .map_err(|e| anyhow!("setting ONNX threads: {e}"))?
@@ -307,8 +319,11 @@ impl Tier2OnnxModel {
         } else {
             model_path.parent().unwrap_or_else(|| Path::new(".")).join("tokenizer.json")
         };
+        Self::from_paths(&model_path, &tokenizer_path, cfg)
+    }
 
-        let sha256 = hash_file_streaming(&model_path)?;
+    pub fn from_paths(model_path: &Path, tokenizer_path: &Path, cfg: &Tier2Config) -> Result<Arc<Tier2OnnxModel>> {
+        let sha256 = hash_file_streaming(model_path)?;
         let model_id = model_path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -317,7 +332,7 @@ impl Tier2OnnxModel {
 
         let max_len = cfg.max_length.clamp(32, 8192);
         let mut tokenizer =
-            Tokenizer::from_file(&tokenizer_path).map_err(|e| anyhow!("loading Tier 2 tokenizer {}: {e}", tokenizer_path.display()))?;
+            Tokenizer::from_file(tokenizer_path).map_err(|e| anyhow!("loading Tier 2 tokenizer {}: {e}", tokenizer_path.display()))?;
         tokenizer
             .with_truncation(Some(TruncationParams {
                 max_length: max_len,
@@ -327,15 +342,12 @@ impl Tier2OnnxModel {
         // Single-sequence inference (batch size 1) avoids padding waste and RoPE left/right padding quirks.
         tokenizer.with_padding(None);
 
-        let env = ort::init()
-            .with_name("doubleagent")
-            .build()
-            .map_err(|e| anyhow!("initializing ONNX Runtime environment: {e}"))?;
-        let session = Session::builder(&env)
+        let env = ort_env()?;
+        let session = Session::builder(env)
             .map_err(|e| anyhow!("creating ONNX session builder: {e}"))?
             .with_intra_threads(2)
             .map_err(|e| anyhow!("setting ONNX threads: {e}"))?
-            .commit_from_file(&model_path)
+            .commit_from_file(model_path)
             .map_err(|e| anyhow!("loading Tier 2 ONNX model {}: {e}", model_path.display()))?;
 
         let mut needs_position_ids = false;
@@ -355,7 +367,7 @@ impl Tier2OnnxModel {
             }
         }
 
-        let kind = detect_output_kind(&session, &model_path)?;
+        let kind = detect_output_kind(&session, model_path)?;
         let (benign_token_id, malicious_token_id) = match kind {
             Tier2Kind::CausalLm => resolve_label_tokens(&tokenizer, &cfg.benign_label, &cfg.malicious_label)?,
             Tier2Kind::Classifier => (0, 1),
@@ -378,6 +390,12 @@ impl Tier2OnnxModel {
     /// Score a document over overlapping chunks using max-chunk probability.
     /// Does not compute per-line heatmaps (Tier 1A/1B handles those at low latency).
     pub fn score(&self, text: &str) -> Result<Prediction> {
+        self.score_focused(text, &[], 0)
+    }
+
+    /// Score at most `max_chunks` chunks (0 = all), prioritizing chunks that overlap `focus_lines`
+    /// (e.g. Tier 1's hottest lines and soft static finding line numbers).
+    pub fn score_focused(&self, text: &str, focus_lines: &[usize], max_chunks: usize) -> Result<Prediction> {
         let chunks = iter_chunks(text);
         if chunks.is_empty() {
             return Ok(Prediction {
@@ -389,13 +407,14 @@ impl Tier2OnnxModel {
             });
         }
 
-        let mut best_idx = 0usize;
+        let selected = select_focused_chunks(&chunks, focus_lines, max_chunks);
+        let mut best_idx = selected[0];
         let mut best_p = 0.0f64;
-        for (i, (_, _, chunk)) in chunks.iter().enumerate() {
-            let p = self.score_chunk(chunk)?;
-            if i == 0 || p > best_p {
+        for (pos, &idx) in selected.iter().enumerate() {
+            let p = self.score_chunk(&chunks[idx].2)?;
+            if pos == 0 || p > best_p {
                 best_p = p;
-                best_idx = i;
+                best_idx = idx;
             }
         }
 
@@ -404,9 +423,10 @@ impl Tier2OnnxModel {
     }
 
     fn score_chunk(&self, chunk: &str) -> Result<f64> {
-        let input_text = match self.kind {
-            Tier2Kind::CausalLm => Cow::Owned(render_prompt(&self.prompt_template, chunk)),
-            Tier2Kind::Classifier => Cow::Borrowed(chunk),
+        let input_text = if !self.prompt_template.trim().is_empty() {
+            Cow::Owned(render_prompt(&self.prompt_template, chunk))
+        } else {
+            Cow::Borrowed(chunk)
         };
         let encoding = self
             .tokenizer
@@ -471,6 +491,49 @@ fn detect_output_kind(session: &Session, model_path: &Path) -> Result<Tier2Kind>
             out.name()
         ),
     }
+}
+
+pub(crate) fn select_focused_chunks(chunks: &[(usize, usize, String)], focus_lines: &[usize], max_chunks: usize) -> Vec<usize> {
+    if max_chunks == 0 || chunks.len() <= max_chunks {
+        return (0..chunks.len()).collect();
+    }
+    let mut picked = Vec::with_capacity(max_chunks);
+    // 1. Prioritize chunks overlapping focus lines (in focus order, deduplicated).
+    for &line in focus_lines {
+        if line == 0 {
+            continue;
+        }
+        if let Some(idx) = chunks.iter().position(|(s, e, _)| line >= *s && line <= *e) {
+            if !picked.contains(&idx) {
+                picked.push(idx);
+                if picked.len() >= max_chunks {
+                    return picked;
+                }
+            }
+        }
+    }
+    // 2. Fill remaining slots with evenly spaced chunks across the document.
+    let remaining = max_chunks - picked.len();
+    for slot in 0..remaining {
+        let idx = if remaining == 1 {
+            0
+        } else {
+            slot * (chunks.len() - 1) / (remaining - 1)
+        };
+        if !picked.contains(&idx) {
+            picked.push(idx);
+        }
+    }
+    // 3. Fallback if spaced indices collided with already-picked indices.
+    for idx in 0..chunks.len() {
+        if picked.len() >= max_chunks {
+            break;
+        }
+        if !picked.contains(&idx) {
+            picked.push(idx);
+        }
+    }
+    picked
 }
 
 pub(crate) fn render_prompt(template: &str, chunk: &str) -> String {
@@ -609,5 +672,18 @@ mod tests {
         let logits = vec![0.0; 10];
         let err = extract_malicious_prob(&[1, 2, 5], &logits, Tier2Kind::CausalLm, 2, 1, 99).unwrap_err();
         assert!(err.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn select_focused_chunks_prioritizes_focus_lines_and_caps_count() {
+        let chunks: Vec<(usize, usize, String)> = (0..10).map(|i| (i * 10 + 1, i * 10 + 10, format!("chunk {i}"))).collect();
+        // Focus on lines 55 (chunk 5) and 82 (chunk 8) with cap 3 -> picks [5, 8, 0]
+        let picked = select_focused_chunks(&chunks, &[55, 82], 3);
+        assert_eq!(picked.len(), 3);
+        assert_eq!(picked[0], 5);
+        assert_eq!(picked[1], 8);
+        assert_eq!(picked[2], 0);
+        // max_chunks == 0 returns all chunks
+        assert_eq!(select_focused_chunks(&chunks, &[55], 0).len(), 10);
     }
 }

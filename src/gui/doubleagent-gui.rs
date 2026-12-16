@@ -78,6 +78,7 @@ struct TrayHandle {
 pub(crate) enum MlDownloadTier {
     Tier1a,
     Tier1b,
+    Tier2,
     All,
 }
 
@@ -140,8 +141,12 @@ struct DoubleAgentApp {
     backdrop: bool,
     /// In-flight background ML model download/update result channel.
     ml_download: Option<Receiver<Result<String, String>>>,
-    /// Cached install/up-to-date state for (Tier 1A, Tier 1B ONNX) so we don't hash on every frame.
-    ml_states: (doubleagent::ml::ModelState, doubleagent::ml::ModelState),
+    /// Cached install/up-to-date state for (Tier 1A, Tier 1B ONNX, Tier 2 ONNX) so we don't hash on every frame.
+    ml_states: (
+        doubleagent::ml::ModelState,
+        doubleagent::ml::ModelState,
+        doubleagent::ml::ModelState,
+    ),
     /// Active tab in the verdict detail pane (Overview vs full File view).
     detail_tab: DetailTab,
     /// Filter File view to only lines with rule hits or ML heat >= 20.
@@ -210,7 +215,11 @@ impl DoubleAgentApp {
         if let Some(rx) = &self.ml_download {
             if let Ok(result) = rx.try_recv() {
                 self.ml_download = None;
-                self.ml_states = (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state());
+                self.ml_states = (
+                    doubleagent::ml::tier1a_state(),
+                    doubleagent::ml::tier1b_state(),
+                    doubleagent::ml::tier2_state(),
+                );
                 match result {
                     Ok(msg) => {
                         self.reset_previews();
@@ -396,6 +405,14 @@ impl DoubleAgentApp {
                     let (mp, _, downloaded) = doubleagent::ml::download_onnx_model(None, true)?;
                     Ok(format!(
                         "Tier 1B ONNX model {} at {}",
+                        if downloaded { "updated" } else { "verified" },
+                        mp.display()
+                    ))
+                }
+                MlDownloadTier::Tier2 => {
+                    let (mp, _, downloaded) = doubleagent::ml::download_tier2_model(None, true)?;
+                    Ok(format!(
+                        "Tier 2 ONNX model {} at {}",
                         if downloaded { "updated" } else { "verified" },
                         mp.display()
                     ))
@@ -752,7 +769,11 @@ fn main() -> Result<()> {
                 applied_theme: theme_choice,
                 backdrop,
                 ml_download: None,
-                ml_states: (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state()),
+                ml_states: (
+                    doubleagent::ml::tier1a_state(),
+                    doubleagent::ml::tier1b_state(),
+                    doubleagent::ml::tier2_state(),
+                ),
                 detail_tab: DetailTab::Overview,
                 file_only_flagged: false,
                 file_preview: None,

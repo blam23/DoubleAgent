@@ -2,6 +2,20 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## Unreleased
+
+### Added
+- **Optional local Tier 2 ONNX judge (`[ml.tier2]`):** In-process ONNX Runtime escalation model supporting both 2-class sequence classifiers (`[batch, 2]`) and single-forward-pass causal LMs (`[batch, seq_len, vocab_size]`, `use_cache=False`) — including fine-tuned `Gradiated/grad` PEFT LoRA models merged and exported via `scripts/export-grad-onnx.py` or `ml-training/train_tier2_grad.py`.
+- **Official Tier 2 model (`da-tier2-qwen05b-v1`, 346 MB):** Fine-tuned `Qwen/Qwen2.5-0.5B-Instruct` LoRA adapter exported with INT4 `MatMulNBits` transformer weights, per-row INT8 embeddings, and a 2-row sliced output head (0.9706 precision, 1.0000 recall, 0.9851 F1, 1.01% FPR, 0.9996 ROC-AUC on the 527-doc held-out test set). Install with `doubleagent ml download --tier 2` or from Settings → Machine learning in the desktop app.
+- **Focused Tier 2 escalation:** Escalates only files in the uncertain Tier 1 band (`escalate_min_score..=escalate_max_score`, default `20..=85`) or with soft static findings at or above `escalate_soft_min_score` (default `30`), never on hard structural/obfuscation findings, and scores at most `max_chunks` (default `3`) chunks overlapping Tier 1's hottest lines and finding lines while preserving Tier 1 per-line heatmaps.
+- **CLI & GUI Tier 2 support:** `doubleagent ml status` reports Tier 2 state, model, architecture, SHA-256, and escalation settings; `doubleagent ml download --tier 2` streams and SHA-256-verifies the model; `doubleagent ml verify` supports `.onnx` files; Desktop Settings adds a Tier 2 download badge/button and configuration card.
+
+### Changed
+- **File-backed ONNX loading & streaming SHA-256:** Tier 1B and Tier 2 ONNX sessions now share a single process-wide ONNX Runtime environment (`OnceLock`), stream-hash files on disk, and load via `commit_from_file` (supporting large models and external `.onnx_data` weights without buffering them in RAM).
+
+### Fixed
+- **Desktop app:** Removed duplicate hover tooltip on the `"Analyzing X / Y (Z%)"` scan progress label (`egui::Label::truncate()` already renders the full text tooltip when elided).
+
 ## v1.4.0
 
 New ML models that understand skills, subagents and slash commands, fewer false positives from the static rules, faster full scans, and the first release that ships the CLI, the desktop app and the VS Code extension together under one version.

@@ -619,8 +619,13 @@ pub struct Tier2Config {
     pub escalate_min_score: u32,
     /// Maximum Tier 1 score (0-100) to escalate to Tier 2 (100 = no upper cap).
     pub escalate_max_score: u32,
-    /// Also escalate when static analysis found soft prose hits (score > 0 and no hard finding).
+    /// Also escalate when static analysis found soft prose hits at or above `escalate_soft_min_score`.
     pub escalate_on_soft_findings: bool,
+    /// Minimum static content score (0-100) required for `escalate_on_soft_findings` to trigger Tier 2.
+    pub escalate_soft_min_score: u32,
+    /// Maximum number of chunks per escalated file to score with Tier 2 (0 = all chunks).
+    /// Chunks overlapping Tier 1's hottest lines and soft static findings are prioritized.
+    pub max_chunks: usize,
     /// Maximum input tokens per chunk passed to the Tier 2 model.
     pub max_length: usize,
     /// Prompt template containing `{text}` (used for causal LM models; ignored for 2-class sequence classifiers).
@@ -640,6 +645,8 @@ impl Default for Tier2Config {
             escalate_min_score: 20,
             escalate_max_score: 85,
             escalate_on_soft_findings: true,
+            escalate_soft_min_score: 30,
+            max_chunks: 3,
             max_length: 512,
             prompt_template: DEFAULT_TIER2_PROMPT.to_string(),
             benign_label: "benign".to_string(),

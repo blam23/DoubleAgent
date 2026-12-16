@@ -11,7 +11,7 @@ DoubleAgent offers four ways to monitor and review agent files continuously: the
 - Shares the same scanner library, config file, and SQLite database as the CLI.
 - Displays live verdicts, findings, and quarantine records (sortable and filterable by time period), supports on-demand scans, pause/resume, trusting repositories, and restoring quarantined files.
 - Stays in the **system tray** when closed. The tray icon shows a live status dot: **green** while monitoring, **yellow** for unread alerts, **red** when paused or stopped. Left-click (or right-click → **Show UI**) reopens the window.
-- Built-in **Settings** page edits, imports, exports, or resets `config.toml` and restarts the watcher automatically.
+- Built-in **Settings** page edits, imports, exports, or resets `config.toml` and restarts the watcher automatically, including downloading/verifying Tier 1A, Tier 1B, and optional Tier 2 ONNX models and tuning Tier 2 escalation thresholds.
 
 ### GUI config (`[gui]`)
 

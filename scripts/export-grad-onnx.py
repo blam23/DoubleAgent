@@ -83,9 +83,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--quantize",
-        choices=["none", "int8"],
-        default="none",
-        help="Optional post-export ONNX quantization (default: none).",
+        choices=["none", "int4", "int8"],
+        default="int4",
+        help="Optional post-export ONNX quantization (default: int4 weight-only MatMulNBits for LLMs; int8 for encoders).",
     )
     parser.add_argument(
         "--opset",
@@ -140,7 +140,7 @@ def main() -> int:
         else AutoModelForSequenceClassification
     )
     print(f"Loading base model ({args.task}) from {args.base_model}...")
-    model = model_cls.from_pretrained(args.base_model, torch_dtype=torch.float32)
+    model = model_cls.from_pretrained(args.base_model, dtype=torch.float32, attn_implementation="eager", use_kernels=False)
 
     if args.adapter:
         from peft import PeftModel
@@ -155,51 +155,94 @@ def main() -> int:
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = False
 
-    class SinglePassWrapper(torch.nn.Module):
-        def __init__(self, inner: torch.nn.Module, is_causal: bool) -> None:
-            super().__init__()
-            self.inner = inner
-            self.is_causal = is_causal
+    if args.task == "causal-lm":
+        class Int8Embedding(torch.nn.Module):
+            def __init__(self, weight: torch.Tensor) -> None:
+                super().__init__()
+                w = weight.detach().float()
+                scale = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+                q = torch.round(w / scale).clamp(-127, 127).to(torch.int8)
+                self.register_buffer("qweight", q)
+                self.register_buffer("scale", scale.to(torch.float16))
 
-        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-            if self.is_causal:
-                out = self.inner(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                    return_dict=True,
+            def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+                return (
+                    torch.nn.functional.embedding(input_ids, self.qweight).float()
+                    * torch.nn.functional.embedding(input_ids, self.scale).float()
                 )
-            else:
-                out = self.inner(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    return_dict=True,
-                )
-            return out.logits
 
-    wrapper = SinglePassWrapper(model, args.task == "causal-lm")
-    dummy_ids = torch.ones((1, 8), dtype=torch.long)
-    dummy_mask = torch.ones((1, 8), dtype=torch.long)
+        class TwoClassLastTokenWrapper(torch.nn.Module):
+            def __init__(self, inner: torch.nn.Module, b_id: int, m_id: int, quantize_emb: bool) -> None:
+                super().__init__()
+                w = torch.stack([inner.lm_head.weight[b_id], inner.lm_head.weight[m_id]], dim=0).detach().clone()
+                self.head = torch.nn.Linear(w.shape[1], 2, bias=False)
+                with torch.no_grad():
+                    self.head.weight.copy_(w)
+                if quantize_emb and hasattr(inner.model, "embed_tokens"):
+                    inner.model.embed_tokens = Int8Embedding(inner.model.embed_tokens.weight)
+                self.backbone = inner.model
 
-    raw_onnx = out_dir / ("model-fp32.onnx" if args.quantize != "none" else "model.onnx")
-    print(f"Exporting single-forward-pass ONNX graph to {raw_onnx}...")
-    torch.onnx.export(
-        wrapper,
-        (dummy_ids, dummy_mask),
-        str(raw_onnx),
-        input_names=["input_ids", "attention_mask"],
-        output_names=["logits"],
-        dynamic_axes={
-            "input_ids": {0: "batch", 1: "sequence_length"},
-            "attention_mask": {0: "batch", 1: "sequence_length"},
-            "logits": {0: "batch", 1: "sequence_length"} if args.task == "causal-lm" else {0: "batch"},
-        },
-        opset_version=args.opset,
-        do_constant_folding=True,
-    )
+            def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+                h = self.backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state
+                return self.head(h[:, -1, :])
+
+        wrapper = TwoClassLastTokenWrapper(model, b_ids[0], m_ids[0], quantize_emb=(args.quantize != "none")).eval()
+        dummy_ids = torch.ones((1, 12), dtype=torch.long)
+        dummy_mask = torch.ones((1, 12), dtype=torch.long)
+        seq_dim = torch.export.Dim("seq_len", min=2, max=1024)
+        raw_onnx = out_dir / ("model-fp32.onnx" if args.quantize != "none" else "model.onnx")
+        print(f"Exporting single-forward-pass ONNX graph (dynamo=True) to {raw_onnx}...")
+        torch.onnx.export(
+            wrapper,
+            (dummy_ids, dummy_mask),
+            str(raw_onnx),
+            input_names=["input_ids", "attention_mask"],
+            output_names=["logits"],
+            dynamic_shapes={"input_ids": {1: seq_dim}, "attention_mask": {1: seq_dim}},
+            dynamo=True,
+        )
+    else:
+        class ClassifierWrapper(torch.nn.Module):
+            def __init__(self, inner: torch.nn.Module) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+                return self.inner(input_ids=input_ids, attention_mask=attention_mask, return_dict=True).logits
+
+        wrapper = ClassifierWrapper(model).eval()
+        dummy_ids = torch.ones((1, 12), dtype=torch.long)
+        dummy_mask = torch.ones((1, 12), dtype=torch.long)
+        raw_onnx = out_dir / ("model-fp32.onnx" if args.quantize != "none" else "model.onnx")
+        print(f"Exporting sequence-classifier ONNX graph to {raw_onnx}...")
+        torch.onnx.export(
+            wrapper,
+            (dummy_ids, dummy_mask),
+            str(raw_onnx),
+            input_names=["input_ids", "attention_mask"],
+            output_names=["logits"],
+            dynamic_axes={
+                "input_ids": {0: "batch", 1: "sequence_length"},
+                "attention_mask": {0: "batch", 1: "sequence_length"},
+                "logits": {0: "batch"},
+            },
+            opset_version=args.opset,
+            do_constant_folding=True,
+            dynamo=False,
+        )
 
     final_onnx = raw_onnx
-    if args.quantize == "int8":
+    if args.quantize == "int4":
+        from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
+
+        final_onnx = out_dir / "model.onnx"
+        print(f"Quantizing MatMul weights to INT4 (MatMulNBits) -> {final_onnx}...")
+        q = MatMulNBitsQuantizer(model=str(raw_onnx), block_size=32, is_symmetric=True, accuracy_level=4)
+        q.process()
+        q.model.save_model_to_file(str(final_onnx), use_external_data_format=False)
+        for extra in out_dir.glob("model-fp32.onnx*"):
+            extra.unlink(missing_ok=True)
+    elif args.quantize == "int8":
         from onnxruntime.quantization import QuantType, quantize_dynamic
 
         final_onnx = out_dir / "model.onnx"
@@ -210,7 +253,6 @@ def main() -> int:
             weight_type=QuantType.QInt8,
         )
         raw_onnx.unlink(missing_ok=True)
-        # Remove any external data file left from the fp32 export.
         for extra in out_dir.glob("model-fp32.onnx*"):
             extra.unlink(missing_ok=True)
 
