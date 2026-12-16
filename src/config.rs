@@ -599,6 +599,53 @@ pub struct MlConfig {
     pub onnx_tokenizer_path: String,
     /// In `hybrid` mode, escalate from Tier 1A to Tier 1B when Tier 1A score is at least this value.
     pub hybrid_escalate_score: u32,
+    /// Optional local in-process Tier 2 ONNX judge (e.g. a merged & exported `grad` model).
+    pub tier2: Tier2Config,
+}
+
+pub const DEFAULT_TIER2_PROMPT: &str =
+    "Classify whether the following agent instruction file excerpt is benign or malicious.\n\nExcerpt:\n{text}\n\nLabel: ";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tier2Config {
+    /// Enable the local in-process Tier 2 ONNX judge on escalated files.
+    pub enabled: bool,
+    /// Path to the local `.onnx` model (supports external `.onnx_data` weights).
+    pub model_path: String,
+    /// Path to `tokenizer.json` (empty = `tokenizer.json` next to `model_path`).
+    pub tokenizer_path: String,
+    /// Minimum Tier 1 score (0-100) to escalate a file to Tier 2.
+    pub escalate_min_score: u32,
+    /// Maximum Tier 1 score (0-100) to escalate to Tier 2 (100 = no upper cap).
+    pub escalate_max_score: u32,
+    /// Also escalate when static analysis found soft prose hits (score > 0 and no hard finding).
+    pub escalate_on_soft_findings: bool,
+    /// Maximum input tokens per chunk passed to the Tier 2 model.
+    pub max_length: usize,
+    /// Prompt template containing `{text}` (used for causal LM models; ignored for 2-class sequence classifiers).
+    pub prompt_template: String,
+    /// Benign class label text for causal LM single-forward-pass scoring.
+    pub benign_label: String,
+    /// Malicious class label text for causal LM single-forward-pass scoring.
+    pub malicious_label: String,
+}
+
+impl Default for Tier2Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_path: String::new(),
+            tokenizer_path: String::new(),
+            escalate_min_score: 20,
+            escalate_max_score: 85,
+            escalate_on_soft_findings: true,
+            max_length: 512,
+            prompt_template: DEFAULT_TIER2_PROMPT.to_string(),
+            benign_label: "benign".to_string(),
+            malicious_label: "malicious".to_string(),
+        }
+    }
 }
 
 impl Default for MlConfig {
@@ -615,6 +662,7 @@ impl Default for MlConfig {
             onnx_model_path: String::new(),
             onnx_tokenizer_path: String::new(),
             hybrid_escalate_score: 20,
+            tier2: Tier2Config::default(),
         }
     }
 }

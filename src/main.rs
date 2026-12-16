@@ -834,6 +834,25 @@ fn run() -> Result<i32> {
                         println!("tier1b_path:      {}", p.display());
                     }
                 }
+                if engine.has_tier2() {
+                    println!("tier2_model:      {}", engine.tier2_model_id().unwrap_or("none"));
+                    if let Some(kind) = engine.tier2_kind() {
+                        println!("tier2_kind:       {}", kind.as_str());
+                    }
+                    println!("tier2_sha256:     {}", engine.tier2_model_sha256().unwrap_or("none"));
+                    if let Some(p) = engine.tier2_source_path() {
+                        println!("tier2_path:       {}", p.display());
+                    }
+                } else {
+                    println!(
+                        "tier2_state:      {}",
+                        if cfg.ml.tier2.enabled {
+                            "configured (not loaded)"
+                        } else {
+                            "disabled"
+                        }
+                    );
+                }
                 println!("boost_threshold:  {}", cfg.ml.boost_threshold);
                 println!("dampen_threshold: {}", cfg.ml.dampen_threshold);
                 println!("min_confidence:   {}", cfg.ml.min_confidence);

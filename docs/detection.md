@@ -41,3 +41,13 @@ Alongside deterministic rules, DoubleAgent runs an **embedded, pure-Rust Tier 1A
   - **Bounded FP dampening:** High-confidence benign signals (`score <= 15`) can reduce non-critical soft-prose scores by at most `ml.max_dampen = 25` while keeping original findings visible.
   - **Hard-finding immunity:** ML can **never** dampen structural, obfuscation, config, attack-chain, or anti-scanner findings (`UC*`, `B64*`, `HEX*`, `HT*`, `AC*`, `CH*`, `OV*`, `OB001`, `PI006`, `TAG:*`, `B64:*`).
 - **Config & CLI:** Tune or disable under `[ml]` in `config.toml`, disable per-run with `--no-ml`, download/verify the official model from [Hugging Face (`Blam23/DoubleAgent`)](https://huggingface.co/Blam23/DoubleAgent) with `doubleagent ml download` / `doubleagent ml verify`, or inspect status with `doubleagent ml status`. Release archives bundle the model under `models/`; if no model is present locally, or the one found fails to load, DoubleAgent warns and falls back to static rules only. `ML001` can be switched off like any other rule, globally or per path, with `disabled_rules` (the ML score and dampening still apply). Pure machine configs (like `package.json` or `mcp.json`) are skipped automatically.
+
+## Optional Tier 2 ONNX judge (local causal LM or classifier)
+
+For harder borderline prose files, DoubleAgent can escalate from Tier 1A/1B to a local, in-process **Tier 2 ONNX model** under `[ml.tier2]` (disabled by default; zero network calls or external servers).
+
+- **Supported architectures:** Auto-detected from the ONNX output tensor rank:
+  - **2-class sequence classifier** (`[batch, 2]` logits)
+  - **Single-forward-pass causal LM** (`[batch, seq_len, vocab_size]` logits, exported with `use_cache=False`) — formats each chunk with `prompt_template`, runs one forward pass without autoregressive decoding, and softmaxes the last-token logits for `benign_label` vs `malicious_label`.
+- **Exporting a `Gradiated/grad` model:** Use `scripts/export-grad-onnx.py` to merge a `grad` PEFT adapter (or `.grad.tar.gz` bundle) into its base Hugging Face model, export a single-forward-pass ONNX graph (with optional INT8 quantization), and generate the `[ml.tier2]` snippet for `config.toml`.
+- **Escalation & latency:** Tier 2 only runs when Tier 1 lands in the configured escalation band (`escalate_min_score..=escalate_max_score`) or when static analysis produces soft findings (`escalate_on_soft_findings = true`), never on hard structural/obfuscation findings, and never for per-line GUI heatmaps (which stay on Tier 1A/1B).

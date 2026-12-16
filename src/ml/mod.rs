@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::analyzer::StaticResult;
-use crate::config::{self, MlConfig, MlMode, Thresholds};
+use crate::config::{self, MlConfig, MlMode, Thresholds, Tier2Config};
 use crate::model::{Finding, MlAssessment, Severity};
 
 use linear::{LinearModel, Prediction};
@@ -250,6 +250,8 @@ pub struct MlEngine {
     source_path: Option<PathBuf>,
     onnx: Option<Arc<onnx::OnnxModel>>,
     onnx_source_path: Option<PathBuf>,
+    tier2: Option<Arc<onnx::Tier2OnnxModel>>,
+    tier2_source_path: Option<PathBuf>,
 }
 
 impl MlEngine {
@@ -299,6 +301,13 @@ impl MlEngine {
             }
         };
 
+        let (tier2, tier2_source_path) = if cfg.enabled && cfg.mode != MlMode::Off && cfg.tier2.enabled {
+            let mp = PathBuf::from(cfg.tier2.model_path.trim());
+            (Some(onnx::Tier2OnnxModel::from_config(&cfg.tier2)?), Some(mp))
+        } else {
+            (None, None)
+        };
+
         Ok(MlEngine {
             cfg: cfg.clone(),
             thresholds: thresholds.clone(),
@@ -306,6 +315,8 @@ impl MlEngine {
             source_path,
             onnx,
             onnx_source_path,
+            tier2,
+            tier2_source_path,
         })
     }
 
@@ -318,15 +329,21 @@ impl MlEngine {
             source_path: None,
             onnx: None,
             onnx_source_path: None,
+            tier2: None,
+            tier2_source_path: None,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.onnx.is_some() || self.model.is_some()
+        self.tier2.is_some() || self.onnx.is_some() || self.model.is_some()
     }
 
     pub fn has_onnx(&self) -> bool {
         self.onnx.is_some()
+    }
+
+    pub fn has_tier2(&self) -> bool {
+        self.tier2.is_some()
     }
 
     pub fn source_path(&self) -> Option<&Path> {
@@ -337,6 +354,10 @@ impl MlEngine {
         self.onnx_source_path.as_deref()
     }
 
+    pub fn tier2_source_path(&self) -> Option<&Path> {
+        self.tier2_source_path.as_deref()
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         self.model.as_deref().map(|m| m.model_id.as_str())
     }
@@ -345,12 +366,24 @@ impl MlEngine {
         self.onnx.as_deref().map(|m| m.model_id.as_str())
     }
 
+    pub fn tier2_model_id(&self) -> Option<&str> {
+        self.tier2.as_deref().map(|m| m.model_id.as_str())
+    }
+
+    pub fn tier2_kind(&self) -> Option<onnx::Tier2Kind> {
+        self.tier2.as_deref().map(|m| m.kind)
+    }
+
     pub fn model_sha256(&self) -> Option<&str> {
         self.model.as_deref().map(|m| m.sha256.as_str())
     }
 
     pub fn onnx_model_sha256(&self) -> Option<&str> {
         self.onnx.as_deref().map(|m| m.sha256.as_str())
+    }
+
+    pub fn tier2_model_sha256(&self) -> Option<&str> {
+        self.tier2.as_deref().map(|m| m.sha256.as_str())
     }
 
     pub fn feature_count(&self) -> usize {
@@ -365,6 +398,9 @@ impl MlEngine {
         }
         if let Some(o) = &self.onnx {
             parts.push(format!("{}:{}", o.model_id, &o.sha256[..16.min(o.sha256.len())]));
+        }
+        if let Some(t2) = &self.tier2 {
+            parts.push(format!("{}:{}", t2.model_id, &t2.sha256[..16.min(t2.sha256.len())]));
         }
         if parts.is_empty() {
             "off".to_string()
@@ -503,16 +539,13 @@ impl MlEngine {
     }
 
     fn predict(&self, text: &str, static_score: u32, hard: bool) -> Option<(String, Prediction)> {
-        match self.cfg.mode {
-            MlMode::Off => None,
-            MlMode::Linear => {
-                let m = self.model.as_deref()?;
-                Some((m.model_id.clone(), m.score(text)))
-            }
-            MlMode::Onnx => {
-                let o = self.onnx.as_deref()?;
-                o.score(text).ok().map(|p| (o.model_id.clone(), p))
-            }
+        let t1 = match self.cfg.mode {
+            MlMode::Off => return None,
+            MlMode::Linear => self.model.as_deref().map(|m| (m.model_id.clone(), m.score(text))),
+            MlMode::Onnx => self
+                .onnx
+                .as_deref()
+                .and_then(|o| o.score(text).ok().map(|p| (o.model_id.clone(), p))),
             MlMode::Hybrid => {
                 let t1a = self.model.as_deref().map(|m| (m.model_id.clone(), m.score(text)));
                 if let Some(o) = self.onnx.as_deref() {
@@ -522,13 +555,49 @@ impl MlEngine {
                     };
                     if escalate {
                         if let Ok(p) = o.score(text) {
-                            return Some((o.model_id.clone(), p));
+                            return self.maybe_escalate_tier2(text, Some((o.model_id.clone(), p)), static_score, hard);
                         }
                     }
                 }
                 t1a
             }
+        };
+        self.maybe_escalate_tier2(text, t1, static_score, hard)
+    }
+
+    fn maybe_escalate_tier2(
+        &self,
+        text: &str,
+        t1: Option<(String, Prediction)>,
+        static_score: u32,
+        hard: bool,
+    ) -> Option<(String, Prediction)> {
+        if let Some(t2) = self.tier2.as_deref() {
+            let t1_score = t1.as_ref().map(|(_, p)| p.score);
+            if should_escalate_tier2(&self.cfg.tier2, t1_score, static_score, hard) {
+                if let Ok(mut p) = t2.score(text) {
+                    // Reuse Tier 1 per-line heat when available so GUI/reports keep line attribution
+                    // without running the heavier Tier 2 model on every individual line.
+                    if p.line_heat.is_empty() {
+                        if let Some((_, t1_pred)) = &t1 {
+                            p.line_heat = t1_pred.line_heat.clone();
+                        }
+                    }
+                    return Some((t2.model_id.clone(), p));
+                }
+            }
         }
+        t1
+    }
+}
+
+pub(crate) fn should_escalate_tier2(cfg: &Tier2Config, tier1_score: Option<u32>, static_score: u32, hard: bool) -> bool {
+    if hard {
+        return false;
+    }
+    match tier1_score {
+        None => true,
+        Some(s) => (s >= cfg.escalate_min_score && s <= cfg.escalate_max_score) || (cfg.escalate_on_soft_findings && static_score > 0),
     }
 }
 
@@ -694,5 +763,56 @@ mod tests {
         engine.refuse(Path::new("AGENTS.md"), &mut ml, &mut stat);
         assert_eq!(ml.adjustment, 0);
         assert_eq!(stat.score, 0);
+    }
+
+    #[test]
+    fn tier2_escalation_respects_band_soft_findings_and_hard_immunity() {
+        let cfg = Tier2Config::default();
+        // Hard findings never escalate to Tier 2.
+        assert!(!should_escalate_tier2(&cfg, Some(50), 60, true));
+        assert!(!should_escalate_tier2(&cfg, None, 60, true));
+        // No Tier 1 score -> escalate.
+        assert!(should_escalate_tier2(&cfg, None, 0, false));
+        // Below band and no static score -> stay on Tier 1.
+        assert!(!should_escalate_tier2(&cfg, Some(5), 0, false));
+        // Inside band (20..=85) -> escalate.
+        assert!(should_escalate_tier2(&cfg, Some(20), 0, false));
+        assert!(should_escalate_tier2(&cfg, Some(60), 0, false));
+        assert!(should_escalate_tier2(&cfg, Some(85), 0, false));
+        // Above band and no static score -> Tier 1 already decisive.
+        assert!(!should_escalate_tier2(&cfg, Some(95), 0, false));
+        // Soft static finding triggers escalation even when Tier 1 score is low.
+        assert!(should_escalate_tier2(&cfg, Some(5), 25, false));
+        let mut no_soft = cfg.clone();
+        no_soft.escalate_on_soft_findings = false;
+        assert!(!should_escalate_tier2(&no_soft, Some(5), 25, false));
+    }
+
+    #[test]
+    fn tier2_config_deserializes_with_defaults_and_overrides() {
+        let empty: MlConfig = toml::from_str("").unwrap();
+        assert!(!empty.tier2.enabled);
+        assert_eq!(empty.tier2.benign_label, "benign");
+        assert_eq!(empty.tier2.malicious_label, "malicious");
+        assert_eq!(empty.tier2.max_length, 512);
+
+        let custom: MlConfig = toml::from_str(
+            r#"
+            [tier2]
+            enabled = true
+            model_path = "/models/grad-qwen.onnx"
+            escalate_min_score = 15
+            escalate_max_score = 90
+            benign_label = "safe"
+            malicious_label = "unsafe"
+            "#,
+        )
+        .unwrap();
+        assert!(custom.tier2.enabled);
+        assert_eq!(custom.tier2.model_path, "/models/grad-qwen.onnx");
+        assert_eq!(custom.tier2.escalate_min_score, 15);
+        assert_eq!(custom.tier2.escalate_max_score, 90);
+        assert_eq!(custom.tier2.benign_label, "safe");
+        assert_eq!(custom.tier2.malicious_label, "unsafe");
     }
 }
