@@ -51,7 +51,7 @@ For maximum accuracy on borderline prose files, you can also opt in to the **Tie
 - Run `doubleagent ml download --tier 2` (or click **Download Tier 2 ONNX (346 MB)** in **Settings → Machine learning**) and set `[ml.tier2] enabled = true`.
 - **Resource note:** Tier 2 uses noticeably more memory (~500–700 MB while active) and time (~250 ms per escalated chunk on CPU) during scans. To keep overhead low, it only runs on uncertain Tier 1 scores (`20..=85`) or medium+ soft static findings (`>= 30`), caps scoring at the top 3 focused chunks per file, loads lazily on demand, and unloads automatically when scans finish.
 
-All downloads are verified against pinned SHA-256 hashes before installation. When building from source, run `doubleagent ml download --tier all` to install Tier 1A and Tier 1B.
+All downloads are verified against pinned SHA-256 hashes before installation. When building from source, run `doubleagent ml download --tier hybrid` to install Tier 1A and Tier 1B (or `--tier all` for Tier 1A, 1B, and 2).
 
 ## Quick start
 

@@ -299,13 +299,13 @@ enum MlCmd {
     Status,
     /// Download and SHA-256-verify ML models from Hugging Face.
     Download {
-        /// Which tier to download: "1a" (default, 285 KB linear), "1b" (22 MB INT8 ONNX), "2" (346 MB Tier 2 ONNX), or "all" (1a + 1b).
+        /// Which tier to download: "1a" (default, 285 KB linear), "1b" (22 MB INT8 ONNX), "2" (346 MB Tier 2 ONNX), "hybrid" (1a + 1b), or "all" (1a + 1b + 2).
         #[arg(long, default_value = "1a")]
         tier: String,
         /// Re-download even if a verified copy is already installed.
         #[arg(long)]
         force: bool,
-        /// Write the model to a custom path (tier 1a) or directory (tier 1b, 2 and all).
+        /// Write the model to a custom path (tier 1a) or directory (tier 1b, 2, hybrid and all).
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
@@ -903,7 +903,7 @@ fn run() -> Result<i32> {
                         println!("Already installed and verified: {} and {}", mp.display(), tp.display());
                     }
                 }
-                "all" | "hybrid" => {
+                "hybrid" => {
                     let linear_dest = output.as_deref().map(|d| d.join(ml::DEFAULT_MODEL_FILE));
                     let (path, _, downloaded) = ml::download_default_model(linear_dest.as_deref(), *force)?;
                     println!(
@@ -919,7 +919,30 @@ fn run() -> Result<i32> {
                         tp.display()
                     );
                 }
-                other => bail!("unknown tier '{other}' (expected 1a, 1b, 2, or all)"),
+                "all" => {
+                    let linear_dest = output.as_deref().map(|d| d.join(ml::DEFAULT_MODEL_FILE));
+                    let (path, _, downloaded) = ml::download_default_model(linear_dest.as_deref(), *force)?;
+                    println!(
+                        "Tier 1A: {} ({})",
+                        if downloaded { "downloaded" } else { "verified" },
+                        path.display()
+                    );
+                    let (mp, tp, downloaded) = ml::download_onnx_model(output.as_deref(), *force)?;
+                    println!(
+                        "Tier 1B: {} ({}, {})",
+                        if downloaded { "downloaded" } else { "verified" },
+                        mp.display(),
+                        tp.display()
+                    );
+                    let (mp2, tp2, downloaded2) = ml::download_tier2_model(output.as_deref(), *force)?;
+                    println!(
+                        "Tier 2:  {} ({}, {})",
+                        if downloaded2 { "downloaded" } else { "verified" },
+                        mp2.display(),
+                        tp2.display()
+                    );
+                }
+                other => bail!("unknown tier '{other}' (expected 1a, 1b, 2, hybrid, or all)"),
             },
             MlCmd::Verify { file } => {
                 let path = match file {
