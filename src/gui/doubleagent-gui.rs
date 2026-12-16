@@ -615,7 +615,10 @@ fn build_preview(report: &Report, cfg: &Config, ml_cache: &Mutex<Option<Arc<MlEn
         let engine = {
             let mut cached = ml_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cached.is_none() {
-                *cached = MlEngine::new(&cfg.ml, &cfg.policy.thresholds).ok().map(Arc::new);
+                // File previews only run Tier 1A/1B per-line heatmaps; never load Tier 2 here.
+                let mut preview_cfg = cfg.ml.clone();
+                preview_cfg.tier2.enabled = false;
+                *cached = MlEngine::new(&preview_cfg, &cfg.policy.thresholds).ok().map(Arc::new);
             }
             cached.clone()
         };

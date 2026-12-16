@@ -33,9 +33,9 @@ Check a download against `SHA256SUMS`, or confirm it was built by this repositor
 
 The binaries aren't code-signed. Windows SmartScreen may warn on first run ("More info" → "Run anyway"), and macOS blocks a downloaded binary until you clear its quarantine flag: `xattr -d com.apple.quarantine doubleagent doubleagent-lsp`. The Linux binaries need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 and later), and the macOS binaries macOS 13.4 or newer.
 
-### Local ML models (Tier 1A & Tier 1B)
+### Local ML models (Tier 1A, Tier 1B & optional Tier 2)
 
-Every build can run Tier 1B (the ONNX Runtime is built in), but its model is an optional download. Release archives bundle the fast **Tier 1A** linear classifier (`da-linear-v2`, 285 KB, <1 ms/file) under `models/` so offline ML works out of the box.
+Every build can run ONNX models (ONNX Runtime is built in), but the ONNX models are optional downloads. Release archives bundle the fast **Tier 1A** linear classifier (`da-linear-v2`, 285 KB, <1 ms/file) under `models/` so offline ML works out of the box.
 
 For stronger semantic detection and fewer false positives on benign docs, you can optionally download the **Tier 1B** quantized INT8 transformer (`da-onnx-v2`, 22 MB, ~9 ms/file on CPU) from [Hugging Face (`Blam23/DoubleAgent`)](https://huggingface.co/Blam23/DoubleAgent):
 
@@ -47,7 +47,11 @@ For stronger semantic detection and fewer false positives on benign docs, you ca
   Then set `mode = "hybrid"` (fast Tier 1A escalating to Tier 1B) or `mode = "onnx"` under `[ml]` in `config.toml`.
 - **Desktop app (`doubleagent-gui`):** Open **Settings → Machine learning**, click **Download Tier 1B ONNX (22 MB)**, choose **Hybrid** or **ONNX** under **Classifier mode**, and click **Save & apply**.
 
-All downloads are verified against pinned SHA-256 hashes before installation. When building from source, run `doubleagent ml download --tier all` to install both models.
+For maximum accuracy on borderline prose files, you can also opt in to the **Tier 2** local ONNX judge (`da-tier2-qwen05b-v1`, 346 MB INT4+INT8):
+- Run `doubleagent ml download --tier 2` (or click **Download Tier 2 ONNX (346 MB)** in **Settings → Machine learning**) and set `[ml.tier2] enabled = true`.
+- **Resource note:** Tier 2 uses noticeably more memory (~500–700 MB while active) and time (~250 ms per escalated chunk on CPU) during scans. To keep overhead low, it only runs on uncertain Tier 1 scores (`20..=85`) or medium+ soft static findings (`>= 30`), caps scoring at the top 3 focused chunks per file, loads lazily on demand, and unloads automatically when scans finish.
+
+All downloads are verified against pinned SHA-256 hashes before installation. When building from source, run `doubleagent ml download --tier all` to install Tier 1A and Tier 1B.
 
 ## Quick start
 

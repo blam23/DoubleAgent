@@ -293,19 +293,28 @@ impl Tier2Kind {
     }
 }
 
-/// Tier 2 local ONNX judge supporting both 2-class sequence classifiers and single-forward-pass
-/// causal LMs (e.g. a `Gradiated/grad` model merged and exported with `use_cache=False`).
-pub struct Tier2OnnxModel {
-    pub model_id: String,
-    pub sha256: String,
-    pub kind: Tier2Kind,
-    session: Mutex<Session>,
+struct Tier2Runtime {
+    kind: Tier2Kind,
+    session: Session,
     tokenizer: Tokenizer,
     needs_position_ids: bool,
     needs_token_type_ids: bool,
-    prompt_template: String,
     benign_token_id: usize,
     malicious_token_id: usize,
+}
+
+/// Tier 2 local ONNX judge supporting both 2-class sequence classifiers and single-forward-pass
+/// causal LMs (e.g. a `Gradiated/grad` model merged and exported with `use_cache=False`).
+///
+/// Loads its ONNX session and tokenizer lazily on the first escalated file and releases them
+/// via [`Self::unload`] when idle so long-running monitors do not keep hundreds of MB resident.
+pub struct Tier2OnnxModel {
+    pub model_id: String,
+    pub sha256: String,
+    model_path: PathBuf,
+    tokenizer_path: PathBuf,
+    cfg: Tier2Config,
+    runtime: Mutex<Option<Tier2Runtime>>,
 }
 
 impl Tier2OnnxModel {
@@ -323,6 +332,9 @@ impl Tier2OnnxModel {
     }
 
     pub fn from_paths(model_path: &Path, tokenizer_path: &Path, cfg: &Tier2Config) -> Result<Arc<Tier2OnnxModel>> {
+        if !tokenizer_path.is_file() {
+            bail!("Tier 2 tokenizer not found: {}", tokenizer_path.display());
+        }
         let sha256 = hash_file_streaming(model_path)?;
         let model_id = model_path
             .file_stem()
@@ -330,9 +342,32 @@ impl Tier2OnnxModel {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "da-tier2".to_string());
 
-        let max_len = cfg.max_length.clamp(32, 8192);
-        let mut tokenizer =
-            Tokenizer::from_file(tokenizer_path).map_err(|e| anyhow!("loading Tier 2 tokenizer {}: {e}", tokenizer_path.display()))?;
+        Ok(Arc::new(Tier2OnnxModel {
+            model_id,
+            sha256,
+            model_path: model_path.to_path_buf(),
+            tokenizer_path: tokenizer_path.to_path_buf(),
+            cfg: cfg.clone(),
+            runtime: Mutex::new(None),
+        }))
+    }
+
+    /// Returns the detected model architecture if the runtime is currently loaded in memory.
+    pub fn kind(&self) -> Option<Tier2Kind> {
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.kind)
+    }
+
+    /// Release the ONNX Runtime session, CPU memory arena, and tokenizer from memory.
+    /// The next escalated file will transparently reload them from disk.
+    pub fn unload(&self) {
+        let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    fn load_runtime(&self) -> Result<Tier2Runtime> {
+        let max_len = self.cfg.max_length.clamp(32, 8192);
+        let mut tokenizer = Tokenizer::from_file(&self.tokenizer_path)
+            .map_err(|e| anyhow!("loading Tier 2 tokenizer {}: {e}", self.tokenizer_path.display()))?;
         tokenizer
             .with_truncation(Some(TruncationParams {
                 max_length: max_len,
@@ -347,8 +382,8 @@ impl Tier2OnnxModel {
             .map_err(|e| anyhow!("creating ONNX session builder: {e}"))?
             .with_intra_threads(2)
             .map_err(|e| anyhow!("setting ONNX threads: {e}"))?
-            .commit_from_file(model_path)
-            .map_err(|e| anyhow!("loading Tier 2 ONNX model {}: {e}", model_path.display()))?;
+            .commit_from_file(&self.model_path)
+            .map_err(|e| anyhow!("loading Tier 2 ONNX model {}: {e}", self.model_path.display()))?;
 
         let mut needs_position_ids = false;
         let mut needs_token_type_ids = false;
@@ -357,7 +392,7 @@ impl Tier2OnnxModel {
             if name.starts_with("past_key_values") {
                 bail!(
                     "Tier 2 ONNX model {} expects KV-cache input `{name}`; export without cache (use_cache=False) for single-forward-pass scoring",
-                    model_path.display()
+                    self.model_path.display()
                 );
             }
             if name == "position_ids" {
@@ -367,24 +402,21 @@ impl Tier2OnnxModel {
             }
         }
 
-        let kind = detect_output_kind(&session, model_path)?;
+        let kind = detect_output_kind(&session, &self.model_path)?;
         let (benign_token_id, malicious_token_id) = match kind {
-            Tier2Kind::CausalLm => resolve_label_tokens(&tokenizer, &cfg.benign_label, &cfg.malicious_label)?,
+            Tier2Kind::CausalLm => resolve_label_tokens(&tokenizer, &self.cfg.benign_label, &self.cfg.malicious_label)?,
             Tier2Kind::Classifier => (0, 1),
         };
 
-        Ok(Arc::new(Tier2OnnxModel {
-            model_id,
-            sha256,
+        Ok(Tier2Runtime {
             kind,
-            session: Mutex::new(session),
+            session,
             tokenizer,
             needs_position_ids,
             needs_token_type_ids,
-            prompt_template: cfg.prompt_template.clone(),
             benign_token_id,
             malicious_token_id,
-        }))
+        })
     }
 
     /// Score a document over overlapping chunks using max-chunk probability.
@@ -408,10 +440,16 @@ impl Tier2OnnxModel {
         }
 
         let selected = select_focused_chunks(&chunks, focus_lines, max_chunks);
+        let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(self.load_runtime()?);
+        }
+        let rt = guard.as_mut().expect("Tier2Runtime initialized");
+
         let mut best_idx = selected[0];
         let mut best_p = 0.0f64;
         for (pos, &idx) in selected.iter().enumerate() {
-            let p = self.score_chunk(&chunks[idx].2)?;
+            let p = score_chunk_with_runtime(rt, &self.cfg.prompt_template, &chunks[idx].2)?;
             if pos == 0 || p > best_p {
                 best_p = p;
                 best_idx = idx;
@@ -421,53 +459,51 @@ impl Tier2OnnxModel {
         let top_lines = Some((chunks[best_idx].0, chunks[best_idx].1));
         Ok(probability_to_prediction(best_p, top_lines, Vec::new()))
     }
+}
 
-    fn score_chunk(&self, chunk: &str) -> Result<f64> {
-        let input_text = if !self.prompt_template.trim().is_empty() {
-            Cow::Owned(render_prompt(&self.prompt_template, chunk))
-        } else {
-            Cow::Borrowed(chunk)
-        };
-        let encoding = self
-            .tokenizer
-            .encode(input_text.as_ref(), true)
-            .map_err(|e| anyhow!("tokenizing Tier 2 input: {e}"))?;
-        let seq_len = encoding.len();
-        if seq_len == 0 {
-            return Ok(0.0);
-        }
-
-        let input_ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
-        let attention_mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
-
-        let ids_tensor = Tensor::from_array(([1usize, seq_len], input_ids)).map_err(|e| anyhow!("building input_ids tensor: {e}"))?;
-        let mask_tensor =
-            Tensor::from_array(([1usize, seq_len], attention_mask)).map_err(|e| anyhow!("building attention_mask tensor: {e}"))?;
-
-        let mut inputs: Vec<(Cow<'static, str>, SessionInputValue<'_>)> = Vec::with_capacity(4);
-        inputs.push((Cow::Borrowed("input_ids"), SessionInputValue::from(ids_tensor)));
-        inputs.push((Cow::Borrowed("attention_mask"), SessionInputValue::from(mask_tensor)));
-
-        if self.needs_position_ids {
-            let pos_ids: Vec<i64> = (0..seq_len as i64).collect();
-            let pos_tensor = Tensor::from_array(([1usize, seq_len], pos_ids)).map_err(|e| anyhow!("building position_ids tensor: {e}"))?;
-            inputs.push((Cow::Borrowed("position_ids"), SessionInputValue::from(pos_tensor)));
-        }
-        if self.needs_token_type_ids {
-            let type_ids = vec![0i64; seq_len];
-            let type_tensor =
-                Tensor::from_array(([1usize, seq_len], type_ids)).map_err(|e| anyhow!("building token_type_ids tensor: {e}"))?;
-            inputs.push((Cow::Borrowed("token_type_ids"), SessionInputValue::from(type_tensor)));
-        }
-
-        let mut sess = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let outputs = sess.run(inputs).map_err(|e| anyhow!("running Tier 2 ONNX inference: {e}"))?;
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("extracting Tier 2 ONNX logits: {e}"))?;
-        let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
-        extract_malicious_prob(&dims, data, self.kind, seq_len, self.benign_token_id, self.malicious_token_id)
+fn score_chunk_with_runtime(rt: &mut Tier2Runtime, prompt_template: &str, chunk: &str) -> Result<f64> {
+    let input_text = if !prompt_template.trim().is_empty() {
+        Cow::Owned(render_prompt(prompt_template, chunk))
+    } else {
+        Cow::Borrowed(chunk)
+    };
+    let encoding = rt
+        .tokenizer
+        .encode(input_text.as_ref(), true)
+        .map_err(|e| anyhow!("tokenizing Tier 2 input: {e}"))?;
+    let seq_len = encoding.len();
+    if seq_len == 0 {
+        return Ok(0.0);
     }
+
+    let input_ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+    let attention_mask: Vec<i64> = encoding.get_attention_mask().iter().map(|&x| x as i64).collect();
+
+    let ids_tensor = Tensor::from_array(([1usize, seq_len], input_ids)).map_err(|e| anyhow!("building input_ids tensor: {e}"))?;
+    let mask_tensor =
+        Tensor::from_array(([1usize, seq_len], attention_mask)).map_err(|e| anyhow!("building attention_mask tensor: {e}"))?;
+
+    let mut inputs: Vec<(Cow<'static, str>, SessionInputValue<'_>)> = Vec::with_capacity(4);
+    inputs.push((Cow::Borrowed("input_ids"), SessionInputValue::from(ids_tensor)));
+    inputs.push((Cow::Borrowed("attention_mask"), SessionInputValue::from(mask_tensor)));
+
+    if rt.needs_position_ids {
+        let pos_ids: Vec<i64> = (0..seq_len as i64).collect();
+        let pos_tensor = Tensor::from_array(([1usize, seq_len], pos_ids)).map_err(|e| anyhow!("building position_ids tensor: {e}"))?;
+        inputs.push((Cow::Borrowed("position_ids"), SessionInputValue::from(pos_tensor)));
+    }
+    if rt.needs_token_type_ids {
+        let type_ids = vec![0i64; seq_len];
+        let type_tensor = Tensor::from_array(([1usize, seq_len], type_ids)).map_err(|e| anyhow!("building token_type_ids tensor: {e}"))?;
+        inputs.push((Cow::Borrowed("token_type_ids"), SessionInputValue::from(type_tensor)));
+    }
+
+    let outputs = rt.session.run(inputs).map_err(|e| anyhow!("running Tier 2 ONNX inference: {e}"))?;
+    let (shape, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| anyhow!("extracting Tier 2 ONNX logits: {e}"))?;
+    let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+    extract_malicious_prob(&dims, data, rt.kind, seq_len, rt.benign_token_id, rt.malicious_token_id)
 }
 
 fn detect_output_kind(session: &Session, model_path: &Path) -> Result<Tier2Kind> {

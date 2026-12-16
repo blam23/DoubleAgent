@@ -843,9 +843,10 @@ fn run() -> Result<i32> {
                 println!("tier2_enabled:    {}", cfg.ml.tier2.enabled);
                 if engine.has_tier2() {
                     println!("tier2_model:      {}", engine.tier2_model_id().unwrap_or("none"));
-                    if let Some(kind) = engine.tier2_kind() {
-                        println!("tier2_kind:       {}", kind.as_str());
-                    }
+                    println!(
+                        "tier2_kind:       {}",
+                        engine.tier2_kind().map(|k| k.as_str()).unwrap_or("lazy (unloaded)")
+                    );
                     println!("tier2_sha256:     {}", engine.tier2_model_sha256().unwrap_or("none"));
                     if let Some(p) = engine.tier2_source_path() {
                         println!("tier2_path:       {}", p.display());

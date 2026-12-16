@@ -434,7 +434,14 @@ impl MlEngine {
     }
 
     pub fn tier2_kind(&self) -> Option<onnx::Tier2Kind> {
-        self.tier2.as_deref().map(|m| m.kind)
+        self.tier2.as_deref().and_then(|m| m.kind())
+    }
+
+    /// Release lazy-loaded heavy models (Tier 2 ONNX session + tokenizer) when idle.
+    pub fn unload_tier2(&self) {
+        if let Some(t2) = self.tier2.as_deref() {
+            t2.unload();
+        }
     }
 
     pub fn model_sha256(&self) -> Option<&str> {
