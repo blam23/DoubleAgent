@@ -11,6 +11,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Changed
 - **File-backed ONNX loading & streaming SHA-256:** ONNX models now stream-hash on disk, share a single process-wide ONNX Runtime environment, and load via `commit_from_file` (supporting large models and external `.onnx_data` weights without buffering them in RAM).
+- **CI & release dependencies:** Updated `actions/attest-build-provenance` (2.4.0 → 4.2.2), `actions/cache` (5.1.0 → 6.1.0), and `semver` (7.8.5 → 7.8.6) in `vscode-extension/package-lock.json`.
 
 ### Fixed
 - **Model downloads:** A failed or interrupted download now removes its `.tmp` file, and download timeouts scale with the model size.
