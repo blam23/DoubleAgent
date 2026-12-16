@@ -1794,6 +1794,9 @@ fn options_form(
                     ui.add_space(12.0);
                     ui.label(RichText::new("Max chunks:").size(12.5).color(p.text_secondary));
                     number(ui, &mut draft.cfg.ml.tier2.max_chunks, 0..=64, "");
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Unload when idle:").size(12.5).color(p.text_secondary));
+                    number(ui, &mut draft.cfg.ml.tier2.idle_unload_secs, 0..=3600, " s");
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {

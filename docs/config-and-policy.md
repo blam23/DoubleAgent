@@ -36,7 +36,8 @@ escalate_max_score = 85          # maximum Tier 1 score (0-100) to escalate to T
 escalate_on_soft_findings = true # also escalate soft static findings at or above escalate_soft_min_score
 escalate_soft_min_score = 30     # minimum static content score for soft-finding escalation
 max_chunks = 3                   # max chunks per escalated file (0 = all); prioritizes hottest/finding lines
-max_length = 512                 # max input tokens per chunk
+max_length = 512                 # max input tokens per prompt; a long chunk is shortened, the prompt is never cut
+idle_unload_secs = 60            # release the loaded model after this many idle seconds (reloads on demand)
 benign_label = "benign"          # benign token text (causal-LM output mode)
 malicious_label = "malicious"    # malicious token text (causal-LM output mode)
 ```

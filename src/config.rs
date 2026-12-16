@@ -626,9 +626,11 @@ pub struct Tier2Config {
     /// Maximum number of chunks per escalated file to score with Tier 2 (0 = all chunks).
     /// Chunks overlapping Tier 1's hottest lines and soft static findings are prioritized.
     pub max_chunks: usize,
-    /// Maximum input tokens per chunk passed to the Tier 2 model.
+    /// Maximum input tokens per chunk passed to the Tier 2 model (the chunk is shortened, never the prompt).
     pub max_length: usize,
-    /// Prompt template containing `{text}` (used for causal LM models; ignored for 2-class sequence classifiers).
+    /// Release the loaded Tier 2 model after this many idle seconds (it reloads on the next escalation).
+    pub idle_unload_secs: u64,
+    /// Prompt template containing `{text}` (empty = feed the raw chunk, for a classifier trained on plain text). Applied to every Tier 2 model, including the official one.
     pub prompt_template: String,
     /// Benign class label text for causal LM single-forward-pass scoring.
     pub benign_label: String,
@@ -648,6 +650,7 @@ impl Default for Tier2Config {
             escalate_soft_min_score: 30,
             max_chunks: 3,
             max_length: 512,
+            idle_unload_secs: 60,
             prompt_template: DEFAULT_TIER2_PROMPT.to_string(),
             benign_label: "benign".to_string(),
             malicious_label: "malicious".to_string(),

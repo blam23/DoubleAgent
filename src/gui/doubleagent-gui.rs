@@ -82,6 +82,37 @@ pub(crate) enum MlDownloadTier {
     All,
 }
 
+/// Install state of (Tier 1A, Tier 1B ONNX, Tier 2 ONNX).
+pub(crate) type MlStates = (
+    doubleagent::ml::ModelState,
+    doubleagent::ml::ModelState,
+    doubleagent::ml::ModelState,
+);
+
+/// States without hashing the 346 MB Tier 2 model on the UI thread: it counts as installed when
+/// its files exist, and `spawn_ml_states_check` replaces that with the verified state.
+fn quick_ml_states() -> MlStates {
+    use doubleagent::ml::ModelState;
+    let tier2 = if doubleagent::ml::resolve_default_tier2_paths().is_some() {
+        ModelState::UpToDate
+    } else {
+        ModelState::Missing
+    };
+    (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state(), tier2)
+}
+
+fn spawn_ml_states_check() -> Receiver<MlStates> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send((
+            doubleagent::ml::tier1a_state(),
+            doubleagent::ml::tier1b_state(),
+            doubleagent::ml::tier2_state(),
+        ));
+    });
+    rx
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DetailTab {
     Overview,
@@ -142,11 +173,9 @@ struct DoubleAgentApp {
     /// In-flight background ML model download/update result channel.
     ml_download: Option<Receiver<Result<String, String>>>,
     /// Cached install/up-to-date state for (Tier 1A, Tier 1B ONNX, Tier 2 ONNX) so we don't hash on every frame.
-    ml_states: (
-        doubleagent::ml::ModelState,
-        doubleagent::ml::ModelState,
-        doubleagent::ml::ModelState,
-    ),
+    ml_states: MlStates,
+    /// In-flight background re-check of `ml_states` (hashing the models can take a second or more).
+    ml_states_rx: Option<Receiver<MlStates>>,
     /// Active tab in the verdict detail pane (Overview vs full File view).
     detail_tab: DetailTab,
     /// Filter File view to only lines with rule hits or ML heat >= 20.
@@ -212,14 +241,20 @@ impl DoubleAgentApp {
                 TrayEvent::Menu(id) => self.menu_action(&id, ctx),
             }
         }
+        if let Some(rx) = &self.ml_states_rx {
+            match rx.try_recv() {
+                Ok(states) => {
+                    self.ml_states = states;
+                    self.ml_states_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
+                Err(mpsc::TryRecvError::Disconnected) => self.ml_states_rx = None,
+            }
+        }
         if let Some(rx) = &self.ml_download {
             if let Ok(result) = rx.try_recv() {
                 self.ml_download = None;
-                self.ml_states = (
-                    doubleagent::ml::tier1a_state(),
-                    doubleagent::ml::tier1b_state(),
-                    doubleagent::ml::tier2_state(),
-                );
+                self.ml_states_rx = Some(spawn_ml_states_check());
                 match result {
                     Ok(msg) => {
                         self.reset_previews();
@@ -772,11 +807,8 @@ fn main() -> Result<()> {
                 applied_theme: theme_choice,
                 backdrop,
                 ml_download: None,
-                ml_states: (
-                    doubleagent::ml::tier1a_state(),
-                    doubleagent::ml::tier1b_state(),
-                    doubleagent::ml::tier2_state(),
-                ),
+                ml_states: quick_ml_states(),
+                ml_states_rx: Some(spawn_ml_states_check()),
                 detail_tab: DetailTab::Overview,
                 file_only_flagged: false,
                 file_preview: None,

@@ -399,7 +399,6 @@ fn apply(engine: &Engine, batch: Batch, on_outcome: &mut impl FnMut(&Outcome, &s
             engine.process_changed(v)?
         };
         on_outcome(&out, "change");
-        engine.release_idle_ml();
     }
     Ok(())
 }
@@ -476,7 +475,6 @@ fn reconcile(
         }
     }
     live.scanning = false;
-    engine.release_idle_ml();
     out.skipped.extend(skipped);
     on_outcome(&out, label);
     Ok(finished)

@@ -15,21 +15,22 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
-static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
 fn ort_env() -> Result<&'static Environment> {
-    if let Some(env) = ORT_ENV.get() {
-        return Ok(env);
-    }
-    let env = ort::init()
-        .with_name("doubleagent")
-        .build()
-        .map_err(|e| anyhow!("initializing ONNX Runtime environment: {e}"))?;
-    let _ = ORT_ENV.set(env);
-    Ok(ORT_ENV.get().expect("ORT_ENV initialized"))
+    ORT_ENV
+        .get_or_init(|| {
+            ort::init()
+                .with_name("doubleagent")
+                .build()
+                .map_err(|e| format!("initializing ONNX Runtime environment: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))
 }
 
 use crate::config::Tier2Config;
@@ -295,6 +296,7 @@ impl Tier2Kind {
 
 struct Tier2Runtime {
     kind: Tier2Kind,
+    max_len: usize,
     session: Session,
     tokenizer: Tokenizer,
     needs_position_ids: bool,
@@ -310,11 +312,28 @@ struct Tier2Runtime {
 /// via [`Self::unload`] when idle so long-running monitors do not keep hundreds of MB resident.
 pub struct Tier2OnnxModel {
     pub model_id: String,
-    pub sha256: String,
+    /// Cheap identity (`id:len:mtime`) used in the ruleset fingerprint, so building an engine never
+    /// has to read the whole model.
+    pub identity: String,
+    sha256: OnceLock<String>,
     model_path: PathBuf,
     tokenizer_path: PathBuf,
     cfg: Tier2Config,
-    runtime: Mutex<Option<Tier2Runtime>>,
+    state: Mutex<Tier2State>,
+}
+
+#[derive(Default)]
+struct Tier2State {
+    runtime: Option<Tier2Runtime>,
+    last_used: Option<Instant>,
+}
+
+/// How often the idle reaper checks whether the runtime can be released.
+const REAPER_TICK: Duration = Duration::from_secs(2);
+
+/// True when a loaded runtime has been unused for at least `idle_secs`.
+pub(crate) fn idle_expired(last_used: Option<Instant>, now: Instant, idle_secs: u64) -> bool {
+    last_used.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(idle_secs))
 }
 
 impl Tier2OnnxModel {
@@ -335,44 +354,72 @@ impl Tier2OnnxModel {
         if !tokenizer_path.is_file() {
             bail!("Tier 2 tokenizer not found: {}", tokenizer_path.display());
         }
-        let sha256 = hash_file_streaming(model_path)?;
+        let meta = std::fs::metadata(model_path).with_context(|| format!("reading Tier 2 ONNX model {}", model_path.display()))?;
         let model_id = model_path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "da-tier2".to_string());
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let identity = format!("{model_id}:{}:{mtime}", meta.len());
 
-        Ok(Arc::new(Tier2OnnxModel {
+        let model = Arc::new(Tier2OnnxModel {
             model_id,
-            sha256,
+            identity,
+            sha256: OnceLock::new(),
             model_path: model_path.to_path_buf(),
             tokenizer_path: tokenizer_path.to_path_buf(),
             cfg: cfg.clone(),
-            runtime: Mutex::new(None),
-        }))
+            state: Mutex::new(Tier2State::default()),
+        });
+        spawn_idle_reaper(Arc::downgrade(&model), cfg.idle_unload_secs);
+        Ok(model)
+    }
+
+    /// SHA-256 of the model file, hashed on first use (not at engine construction).
+    pub fn sha256(&self) -> &str {
+        self.sha256
+            .get_or_init(|| hash_file_streaming(&self.model_path).unwrap_or_else(|e| format!("unavailable ({e:#})")))
     }
 
     /// Returns the detected model architecture if the runtime is currently loaded in memory.
     pub fn kind(&self) -> Option<Tier2Kind> {
-        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.kind)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runtime
+            .as_ref()
+            .map(|r| r.kind)
     }
 
     /// Release the ONNX Runtime session, CPU memory arena, and tokenizer from memory.
-    /// The next escalated file will transparently reload them from disk.
+    /// Also done automatically after `idle_unload_secs` without use. The next escalated file will transparently reload them from disk.
     pub fn unload(&self) {
-        let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.runtime = None;
+        guard.last_used = None;
+    }
+
+    fn unload_if_idle(&self, idle_secs: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.runtime.is_some() && idle_expired(guard.last_used, Instant::now(), idle_secs) {
+            guard.runtime = None;
+            guard.last_used = None;
+        }
     }
 
     fn load_runtime(&self) -> Result<Tier2Runtime> {
         let max_len = self.cfg.max_length.clamp(32, 8192);
         let mut tokenizer = Tokenizer::from_file(&self.tokenizer_path)
             .map_err(|e| anyhow!("loading Tier 2 tokenizer {}: {e}", self.tokenizer_path.display()))?;
+        // No built-in truncation: it cuts from the right and would drop the prompt's trailing
+        // `Label: ` cue. `fit_encoding` shortens the chunk instead.
         tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: max_len,
-                ..Default::default()
-            }))
+            .with_truncation(None)
             .map_err(|e| anyhow!("configuring Tier 2 tokenizer truncation: {e}"))?;
         // Single-sequence inference (batch size 1) avoids padding waste and RoPE left/right padding quirks.
         tokenizer.with_padding(None);
@@ -410,6 +457,7 @@ impl Tier2OnnxModel {
 
         Ok(Tier2Runtime {
             kind,
+            max_len,
             session,
             tokenizer,
             needs_position_ids,
@@ -440,11 +488,12 @@ impl Tier2OnnxModel {
         }
 
         let selected = select_focused_chunks(&chunks, focus_lines, max_chunks);
-        let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(self.load_runtime()?);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.runtime.is_none() {
+            guard.runtime = Some(self.load_runtime()?);
         }
-        let rt = guard.as_mut().expect("Tier2Runtime initialized");
+        let state = &mut *guard;
+        let rt = state.runtime.as_mut().expect("Tier2Runtime initialized");
 
         let mut best_idx = selected[0];
         let mut best_p = 0.0f64;
@@ -456,21 +505,29 @@ impl Tier2OnnxModel {
             }
         }
 
+        state.last_used = Some(Instant::now());
         let top_lines = Some((chunks[best_idx].0, chunks[best_idx].1));
         Ok(probability_to_prediction(best_p, top_lines, Vec::new()))
     }
 }
 
+/// Background thread that releases the Tier 2 runtime once it has been idle for `idle_secs`,
+/// so a monitor keeps the model between bursts of changes but not while quiet. Exits when the
+/// model is dropped.
+fn spawn_idle_reaper(model: Weak<Tier2OnnxModel>, idle_secs: u64) {
+    let _ = std::thread::Builder::new().name("tier2-idle-reaper".into()).spawn(move || loop {
+        std::thread::sleep(REAPER_TICK);
+        match model.upgrade() {
+            Some(m) => m.unload_if_idle(idle_secs),
+            None => return,
+        }
+    });
+}
+
 fn score_chunk_with_runtime(rt: &mut Tier2Runtime, prompt_template: &str, chunk: &str) -> Result<f64> {
-    let input_text = if !prompt_template.trim().is_empty() {
-        Cow::Owned(render_prompt(prompt_template, chunk))
-    } else {
-        Cow::Borrowed(chunk)
-    };
-    let encoding = rt
-        .tokenizer
-        .encode(input_text.as_ref(), true)
-        .map_err(|e| anyhow!("tokenizing Tier 2 input: {e}"))?;
+    // Applied for every output kind: the official model has a sliced 2-row head (`[batch, 2]`, detected
+    // as `Classifier`) but was trained on this prompt. A plain classifier sets `prompt_template = ""`.
+    let encoding = fit_encoding(&rt.tokenizer, prompt_template, chunk, rt.max_len)?;
     let seq_len = encoding.len();
     if seq_len == 0 {
         return Ok(0.0);
@@ -570,6 +627,42 @@ pub(crate) fn select_focused_chunks(chunks: &[(usize, usize, String)], focus_lin
         }
     }
     picked
+}
+
+/// Encode `chunk` inside `template`, shortening the chunk (never the template) until the whole
+/// prompt fits in `max_len` tokens, so the trailing cue the model answers after is always kept.
+pub(crate) fn fit_encoding(tokenizer: &Tokenizer, template: &str, chunk: &str, max_len: usize) -> Result<tokenizers::Encoding> {
+    let mut text = chunk.to_string();
+    for _ in 0..8 {
+        let input = if template.trim().is_empty() {
+            text.clone()
+        } else {
+            render_prompt(template, &text)
+        };
+        let enc = tokenizer
+            .encode(input.as_str(), true)
+            .map_err(|e| anyhow!("tokenizing Tier 2 input: {e}"))?;
+        if enc.len() <= max_len {
+            return Ok(enc);
+        }
+        let excess = enc.len() - max_len;
+        let chunk_enc = tokenizer
+            .encode(text.as_str(), false)
+            .map_err(|e| anyhow!("tokenizing Tier 2 chunk: {e}"))?;
+        let keep = chunk_enc.len().saturating_sub(excess);
+        if keep == 0 {
+            bail!("Tier 2 prompt template alone exceeds ml.tier2.max_length ({max_len} tokens)");
+        }
+        let mut end = chunk_enc.get_offsets()[keep - 1].1.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end >= text.len() {
+            break;
+        }
+        text.truncate(end);
+    }
+    bail!("could not fit the Tier 2 prompt into ml.tier2.max_length ({max_len} tokens)")
 }
 
 pub(crate) fn render_prompt(template: &str, chunk: &str) -> String {
@@ -672,6 +765,40 @@ mod tests {
         assert_eq!(render_prompt("Check: {text}\nLabel: ", "hello"), "Check: hello\nLabel: ");
         assert_eq!(render_prompt("Prefix", "hello"), "Prefix\nhello");
         assert_eq!(render_prompt("", "hello"), "hello");
+    }
+
+    #[test]
+    fn fit_encoding_keeps_the_prompt_suffix_when_the_chunk_is_too_long() {
+        let tok = test_tokenizer();
+        let template = "benign {text} safe";
+        let long = "malicious ".repeat(200);
+        let enc = fit_encoding(&tok, template, &long, 20).unwrap();
+        assert!(enc.len() <= 20, "len {}", enc.len());
+        assert_eq!(enc.get_ids().first(), Some(&1), "prefix kept");
+        assert_eq!(enc.get_ids().last(), Some(&3), "trailing cue `safe` must survive truncation");
+        // Short chunks are left whole.
+        let enc = fit_encoding(&tok, template, "malicious", 20).unwrap();
+        assert_eq!(enc.get_ids(), &[1, 2, 3]);
+        // No template: plain truncation of the chunk.
+        let enc = fit_encoding(&tok, "", &long, 8).unwrap();
+        assert_eq!(enc.len(), 8);
+    }
+
+    #[test]
+    fn fit_encoding_rejects_a_template_that_cannot_fit() {
+        let tok = test_tokenizer();
+        let template = "benign benign benign benign {text} safe";
+        let err = fit_encoding(&tok, template, "malicious malicious", 4).unwrap_err();
+        assert!(err.to_string().contains("exceeds ml.tier2.max_length") || err.to_string().contains("could not fit"));
+    }
+
+    #[test]
+    fn idle_expiry_requires_a_loaded_runtime_and_enough_idle_time() {
+        let now = Instant::now();
+        assert!(!idle_expired(None, now, 0));
+        assert!(!idle_expired(Some(now), now, 60));
+        assert!(idle_expired(Some(now), now + Duration::from_secs(61), 60));
+        assert!(idle_expired(Some(now), now, 0));
     }
 
     #[test]

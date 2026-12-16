@@ -444,11 +444,6 @@ impl<'a> Engine<'a> {
         self
     }
 
-    /// Release heavy lazy-loaded ML runtimes (Tier 2 ONNX session + tokenizer) when idle.
-    pub fn release_idle_ml(&self) {
-        self.ml.unload_tier2();
-    }
-
     pub(crate) fn report_progress(&self, p: ScanProgress) {
         if let Some(cb) = &self.progress {
             cb(p);
