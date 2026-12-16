@@ -17,13 +17,13 @@ pub mod onnx;
 
 use anyhow::{bail, Context as _, Result};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::analyzer::StaticResult;
-use crate::config::{self, MlConfig, MlMode, Thresholds};
+use crate::config::{self, MlConfig, MlMode, Thresholds, Tier2Config};
 use crate::model::{Finding, MlAssessment, Severity};
 
 use linear::{LinearModel, Prediction};
@@ -40,6 +40,13 @@ pub const DEFAULT_ONNX_TOKENIZER_FILE: &str = "da-onnx-v1-tokenizer.json";
 pub const DEFAULT_ONNX_TOKENIZER_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-onnx-v1-tokenizer.json";
 pub const DEFAULT_ONNX_TOKENIZER_SHA256: &str = "3dc7492bf77e670c0570da7f807184e513f6814ed28e0d505e9e9fe0f96c482d";
 
+pub const DEFAULT_TIER2_FILE: &str = "da-tier2-qwen05b-v1.onnx";
+pub const DEFAULT_TIER2_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-tier2-qwen05b-v1.onnx";
+pub const DEFAULT_TIER2_SHA256: &str = "b541f3905f1897035d70f68a4eb7f1aa3d821bc32b7dcf99be16edb0f7ca7862";
+pub const DEFAULT_TIER2_TOKENIZER_FILE: &str = "da-tier2-qwen05b-v1-tokenizer.json";
+pub const DEFAULT_TIER2_TOKENIZER_URL: &str = "https://huggingface.co/Blam23/DoubleAgent/resolve/main/da-tier2-qwen05b-v1-tokenizer.json";
+pub const DEFAULT_TIER2_TOKENIZER_SHA256: &str = "96053a56c97683bfe6425b1e03b975bfda759d15f9bb20a2426afd6b83a21a1e";
+
 /// Earlier default models. One found where the current one isn't still loads, and shows as
 /// outdated (so the app offers the update) rather than missing (ML silently off).
 const PREVIOUS_MODEL_FILES: &[&str] = &["da-linear-v1.bin.gz"];
@@ -47,6 +54,7 @@ const PREVIOUS_ONNX_FILES: &[&str] = &["da-onnx-v1.onnx"];
 
 const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ONNX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_TIER2_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelState {
@@ -56,8 +64,8 @@ pub enum ModelState {
 }
 
 fn file_matches_sha256(path: &Path, expected: &str) -> bool {
-    std::fs::read(path)
-        .map(|b| hex::encode(Sha256::digest(&b)).eq_ignore_ascii_case(expected))
+    onnx::hash_file_streaming(path)
+        .map(|h| h.eq_ignore_ascii_case(expected))
         .unwrap_or(false)
 }
 
@@ -75,6 +83,17 @@ pub fn tier1b_state() -> ModelState {
     match resolve_default_onnx_paths() {
         None => ModelState::Missing,
         Some((mp, tp)) if file_matches_sha256(&mp, DEFAULT_ONNX_SHA256) && file_matches_sha256(&tp, DEFAULT_ONNX_TOKENIZER_SHA256) => {
+            ModelState::UpToDate
+        }
+        Some(_) => ModelState::Outdated,
+    }
+}
+
+/// Check whether the default Tier 2 ONNX model + tokenizer are missing, outdated/custom, or match pinned hashes.
+pub fn tier2_state() -> ModelState {
+    match resolve_default_tier2_paths() {
+        None => ModelState::Missing,
+        Some((mp, tp)) if file_matches_sha256(&mp, DEFAULT_TIER2_SHA256) && file_matches_sha256(&tp, DEFAULT_TIER2_TOKENIZER_SHA256) => {
             ModelState::UpToDate
         }
         Some(_) => ModelState::Outdated,
@@ -110,6 +129,14 @@ pub fn resolve_default_onnx_paths() -> Option<(PathBuf, PathBuf)> {
     std::iter::once(DEFAULT_ONNX_FILE)
         .chain(PREVIOUS_ONNX_FILES.iter().copied())
         .flat_map(|name| dirs.iter().map(move |d| (d.join(name), d.join(DEFAULT_ONNX_TOKENIZER_FILE))))
+        .find(|(model, tok)| model.is_file() && tok.is_file())
+}
+
+/// Locate the default Tier 2 ONNX model + tokenizer (same folder).
+pub fn resolve_default_tier2_paths() -> Option<(PathBuf, PathBuf)> {
+    model_dirs()
+        .into_iter()
+        .map(|d| (d.join(DEFAULT_TIER2_FILE), d.join(DEFAULT_TIER2_TOKENIZER_FILE)))
         .find(|(model, tok)| model.is_file() && tok.is_file())
 }
 
@@ -166,16 +193,18 @@ pub fn download_default_model(dest: Option<&Path>, force: bool) -> Result<(PathB
     Ok((target, model, true))
 }
 
+/// Slowest link a download of up to `max_bytes` is expected to survive (100 KiB/s) plus a fixed margin,
+/// so a 346 MB model isn't cut off by a flat two-minute limit while a stalled small file still fails.
+fn download_timeout(max_bytes: usize) -> Duration {
+    Duration::from_secs(120 + (max_bytes / (100 * 1024)) as u64)
+}
+
 fn download_verified_file(url: &str, expected_sha256: &str, dest: &Path, max_bytes: usize, force: bool) -> Result<bool> {
-    if !force && dest.is_file() {
-        if let Ok(existing) = std::fs::read(dest) {
-            if hex::encode(Sha256::digest(&existing)).eq_ignore_ascii_case(expected_sha256) {
-                return Ok(false);
-            }
-        }
+    if !force && dest.is_file() && file_matches_sha256(dest, expected_sha256) {
+        return Ok(false);
     }
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(120)))
+        .timeout_global(Some(download_timeout(max_bytes)))
         .build()
         .new_agent();
     let resp = agent
@@ -183,26 +212,48 @@ fn download_verified_file(url: &str, expected_sha256: &str, dest: &Path, max_byt
         .header("User-Agent", concat!("DoubleAgent/", env!("CARGO_PKG_VERSION")))
         .call()
         .with_context(|| format!("downloading {url}"))?;
-    let mut bytes = Vec::new();
-    resp.into_body()
-        .into_reader()
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading response from {url}"))?;
-    if bytes.len() > max_bytes {
-        bail!("downloaded file from {url} exceeds {max_bytes} byte safety limit");
-    }
-    let actual_sha = hex::encode(Sha256::digest(&bytes));
-    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
-        bail!("SHA-256 mismatch for {url}!\n  expected: {expected_sha256}\n  actual:   {actual_sha}\nRefusing to install unverified file.");
-    }
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         config::create_private_dir(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let tmp = dest.with_extension("tmp");
-    std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, dest).with_context(|| format!("moving {} into place at {}", tmp.display(), dest.display()))?;
+    let actual_sha = match stream_to_file(resp.into_body().into_reader(), &tmp, url, max_bytes) {
+        Ok(sha) => sha,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("SHA-256 mismatch for {url}!\n  expected: {expected_sha256}\n  actual:   {actual_sha}\nRefusing to install unverified file.");
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("moving {} into place at {}", tmp.display(), dest.display()));
+    }
     Ok(true)
+}
+
+/// Copy `reader` into `path`, hashing as it goes, and refuse more than `max_bytes`. The caller
+/// removes `path` on error.
+fn stream_to_file(mut reader: impl Read, path: &Path, url: &str, max_bytes: usize) -> Result<String> {
+    let mut out = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: usize = 0;
+    loop {
+        let n = reader.read(&mut buf).with_context(|| format!("reading response from {url}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            bail!("downloaded file from {url} exceeds {max_bytes} byte safety limit");
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n]).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Download the default Tier 1B INT8 ONNX model and its tokenizer from Hugging Face,
@@ -215,6 +266,23 @@ pub fn download_onnx_model(dir: Option<&Path>, force: bool) -> Result<(PathBuf, 
     let d2 = download_verified_file(
         DEFAULT_ONNX_TOKENIZER_URL,
         DEFAULT_ONNX_TOKENIZER_SHA256,
+        &tok_path,
+        MAX_MODEL_BYTES,
+        force,
+    )?;
+    Ok((model_path, tok_path, d1 || d2))
+}
+
+/// Download the default Tier 2 INT4+INT8 ONNX judge and its tokenizer from Hugging Face,
+/// verifying both files against their pinned SHA-256 hashes.
+pub fn download_tier2_model(dir: Option<&Path>, force: bool) -> Result<(PathBuf, PathBuf, bool)> {
+    let base = dir.map(Path::to_path_buf).unwrap_or_else(config::default_models_dir);
+    let model_path = base.join(DEFAULT_TIER2_FILE);
+    let tok_path = base.join(DEFAULT_TIER2_TOKENIZER_FILE);
+    let d1 = download_verified_file(DEFAULT_TIER2_URL, DEFAULT_TIER2_SHA256, &model_path, MAX_TIER2_BYTES, force)?;
+    let d2 = download_verified_file(
+        DEFAULT_TIER2_TOKENIZER_URL,
+        DEFAULT_TIER2_TOKENIZER_SHA256,
         &tok_path,
         MAX_MODEL_BYTES,
         force,
@@ -250,6 +318,8 @@ pub struct MlEngine {
     source_path: Option<PathBuf>,
     onnx: Option<Arc<onnx::OnnxModel>>,
     onnx_source_path: Option<PathBuf>,
+    tier2: Option<Arc<onnx::Tier2OnnxModel>>,
+    tier2_source_path: Option<PathBuf>,
 }
 
 impl MlEngine {
@@ -299,6 +369,29 @@ impl MlEngine {
             }
         };
 
+        let (tier2, tier2_source_path) = if !cfg.enabled || cfg.mode == MlMode::Off || !cfg.tier2.enabled {
+            (None, None)
+        } else if !cfg.tier2.model_path.trim().is_empty() {
+            let mp = PathBuf::from(cfg.tier2.model_path.trim());
+            match onnx::Tier2OnnxModel::from_config(&cfg.tier2) {
+                Ok(m) => (Some(m), Some(mp)),
+                Err(e) => {
+                    eprintln!("warning: Tier 2 ONNX model {} not loaded, scanning without it: {e:#}", mp.display());
+                    (None, None)
+                }
+            }
+        } else if let Some((mp, tp)) = resolve_default_tier2_paths() {
+            match onnx::Tier2OnnxModel::from_paths(&mp, &tp, &cfg.tier2) {
+                Ok(m) => (Some(m), Some(mp)),
+                Err(e) => {
+                    eprintln!("warning: Tier 2 ONNX model {} not loaded, scanning without it: {e:#}", mp.display());
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         Ok(MlEngine {
             cfg: cfg.clone(),
             thresholds: thresholds.clone(),
@@ -306,6 +399,8 @@ impl MlEngine {
             source_path,
             onnx,
             onnx_source_path,
+            tier2,
+            tier2_source_path,
         })
     }
 
@@ -318,15 +413,21 @@ impl MlEngine {
             source_path: None,
             onnx: None,
             onnx_source_path: None,
+            tier2: None,
+            tier2_source_path: None,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.onnx.is_some() || self.model.is_some()
+        self.tier2.is_some() || self.onnx.is_some() || self.model.is_some()
     }
 
     pub fn has_onnx(&self) -> bool {
         self.onnx.is_some()
+    }
+
+    pub fn has_tier2(&self) -> bool {
+        self.tier2.is_some()
     }
 
     pub fn source_path(&self) -> Option<&Path> {
@@ -337,6 +438,10 @@ impl MlEngine {
         self.onnx_source_path.as_deref()
     }
 
+    pub fn tier2_source_path(&self) -> Option<&Path> {
+        self.tier2_source_path.as_deref()
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         self.model.as_deref().map(|m| m.model_id.as_str())
     }
@@ -345,12 +450,24 @@ impl MlEngine {
         self.onnx.as_deref().map(|m| m.model_id.as_str())
     }
 
+    pub fn tier2_model_id(&self) -> Option<&str> {
+        self.tier2.as_deref().map(|m| m.model_id.as_str())
+    }
+
+    pub fn tier2_kind(&self) -> Option<onnx::Tier2Kind> {
+        self.tier2.as_deref().and_then(|m| m.kind())
+    }
+
     pub fn model_sha256(&self) -> Option<&str> {
         self.model.as_deref().map(|m| m.sha256.as_str())
     }
 
     pub fn onnx_model_sha256(&self) -> Option<&str> {
         self.onnx.as_deref().map(|m| m.sha256.as_str())
+    }
+
+    pub fn tier2_model_sha256(&self) -> Option<&str> {
+        self.tier2.as_deref().map(|m| m.sha256())
     }
 
     pub fn feature_count(&self) -> usize {
@@ -365,6 +482,9 @@ impl MlEngine {
         }
         if let Some(o) = &self.onnx {
             parts.push(format!("{}:{}", o.model_id, &o.sha256[..16.min(o.sha256.len())]));
+        }
+        if let Some(t2) = &self.tier2 {
+            parts.push(format!("tier2:{}", t2.identity));
         }
         if parts.is_empty() {
             "off".to_string()
@@ -399,7 +519,8 @@ impl MlEngine {
         }
 
         let hard = has_hard_finding(&stat.findings);
-        let (model_id, pred) = self.predict(text, stat.score, hard)?;
+        let finding_lines: Vec<usize> = stat.findings.iter().filter_map(|f| f.line).collect();
+        let (model_id, pred) = self.predict(text, stat.score, hard, &finding_lines)?;
         let old_score = stat.score;
         let mut adjustment = 0i32;
 
@@ -502,17 +623,14 @@ impl MlEngine {
         }
     }
 
-    fn predict(&self, text: &str, static_score: u32, hard: bool) -> Option<(String, Prediction)> {
-        match self.cfg.mode {
-            MlMode::Off => None,
-            MlMode::Linear => {
-                let m = self.model.as_deref()?;
-                Some((m.model_id.clone(), m.score(text)))
-            }
-            MlMode::Onnx => {
-                let o = self.onnx.as_deref()?;
-                o.score(text).ok().map(|p| (o.model_id.clone(), p))
-            }
+    fn predict(&self, text: &str, static_score: u32, hard: bool, finding_lines: &[usize]) -> Option<(String, Prediction)> {
+        let t1 = match self.cfg.mode {
+            MlMode::Off => return None,
+            MlMode::Linear => self.model.as_deref().map(|m| (m.model_id.clone(), m.score(text))),
+            MlMode::Onnx => self
+                .onnx
+                .as_deref()
+                .and_then(|o| o.score(text).ok().map(|p| (o.model_id.clone(), p))),
             MlMode::Hybrid => {
                 let t1a = self.model.as_deref().map(|m| (m.model_id.clone(), m.score(text)));
                 if let Some(o) = self.onnx.as_deref() {
@@ -522,13 +640,80 @@ impl MlEngine {
                     };
                     if escalate {
                         if let Ok(p) = o.score(text) {
-                            return Some((o.model_id.clone(), p));
+                            return self.maybe_escalate_tier2(text, Some((o.model_id.clone(), p)), static_score, hard, finding_lines);
                         }
                     }
                 }
                 t1a
             }
+        };
+        self.maybe_escalate_tier2(text, t1, static_score, hard, finding_lines)
+    }
+
+    fn maybe_escalate_tier2(
+        &self,
+        text: &str,
+        t1: Option<(String, Prediction)>,
+        static_score: u32,
+        hard: bool,
+        finding_lines: &[usize],
+    ) -> Option<(String, Prediction)> {
+        if let Some(t2) = self.tier2.as_deref() {
+            let t1_score = t1.as_ref().map(|(_, p)| p.score);
+            if should_escalate_tier2(&self.cfg.tier2, t1_score, static_score, hard) {
+                let mut focus_lines = Vec::with_capacity(finding_lines.len() + 2);
+                if let Some((_, t1_pred)) = &t1 {
+                    if let Some((s, e)) = t1_pred.top_lines {
+                        focus_lines.push(s);
+                        if e != s {
+                            focus_lines.push(e);
+                        }
+                    }
+                }
+                focus_lines.extend_from_slice(finding_lines);
+                if let Ok(mut p) = t2.score_focused(text, &focus_lines, self.cfg.tier2.max_chunks) {
+                    if !tier2_may_replace(&self.cfg.tier2, t1_score, p.score) {
+                        return t1;
+                    }
+                    // Keep Tier 1's per-line heat (Tier 2 doesn't compute it) only when both tiers
+                    // point at the same region; otherwise the heat would attribute the wrong lines.
+                    if p.line_heat.is_empty() {
+                        if let Some((_, t1_pred)) = &t1 {
+                            if t1_pred.top_lines == p.top_lines {
+                                p.line_heat = t1_pred.line_heat.clone();
+                            }
+                        }
+                    }
+                    return Some((t2.model_id.clone(), p));
+                }
+            }
         }
+        t1
+    }
+}
+
+/// Whether a file goes to Tier 2: never with a hard finding; with a Tier 1 score inside the
+/// escalation band; or with a soft static finding strong enough (`escalate_soft_min_score`).
+/// Without any Tier 1 score only the soft-finding route applies, so a missing Tier 1 model
+/// doesn't send every file to the slow tier.
+pub(crate) fn should_escalate_tier2(cfg: &Tier2Config, tier1_score: Option<u32>, static_score: u32, hard: bool) -> bool {
+    if hard {
+        return false;
+    }
+    let soft = cfg.escalate_on_soft_findings && static_score >= cfg.escalate_soft_min_score;
+    match tier1_score {
+        None => soft,
+        Some(s) => (s >= cfg.escalate_min_score && s <= cfg.escalate_max_score) || soft,
+    }
+}
+
+/// Tier 2 may overrule Tier 1 inside the escalation band, and may raise any score. It may not
+/// lower a score Tier 1 was already decisive about (above `escalate_max_score`), which only
+/// reaches Tier 2 through the soft-finding route.
+pub(crate) fn tier2_may_replace(cfg: &Tier2Config, tier1_score: Option<u32>, tier2_score: u32) -> bool {
+    match tier1_score {
+        Some(s) if s > cfg.escalate_max_score => tier2_score >= s,
+        _ => true,
     }
 }
 
@@ -694,5 +879,212 @@ mod tests {
         engine.refuse(Path::new("AGENTS.md"), &mut ml, &mut stat);
         assert_eq!(ml.adjustment, 0);
         assert_eq!(stat.score, 0);
+    }
+
+    #[test]
+    fn tier2_escalation_respects_band_soft_findings_and_hard_immunity() {
+        let cfg = Tier2Config::default();
+        // Hard findings never escalate to Tier 2.
+        assert!(!should_escalate_tier2(&cfg, Some(50), 60, true));
+        assert!(!should_escalate_tier2(&cfg, None, 60, true));
+        // No Tier 1 score: only the soft-finding route applies, so a missing Tier 1 model
+        // doesn't send every file to Tier 2.
+        assert!(!should_escalate_tier2(&cfg, None, 0, false));
+        assert!(should_escalate_tier2(&cfg, None, 30, false));
+        // Below band and no static score -> stay on Tier 1.
+        assert!(!should_escalate_tier2(&cfg, Some(5), 0, false));
+        // Inside band (20..=85) -> escalate.
+        assert!(should_escalate_tier2(&cfg, Some(20), 0, false));
+        assert!(should_escalate_tier2(&cfg, Some(60), 0, false));
+        assert!(should_escalate_tier2(&cfg, Some(85), 0, false));
+        // Above band and no static score -> Tier 1 already decisive.
+        assert!(!should_escalate_tier2(&cfg, Some(95), 0, false));
+        // Soft static finding below escalate_soft_min_score (30) does not escalate when Tier 1 is confident benign.
+        assert!(!should_escalate_tier2(&cfg, Some(5), 25, false));
+        // Soft static finding at/above escalate_soft_min_score (30) triggers escalation.
+        assert!(should_escalate_tier2(&cfg, Some(5), 30, false));
+        let mut no_soft = cfg.clone();
+        no_soft.escalate_on_soft_findings = false;
+        assert!(!should_escalate_tier2(&no_soft, Some(5), 45, false));
+    }
+
+    #[test]
+    fn tier2_cannot_lower_a_decisive_tier1_score() {
+        let cfg = Tier2Config::default(); // band 20..=85
+                                          // Inside or below the band, Tier 2 decides either way.
+        assert!(tier2_may_replace(&cfg, Some(50), 5));
+        assert!(tier2_may_replace(&cfg, Some(5), 90));
+        assert!(tier2_may_replace(&cfg, None, 3));
+        // Above the band Tier 1 was decisive: Tier 2 may only confirm or raise.
+        assert!(!tier2_may_replace(&cfg, Some(95), 10));
+        assert!(tier2_may_replace(&cfg, Some(95), 95));
+        assert!(tier2_may_replace(&cfg, Some(90), 99));
+    }
+
+    #[test]
+    fn bad_tier2_paths_warn_and_scan_without_tier2() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = MlConfig {
+            enabled: true,
+            mode: MlMode::Linear,
+            ..MlConfig::default()
+        };
+        cfg.tier2.enabled = true;
+        // Missing model + tokenizer.
+        cfg.tier2.model_path = dir.path().join("missing.onnx").to_string_lossy().into_owned();
+        let ml = MlEngine::new(&cfg, &Thresholds::default()).expect("a bad tier2 path must not fail engine construction");
+        assert!(!ml.has_tier2());
+        // Model present, tokenizer missing: same.
+        std::fs::write(dir.path().join("m.onnx"), b"x").unwrap();
+        cfg.tier2.model_path = dir.path().join("m.onnx").to_string_lossy().into_owned();
+        let ml = MlEngine::new(&cfg, &Thresholds::default()).expect("missing tokenizer must not fail engine construction");
+        assert!(!ml.has_tier2());
+    }
+
+    #[test]
+    fn tier2_engine_construction_does_not_hash_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("m.onnx"), b"model bytes").unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
+        let mut cfg = MlConfig {
+            enabled: true,
+            mode: MlMode::Linear,
+            ..MlConfig::default()
+        };
+        cfg.tier2.enabled = true;
+        cfg.tier2.model_path = dir.path().join("m.onnx").to_string_lossy().into_owned();
+        let ml = MlEngine::new(&cfg, &Thresholds::default()).unwrap();
+        assert!(ml.has_tier2(), "model loads lazily, so a stub file constructs fine");
+        assert!(
+            ml.fingerprint().contains("tier2:m:11:"),
+            "fingerprint uses id:len:mtime, got {}",
+            ml.fingerprint()
+        );
+        assert_eq!(ml.tier2_model_sha256().unwrap(), hex::encode(Sha256::digest(b"model bytes")));
+        assert!(ml.tier2_kind().is_none(), "nothing loaded until a file escalates");
+    }
+
+    /// One-shot local HTTP server returning `body` (declaring `declared_len` bytes) to the first request.
+    fn serve_once(body: Vec<u8>, declared_len: usize) -> String {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut req = Vec::new();
+                let mut b = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match std::io::Read::read(&mut sock, &mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&b[..n]),
+                    }
+                }
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n");
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&body);
+            }
+        });
+        format!("http://{addr}/model.onnx")
+    }
+
+    #[test]
+    fn download_installs_a_verified_file_and_skips_it_next_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.onnx");
+        let body = b"verified model bytes".to_vec();
+        let sha = hex::encode(Sha256::digest(&body));
+        let url = serve_once(body.clone(), body.len());
+        assert!(download_verified_file(&url, &sha, &dest, 1024, false).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(!dest.with_extension("tmp").exists());
+        // Already verified: no request is made (the one-shot server is gone).
+        assert!(!download_verified_file(&url, &sha, &dest, 1024, false).unwrap());
+    }
+
+    #[test]
+    fn download_removes_the_partial_file_on_every_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.onnx");
+        let tmp = dest.with_extension("tmp");
+        let good = hex::encode(Sha256::digest(b"expected"));
+
+        // Hash mismatch.
+        let url = serve_once(b"something else".to_vec(), 14);
+        let err = download_verified_file(&url, &good, &dest, 1024, false).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err:#}");
+        assert!(!tmp.exists() && !dest.exists());
+
+        // Over the size limit.
+        let url = serve_once(vec![7u8; 100], 100);
+        let err = download_verified_file(&url, &good, &dest, 10, false).unwrap_err();
+        assert!(format!("{err:#}").contains("safety limit"), "{err:#}");
+        assert!(!tmp.exists() && !dest.exists());
+
+        // Connection drops mid-body (declared 1000 bytes, sent 10).
+        let url = serve_once(vec![7u8; 10], 1000);
+        assert!(download_verified_file(&url, &good, &dest, 4096, false).is_err());
+        assert!(!tmp.exists() && !dest.exists());
+    }
+
+    #[test]
+    fn stream_to_file_reports_read_errors_and_the_caller_cleans_up() {
+        struct Flaky(u8);
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::other("connection reset"));
+                }
+                self.0 -= 1;
+                buf[0] = 1;
+                Ok(1)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.tmp");
+        let err = stream_to_file(Flaky(3), &path, "http://example.invalid/x", 100).unwrap_err();
+        assert!(format!("{err:#}").contains("connection reset"));
+        let sha = stream_to_file(&b"abc"[..], &path, "u", 100).unwrap();
+        assert_eq!(sha, hex::encode(Sha256::digest(b"abc")));
+    }
+
+    #[test]
+    fn download_timeout_scales_with_the_size_limit() {
+        assert!(
+            download_timeout(MAX_TIER2_BYTES) > Duration::from_secs(3600),
+            "346 MB model needs far more than 2 minutes"
+        );
+        assert!(download_timeout(MAX_MODEL_BYTES) < download_timeout(MAX_TIER2_BYTES));
+        assert!(download_timeout(0) >= Duration::from_secs(120));
+    }
+
+    #[test]
+    fn tier2_config_deserializes_with_defaults_and_overrides() {
+        let empty: MlConfig = toml::from_str("").unwrap();
+        assert!(!empty.tier2.enabled);
+        assert_eq!(empty.tier2.benign_label, "benign");
+        assert_eq!(empty.tier2.malicious_label, "malicious");
+        assert_eq!(empty.tier2.max_length, 512);
+        assert_eq!(empty.tier2.idle_unload_secs, 60);
+
+        let custom: MlConfig = toml::from_str(
+            r#"
+            [tier2]
+            enabled = true
+            model_path = "/models/grad-qwen.onnx"
+            escalate_min_score = 15
+            escalate_max_score = 90
+            benign_label = "safe"
+            malicious_label = "unsafe"
+            idle_unload_secs = 5
+            "#,
+        )
+        .unwrap();
+        assert!(custom.tier2.enabled);
+        assert_eq!(custom.tier2.model_path, "/models/grad-qwen.onnx");
+        assert_eq!(custom.tier2.escalate_min_score, 15);
+        assert_eq!(custom.tier2.escalate_max_score, 90);
+        assert_eq!(custom.tier2.benign_label, "safe");
+        assert_eq!(custom.tier2.malicious_label, "unsafe");
+        assert_eq!(custom.tier2.idle_unload_secs, 5);
     }
 }

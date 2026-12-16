@@ -838,6 +838,7 @@ enum OptionsAction {
     TestNotification,
     DownloadMl1a,
     DownloadMl1b,
+    DownloadMl2,
     DownloadMlAll,
 }
 
@@ -979,8 +980,8 @@ impl DoubleAgentApp {
                 ui.label(semibold(label[..1].to_uppercase() + &label[1..], 13.0));
             });
             if let Some((detail, frac)) = progress {
-                ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p.text_secondary)).truncate())
-                    .on_hover_text(detail);
+                // `truncate()` already shows the full text in a tooltip when elided.
+                ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(p.text_secondary)).truncate());
                 ui.add_space(6.0);
                 scan_progress_bar(ui, p, frac);
                 if frac.is_some() {
@@ -1503,6 +1504,10 @@ impl DoubleAgentApp {
                 self.start_ml_download(MlDownloadTier::Tier1b, ctx);
                 return;
             }
+            OptionsAction::DownloadMl2 => {
+                self.start_ml_download(MlDownloadTier::Tier2, ctx);
+                return;
+            }
             OptionsAction::DownloadMlAll => {
                 self.start_ml_download(MlDownloadTier::All, ctx);
                 return;
@@ -1548,7 +1553,9 @@ impl DoubleAgentApp {
                 doubleagent::policy::notify("This is a test notification from DoubleAgent.")?;
                 Ok("Test notification sent".into())
             }
-            OptionsAction::DownloadMl1a | OptionsAction::DownloadMl1b | OptionsAction::DownloadMlAll => unreachable!(),
+            OptionsAction::DownloadMl1a | OptionsAction::DownloadMl1b | OptionsAction::DownloadMl2 | OptionsAction::DownloadMlAll => {
+                unreachable!()
+            }
         })();
         self.options_note = match result {
             Ok(note) if note.is_empty() => None,
@@ -1622,7 +1629,11 @@ fn quarantine_card(ui: &mut Ui, p: &Palette, row: &QuarantineRow, restore: &mut 
 fn options_form(
     ui: &mut Ui,
     draft: &mut Draft,
-    ml_states: (doubleagent::ml::ModelState, doubleagent::ml::ModelState),
+    ml_states: (
+        doubleagent::ml::ModelState,
+        doubleagent::ml::ModelState,
+        doubleagent::ml::ModelState,
+    ),
     ml_downloading: bool,
     action: &mut Option<OptionsAction>,
 ) {
@@ -1675,10 +1686,11 @@ fn options_form(
     settings_card(ui, Some(Icon::Settings), "Classifier mode", mode_desc, |ui| {
         ml_mode_picker(ui, &mut draft.cfg.ml.mode);
     });
-    let (state_1a, state_1b) = ml_states;
+    let (state_1a, state_1b, state_2) = ml_states;
     let needs_1a = state_1a != doubleagent::ml::ModelState::UpToDate;
     let needs_1b = state_1b != doubleagent::ml::ModelState::UpToDate;
-    let needs_any = needs_1a || needs_1b;
+    let needs_2 = state_2 != doubleagent::ml::ModelState::UpToDate;
+    let needs_core = needs_1a || needs_1b;
     let p = widgets::palette(ui);
     let mut dl_header = None;
     let mut dl_body = None;
@@ -1690,11 +1702,11 @@ fn options_form(
         |ui| {
             if ml_downloading {
                 let _ = button_enabled(ui, false, Some(Icon::Download), "Downloading…");
-            } else if needs_any {
+            } else if needs_core {
                 let label = if state_1a == doubleagent::ml::ModelState::Missing && state_1b == doubleagent::ml::ModelState::Missing {
-                    "Download all"
+                    "Download 1A + 1B"
                 } else {
-                    "Update all"
+                    "Update 1A + 1B"
                 };
                 if button(ui, Some(Icon::Download), label).clicked() {
                     dl_header = Some(OptionsAction::DownloadMlAll);
@@ -1715,8 +1727,14 @@ fn options_form(
                     doubleagent::ml::ModelState::Missing => ("Tier 1B ONNX: not downloaded", p.neutral),
                 };
                 badge(ui, t1b_txt, t1b_col);
+                let (t2_txt, t2_col) = match state_2 {
+                    doubleagent::ml::ModelState::UpToDate => ("Tier 2 ONNX: up to date", p.success),
+                    doubleagent::ml::ModelState::Outdated => ("Tier 2 ONNX: update available", p.caution),
+                    doubleagent::ml::ModelState::Missing => ("Tier 2 ONNX: not downloaded", p.neutral),
+                };
+                badge(ui, t2_txt, t2_col);
             });
-            if needs_any {
+            if needs_core || needs_2 {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if needs_1a {
@@ -1739,6 +1757,16 @@ fn options_form(
                             dl_body = Some(OptionsAction::DownloadMl1b);
                         }
                     }
+                    if needs_2 {
+                        let l2 = if state_2 == doubleagent::ml::ModelState::Outdated {
+                            "Update Tier 2 ONNX (346 MB)"
+                        } else {
+                            "Download Tier 2 ONNX (346 MB)"
+                        };
+                        if button_enabled(ui, !ml_downloading, Some(Icon::Download), l2).clicked() {
+                            dl_body = Some(OptionsAction::DownloadMl2);
+                        }
+                    }
                 });
             }
         }),
@@ -1746,6 +1774,52 @@ fn options_form(
     if let Some(a) = dl_header.or(dl_body) {
         *action = Some(a);
     }
+
+    let mut tier2_enabled = draft.cfg.ml.tier2.enabled;
+    settings_card_with_body(
+        ui,
+        Some(Icon::Shield),
+        "Tier 2 ONNX judge (optional)",
+        "Escalates uncertain or medium+ soft-finding files to a larger local ONNX model (never runs on hard findings or per-line heatmaps).",
+        |ui| {
+            toggle(ui, true, &mut tier2_enabled);
+        },
+        if draft.cfg.ml.tier2.enabled {
+            Some(|ui: &mut Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Escalate Tier 1 band:").size(12.5).color(p.text_secondary));
+                    number(ui, &mut draft.cfg.ml.tier2.escalate_min_score, 0..=100, "");
+                    ui.label(RichText::new("to").size(12.5).color(p.text_secondary));
+                    number(ui, &mut draft.cfg.ml.tier2.escalate_max_score, 0..=100, "");
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Max chunks:").size(12.5).color(p.text_secondary));
+                    number(ui, &mut draft.cfg.ml.tier2.max_chunks, 0..=64, "");
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Unload when idle:").size(12.5).color(p.text_secondary));
+                    number(ui, &mut draft.cfg.ml.tier2.idle_unload_secs, 0..=3600, " s");
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    toggle(ui, true, &mut draft.cfg.ml.tier2.escalate_on_soft_findings);
+                    ui.label(RichText::new("Escalate soft static findings at or above").size(12.5).color(p.text_secondary));
+                    number(ui, &mut draft.cfg.ml.tier2.escalate_soft_min_score, 0..=100, "");
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Custom model:").size(12.5).color(p.text_secondary));
+                    text_input(ui, &mut draft.cfg.ml.tier2.model_path, "blank = downloaded Tier 2 model");
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Custom tokenizer:").size(12.5).color(p.text_secondary));
+                    text_input(ui, &mut draft.cfg.ml.tier2.tokenizer_path, "blank = alongside model");
+                });
+            })
+        } else {
+            None
+        },
+    );
+    draft.cfg.ml.tier2.enabled = tier2_enabled;
 
     group_header(ui, "Notifications & actions");
     settings_card(

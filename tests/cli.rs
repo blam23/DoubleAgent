@@ -940,3 +940,99 @@ fn accepted_findings_take_no_action_and_are_not_sent() {
         "the stored verdict is the baselined one"
     );
 }
+
+/// A config with `[ml]` left to the caller (the `Env` helper forces ML off).
+fn ml_config(env: &Env, ml: &str) {
+    std::fs::write(&env.config, format!("[provenance]\nuse_git = false\n[ml]\n{ml}\n")).unwrap();
+}
+
+#[test]
+fn ml_download_rejects_an_unknown_tier_and_names_every_valid_one() {
+    let env = Env::new("");
+    let out = env.run(&["ml", "download", "--tier", "bogus"]);
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    for tier in ["1a", "1b", "2", "hybrid", "all"] {
+        assert!(err.contains(tier), "error should list `{tier}`: {err}");
+    }
+}
+
+#[test]
+fn ml_status_reports_tier2_off_by_default() {
+    let env = Env::new("");
+    ml_config(&env, "enabled = true\nmode = \"linear\"");
+    let out = env.run(&["ml", "status"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let s = text(&out.stdout);
+    assert!(s.contains("tier2_state:"), "{s}");
+    assert!(s.contains("tier2_enabled:    false"), "{s}");
+    assert!(!s.contains("tier2_model:"), "{s}");
+    assert!(!s.contains("tier2_escalate:"), "{s}");
+}
+
+#[test]
+fn ml_status_with_a_broken_tier2_path_warns_and_keeps_going() {
+    let env = Env::new("");
+    let missing = env.tmp.path().join("nope.onnx");
+    ml_config(
+        &env,
+        &format!(
+            "enabled = true\nmode = \"linear\"\n[ml.tier2]\nenabled = true\nmodel_path = {}",
+            toml_str(&missing)
+        ),
+    );
+    let out = env.run(&["ml", "status"]);
+    assert!(out.status.success(), "a bad tier2 path must not abort: {}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("Tier 2"), "expected a warning: {}", text(&out.stderr));
+    let s = text(&out.stdout);
+    assert!(s.contains("tier2_enabled:    true"), "{s}");
+    assert!(s.contains("tier2_escalate:   20..=85 (soft >= 30: true)"), "{s}");
+    assert!(!s.contains("tier2_model:"), "no model was loaded: {s}");
+}
+
+#[test]
+fn ml_status_shows_a_loaded_tier2_lazily_and_scans_still_work() {
+    let env = Env::new("");
+    let dir = env.tmp.path().join("models");
+    write(&dir.join("judge.onnx"), "not a real model");
+    write(&dir.join("tokenizer.json"), "{}");
+    ml_config(
+        &env,
+        &format!(
+            "enabled = true\nmode = \"linear\"\n[ml.tier2]\nenabled = true\nmodel_path = {}",
+            toml_str(&dir.join("judge.onnx"))
+        ),
+    );
+    let out = env.run(&["ml", "status"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let s = text(&out.stdout);
+    assert!(s.contains("tier2_model:      judge"), "{s}");
+    assert!(s.contains("tier2_kind:       lazy (unloaded)"), "{s}");
+    assert!(s.contains(&format!("tier2_sha256:     {}", hex_sha256(b"not a real model"))), "{s}");
+
+    // The stub can't load, so a scan that would escalate falls back to Tier 1 / rules
+    // instead of failing; the rogue file is still caught by the static rules.
+    let (code, v) = env.scan_json(&[]);
+    assert_ne!(code, -1);
+    assert!(
+        report_for(&v, "app/sub/AGENTS.md")["severity"] != "info",
+        "rules still flag the rogue file"
+    );
+}
+
+#[test]
+fn ml_verify_hashes_an_onnx_file_without_loading_it() {
+    let env = Env::new("");
+    let model = env.tmp.path().join("custom.onnx");
+    write(&model, "onnx bytes");
+    let out = env.run(&["ml", "verify", &model.to_string_lossy()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let s = text(&out.stdout);
+    assert!(s.contains(&format!("sha256:   {}", hex_sha256(b"onnx bytes"))), "{s}");
+    assert!(s.contains("no (custom ONNX model)"), "{s}");
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}

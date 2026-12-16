@@ -15,14 +15,31 @@ See [`examples/config.toml`](../examples/config.toml) for a complete annotated r
 
 ```toml
 [ml]
-enabled = true                   # run the local Tier 1A classifier alongside rules
-mode = "linear"                  # "linear" (embedded pure-Rust Tier 1A) or "off"
+enabled = true                   # run the local ML classifier alongside rules
+mode = "linear"                  # "linear" (Tier 1A), "onnx" (Tier 1B), "hybrid" (1A -> 1B), or "off"
 boost_threshold = 70             # minimum ML score (0-100) to emit ML001
 dampen_threshold = 15            # maximum ML score (0-100) for bounded FP dampening
 min_confidence = 40              # minimum ML confidence (0-100) to boost or dampen
 max_boost = 65                   # cap on ML001 content score contribution
 max_dampen = 25                  # cap on soft-prose score reduction
-model_path = ""                  # optional custom .bin.gz model (empty = bundled or downloaded default)
+model_path = ""                  # optional custom .bin.gz Tier 1A model (empty = bundled or downloaded default)
+onnx_model_path = ""             # optional custom .onnx Tier 1B model (empty = downloaded default)
+onnx_tokenizer_path = ""         # optional custom tokenizer.json for Tier 1B
+hybrid_escalate_score = 20       # in hybrid mode, escalate Tier 1A -> Tier 1B at or above this score
+
+[ml.tier2]
+enabled = false                  # opt-in local Tier 2 ONNX judge (run `doubleagent ml download --tier 2`)
+model_path = ""                  # optional custom .onnx Tier 2 model (empty = downloaded default)
+tokenizer_path = ""              # optional custom tokenizer.json (empty = alongside model)
+escalate_min_score = 20          # minimum Tier 1 score (0-100) to escalate to Tier 2
+escalate_max_score = 85          # maximum Tier 1 score (0-100) to escalate to Tier 2 (100 = no upper cap)
+escalate_on_soft_findings = true # also escalate soft static findings at or above escalate_soft_min_score
+escalate_soft_min_score = 30     # minimum static content score for soft-finding escalation
+max_chunks = 3                   # max chunks per escalated file (0 = all); prioritizes hottest/finding lines
+max_length = 512                 # max input tokens per prompt; a long chunk is shortened, the prompt is never cut
+idle_unload_secs = 60            # release the loaded model after this many idle seconds (reloads on demand)
+benign_label = "benign"          # benign token text (causal-LM output mode)
+malicious_label = "malicious"    # malicious token text (causal-LM output mode)
 ```
 
 Changing `[ml]` settings or updating the model automatically updates the scanner ruleset fingerprint so unchanged files are safely re-rated without triggering false change alerts or auto-quarantine.

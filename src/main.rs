@@ -299,19 +299,19 @@ enum MlCmd {
     Status,
     /// Download and SHA-256-verify ML models from Hugging Face.
     Download {
-        /// Which tier to download: "1a" (default, 285 KB linear), "1b" (22 MB INT8 ONNX), or "all".
+        /// Which tier to download: "1a" (default, 285 KB linear), "1b" (22 MB INT8 ONNX), "2" (346 MB Tier 2 ONNX), "hybrid" (1a + 1b), or "all" (1a + 1b + 2).
         #[arg(long, default_value = "1a")]
         tier: String,
         /// Re-download even if a verified copy is already installed.
         #[arg(long)]
         force: bool,
-        /// Write the model to a custom path (tier 1a) or directory (tier 1b and all).
+        /// Write the model to a custom path (tier 1a) or directory (tier 1b, 2, hybrid and all).
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
     /// Verify the installed (or given) ML model file and check its SHA-256.
     Verify {
-        /// Optional path to a `.bin.gz` model file (default: active model).
+        /// Optional path to a `.bin.gz` or `.onnx` model file (default: active Tier 1A model).
         file: Option<PathBuf>,
     },
 }
@@ -834,6 +834,34 @@ fn run() -> Result<i32> {
                         println!("tier1b_path:      {}", p.display());
                     }
                 }
+                let tier2_state = match ml::tier2_state() {
+                    ml::ModelState::UpToDate => "installed",
+                    ml::ModelState::Outdated => "outdated",
+                    ml::ModelState::Missing => "not installed",
+                };
+                println!("tier2_state:      {tier2_state}");
+                println!("tier2_enabled:    {}", cfg.ml.tier2.enabled);
+                if engine.has_tier2() {
+                    println!("tier2_model:      {}", engine.tier2_model_id().unwrap_or("none"));
+                    println!(
+                        "tier2_kind:       {}",
+                        engine.tier2_kind().map(|k| k.as_str()).unwrap_or("lazy (unloaded)")
+                    );
+                    println!("tier2_sha256:     {}", engine.tier2_model_sha256().unwrap_or("none"));
+                    if let Some(p) = engine.tier2_source_path() {
+                        println!("tier2_path:       {}", p.display());
+                    }
+                }
+                if cfg.ml.tier2.enabled || engine.has_tier2() {
+                    println!(
+                        "tier2_escalate:   {}..={} (soft >= {}: {})",
+                        cfg.ml.tier2.escalate_min_score,
+                        cfg.ml.tier2.escalate_max_score,
+                        cfg.ml.tier2.escalate_soft_min_score,
+                        cfg.ml.tier2.escalate_on_soft_findings
+                    );
+                    println!("tier2_max_chunks: {}", cfg.ml.tier2.max_chunks);
+                }
                 println!("boost_threshold:  {}", cfg.ml.boost_threshold);
                 println!("dampen_threshold: {}", cfg.ml.dampen_threshold);
                 println!("min_confidence:   {}", cfg.ml.min_confidence);
@@ -867,7 +895,15 @@ fn run() -> Result<i32> {
                         println!("Already installed and verified: {} and {}", mp.display(), tp.display());
                     }
                 }
-                "all" | "hybrid" => {
+                "2" | "tier2" => {
+                    let (mp, tp, downloaded) = ml::download_tier2_model(output.as_deref(), *force)?;
+                    if downloaded {
+                        println!("Downloaded Tier 2 ONNX model to {} and tokenizer to {}", mp.display(), tp.display());
+                    } else {
+                        println!("Already installed and verified: {} and {}", mp.display(), tp.display());
+                    }
+                }
+                "hybrid" => {
                     let linear_dest = output.as_deref().map(|d| d.join(ml::DEFAULT_MODEL_FILE));
                     let (path, _, downloaded) = ml::download_default_model(linear_dest.as_deref(), *force)?;
                     println!(
@@ -883,7 +919,30 @@ fn run() -> Result<i32> {
                         tp.display()
                     );
                 }
-                other => bail!("unknown tier '{other}' (expected 1a, 1b, or all)"),
+                "all" => {
+                    let linear_dest = output.as_deref().map(|d| d.join(ml::DEFAULT_MODEL_FILE));
+                    let (path, _, downloaded) = ml::download_default_model(linear_dest.as_deref(), *force)?;
+                    println!(
+                        "Tier 1A: {} ({})",
+                        if downloaded { "downloaded" } else { "verified" },
+                        path.display()
+                    );
+                    let (mp, tp, downloaded) = ml::download_onnx_model(output.as_deref(), *force)?;
+                    println!(
+                        "Tier 1B: {} ({}, {})",
+                        if downloaded { "downloaded" } else { "verified" },
+                        mp.display(),
+                        tp.display()
+                    );
+                    let (mp2, tp2, downloaded2) = ml::download_tier2_model(output.as_deref(), *force)?;
+                    println!(
+                        "Tier 2:  {} ({}, {})",
+                        if downloaded2 { "downloaded" } else { "verified" },
+                        mp2.display(),
+                        tp2.display()
+                    );
+                }
+                other => bail!("unknown tier '{other}' (expected 1a, 1b, 2, hybrid, or all)"),
             },
             MlCmd::Verify { file } => {
                 let path = match file {
@@ -896,20 +955,38 @@ fn run() -> Result<i32> {
                             .context("no ML model installed (run `doubleagent ml download`)")?
                     }
                 };
-                let model = ml::linear::LinearModel::from_file(&path)?;
-                let official = model.sha256.eq_ignore_ascii_case(ml::DEFAULT_MODEL_SHA256);
-                println!("path:     {}", path.display());
-                println!("model_id: {}", model.model_id);
-                println!("features: {}", model.feature_count());
-                println!("sha256:   {}", model.sha256);
-                println!(
-                    "official: {}",
-                    if official {
-                        "yes (matches pinned release hash)"
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+                {
+                    let sha = ml::onnx::hash_file_streaming(&path)?;
+                    let official = if sha.eq_ignore_ascii_case(ml::DEFAULT_ONNX_SHA256) {
+                        "yes (matches pinned Tier 1B release hash)"
+                    } else if sha.eq_ignore_ascii_case(ml::DEFAULT_TIER2_SHA256) {
+                        "yes (matches pinned Tier 2 release hash)"
                     } else {
-                        "no (custom model)"
-                    }
-                );
+                        "no (custom ONNX model)"
+                    };
+                    println!("path:     {}", path.display());
+                    println!("sha256:   {sha}");
+                    println!("official: {official}");
+                } else {
+                    let model = ml::linear::LinearModel::from_file(&path)?;
+                    let official = model.sha256.eq_ignore_ascii_case(ml::DEFAULT_MODEL_SHA256);
+                    println!("path:     {}", path.display());
+                    println!("model_id: {}", model.model_id);
+                    println!("features: {}", model.feature_count());
+                    println!("sha256:   {}", model.sha256);
+                    println!(
+                        "official: {}",
+                        if official {
+                            "yes (matches pinned release hash)"
+                        } else {
+                            "no (custom model)"
+                        }
+                    );
+                }
             }
         }
         return Ok(0);

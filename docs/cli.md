@@ -20,9 +20,11 @@ doubleagent explain .\AGENTS.md          # findings, score arithmetic, ML signal
 doubleagent inspect .                    # everything an agent started here would load
 doubleagent launch -- claude             # check what the agent loads at start, then launch it
 doubleagent mcp-tools tools.json         # rate a saved MCP tools/list response
-doubleagent ml status                    # active ML model ID, SHA-256, features, thresholds
-doubleagent ml download                  # download & SHA-256-verify da-linear-v2 from Hugging Face
-doubleagent ml verify                    # verify the installed ML model against its pinned hash
+doubleagent ml status                    # active ML tiers (1A/1B/2), SHA-256, features, escalation settings
+doubleagent ml download --tier hybrid    # download & SHA-256-verify Tier 1A + Tier 1B from Hugging Face
+doubleagent ml download --tier 2         # download & SHA-256-verify optional Tier 2 ONNX judge (346 MB)
+doubleagent ml download --tier all       # download & SHA-256-verify all three tiers (1A + 1B + 2)
+doubleagent ml verify [file]             # verify the installed (or given .bin.gz / .onnx) model hash
 doubleagent config init                  # write a config file with every default
 doubleagent config path                  # show config, database, and quarantine paths
 doubleagent service files                # generate per-user startup service definitions
