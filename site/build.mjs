@@ -241,7 +241,7 @@ write(".nojekyll", "");
 {
   const md = read("README.md");
   const desc = /^DoubleAgent finds[^\n]*/m.exec(md)?.[0].replace(/[*`]/g, "") ?? "";
-  const latest = parseChangelog()[0];
+  const latest = parseChangelog().find((r) => r.released);
   const rest = md.replace(/^<p align="center">[\s\S]*?<\/p>\s*/, "").replace(/^# .*\n+/, "").replace(/^DoubleAgent finds[^\n]*\n+/m, "");
   // The README's opening sentence, reworded for the page: the specifics become hover tooltips.
   const hero = `<section class="hero"><canvas class="hero-fx" aria-hidden="true"></canvas><div class="hero-in">
@@ -299,15 +299,17 @@ function parseChangelog() {
 }
 {
   const releases = parseChangelog();
+  const latestReleased = releases.find((r) => r.released);
   const side = `<h2>Versions</h2><ul>${releases.map((r) => `<li><a href="#${r.id}">${esc(r.name)}</a></li>`).join("")}</ul>`;
-  const sections = releases.map((r, i) => {
+  const sections = releases.map((r) => {
     const tag = r.name.split(/\s/)[0];
+    const isLatest = r === latestReleased;
     const links = r.released
-      ? `<p class="rel-links"><a href="${REPO}/releases/tag/${esc(tag)}" rel="noopener">Download ${esc(tag)}</a>${i === 0 ? '<span class="badge">Latest</span>' : ""}</p>`
+      ? `<p class="rel-links"><a href="${REPO}/releases/tag/${esc(tag)}" rel="noopener">Download ${esc(tag)}</a>${isLatest ? '<span class="badge">Latest</span>' : ""}</p>`
       : `<p class="rel-links"><span class="badge">Unreleased</span></p>`;
     const inner = render(r.body, "CHANGELOG.md", "../").replace(/<(\/?)h([1-5])\b/g, (_, s, n) => `<${s}h${Math.min(6, +n + 1)}`);
     const date = r.released ? releaseDate(tag) : null;
-    return `<section class="release${i === 0 ? " newest" : ""}" id="${r.id}"><header><div class="rel-title"><h2><a class="anchor" href="#${r.id}" aria-label="Link to this release">#</a>${esc(r.name)}</h2>${date ? `<time datetime="${date}">${prettyDate(date)}</time>` : ""}</div>${links}</header>\n${inner}</section>`;
+    return `<section class="release${isLatest ? " newest" : ""}" id="${r.id}"><header><div class="rel-title"><h2><a class="anchor" href="#${r.id}" aria-label="Link to this release">#</a>${esc(r.name)}</h2>${date ? `<time datetime="${date}">${prettyDate(date)}</time>` : ""}</div>${links}</header>\n${inner}</section>`;
   });
   write("releases/index.html", page({
     root: "../", title: "Releases · DoubleAgent", active: "Releases", side,
