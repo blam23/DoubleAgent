@@ -225,3 +225,7 @@ table { background: var(--card); }
 @media (max-width: 720px) {
   .top { background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }
 }
+
+.cta.links { margin-top: .2rem; }
+.cta.links .btn { display: inline-flex; align-items: center; gap: .5rem; line-height: 1; }
+.btn .bi { flex: none; }

@@ -244,12 +244,14 @@ write(".nojekyll", "");
   const latest = parseChangelog().find((r) => r.released);
   const rest = md.replace(/^<p align="center">[\s\S]*?<\/p>\s*/, "").replace(/^# .*\n+/, "").replace(/^DoubleAgent finds[^\n]*\n+/m, "");
   // The README's opening sentence, reworded for the page: the specifics become hover tooltips.
+  const ico = (d, size = 18, dy = 0) => `<svg class="bi" viewBox="0 0 24 24" width="${size}" height="${size}" style="${dy ? `transform:translateY(${dy}px)` : ""}" fill="currentColor" aria-hidden="true">${d}</svg>`;
   const hero = `<section class="hero"><canvas class="hero-fx" aria-hidden="true"></canvas><div class="hero-in">
   <img class="hero-logo" src="assets/icons/doubleagent-jade.svg" alt="" width="132" height="132">
   <h1>DoubleAgent</h1>
   <p class="tag">The rogue <code>AGENTS.md</code> sentinel</p>
   <p class="sub">Finds the files that steer your AI coding agents, and tells you which ones you shouldn't trust.</p>
-  <p class="cta"><a class="btn primary" href="${REPO}/releases/latest" rel="noopener">Download${latest ? " " + esc(latest.name) : ""}</a><a class="btn" href="docs/">Read the docs</a><a class="btn" href="releases/">Change log</a><a class="btn" href="${REPO}" rel="noopener">GitHub</a></p>
+  <p class="cta"><a class="btn primary" href="${REPO}/releases/latest" rel="noopener">Download${latest ? " " + esc(latest.name) : ""}</a><a class="btn" href="docs/">Read the docs</a><a class="btn" href="releases/">Change log</a></p>
+  <p class="cta links"><a class="btn" href="${REPO}" rel="noopener">${ico('<path transform="scale(1.5)" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>')}GitHub</a><a class="btn" href="https://marketplace.visualstudio.com/items?itemName=doubleagent.doubleagent" rel="noopener">${ico('<path stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" fill-rule="evenodd" d="M16 3l4 2v14l-4 2-8-7.2-3 2.2-1.5-.8V9.3L5 8.5l3 2.2zM16 7.5 10.5 12l5.5 4.5zM4.7 10.6 7.4 12.4 4.7 14.2z"/>')}VS Code</a><a class="btn" href="https://open-vsx.org/extension/DoubleAgent/doubleagent" rel="noopener">${ico('<path stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" d="M5 3h6l4 6H9zM10 12h5l-4 7H6zM18.5 13l3 5-3 5-3-5z"/>')}Open VSX</a></p>
 </div></section><script src="hero-fx.js" defer></script>`;
   // The three risks, as cards.
   const icon = (d) => `<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
