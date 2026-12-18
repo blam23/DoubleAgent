@@ -2,7 +2,9 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.5.0
+
+An optional local Tier 2 model that double-checks the files the faster tiers are unsure about, sturdier loading for large ONNX models, and links to the extension on Open VSX and the Visual Studio Marketplace from the website and README.
 
 ### Added
 - **Optional local Tier 2 ONNX judge (`[ml.tier2]`):** In-process ONNX Runtime escalation model supporting both 2-class sequence classifiers (`[batch, 2]`) and single-forward-pass causal LMs (`[batch, seq_len, vocab_size]`, `use_cache=False`) — including fine-tuned `Gradiated/grad` PEFT LoRA models merged and exported via `scripts/export-grad-onnx.py` or `ml-training/train_tier2_grad.py`. Tier 2 is opt-in and off by default: it takes extra memory (~500–700 MB while active) and extra scan time (~250 ms per escalated chunk on CPU), loads lazily only when a file escalates, and unloads after `idle_unload_secs` (default 60) without use so monitors stay lightweight while idle. Tier 2 never lowers a Tier 1 score above `escalate_max_score`, and without a Tier 1 score only soft static findings escalate.
@@ -11,6 +13,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Changed
 - **File-backed ONNX loading & streaming SHA-256:** ONNX models now stream-hash on disk, share a single process-wide ONNX Runtime environment, and load via `commit_from_file` (supporting large models and external `.onnx_data` weights without buffering them in RAM).
+- **Website and README:** The home page has buttons for the extension on the Visual Studio Marketplace and Open VSX next to GitHub, the README links Open VSX under the Marketplace link, and the home page animation has a new look (chips start grey and are judged green or red, and on wide screens the logo follows you down the page).
 - **CI & release dependencies:** Updated `actions/attest-build-provenance` (2.4.0 → 4.2.2), `actions/cache` (5.1.0 → 6.1.0), and `semver` (7.8.5 → 7.8.6) in `vscode-extension/package-lock.json`.
 
 ### Fixed
