@@ -7,6 +7,10 @@
   <a href="https://marketplace.visualstudio.com/items?itemName=doubleagent.doubleagent">
     <b>View On Visual Studio Marketplace</b>
   </a>
+  <br/>
+  <a href="https://open-vsx.org/extension/DoubleAgent/doubleagent">
+    <b>View On Open VSX</b>
+  </a>
 </p>
 
 # DoubleAgent: rogue AGENTS.md sentinel
