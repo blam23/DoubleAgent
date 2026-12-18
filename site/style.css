@@ -229,3 +229,12 @@ table { background: var(--card); }
 .cta.links { margin-top: .2rem; }
 .cta.links .btn { display: inline-flex; align-items: center; gap: .5rem; line-height: 1; }
 .btn .bi { flex: none; }
+
+/* docked: on wide screens the logo and chips follow the page in the left margin */
+.hero-fx.docked { position: fixed; z-index: 0; }
+.hero-iris.docked { position: fixed; z-index: 0; }
+.hero-dock { position: fixed; left: 0; top: 0; z-index: 0; pointer-events: none; will-change: transform; }
+.hero-dock img { display: block; width: 100%; height: 100%;
+  filter: drop-shadow(0 10px 30px rgba(14, 190, 140, .35)) drop-shadow(0 8px 22px rgba(0, 0, 0, .3)); }
+.hero ~ .layout, footer { position: relative; z-index: 1; }
+.hero-in { z-index: 1; }
