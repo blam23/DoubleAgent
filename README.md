@@ -15,19 +15,19 @@
 
 # DoubleAgent: rogue AGENTS.md sentinel
 
-DoubleAgent finds AI coding-agent instruction files, configs, hooks, skills, and memory files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, Copilot instructions, `.mcp.json`, `SKILL.md`, …) and scores each one on three independent risks — **Content** (deterministic static rules + local ML), **Provenance** (git state, downloads, vendor folders, change history), and **Shadow** (overriding trusted parents) — combining them into a 0–100 score and severity (`info` → `critical`).
+DoubleAgent finds AI coding-agent instruction files, configs, hooks, skills, and memory files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, Copilot instructions, `.mcp.json`, `SKILL.md`, …) and scores each one on three independent risks: Content (deterministic static rules + local ML), Provenance (git state, downloads, vendor folders, change history), and Shadow (overriding trusted parents). Those combine into a 0–100 score and severity (`info` → `critical`).
 
 <p align="left">
   <img src=".github/screens/quarantine.png" alt="Screenshot of Quarantine GUI">
 </p>
 
-## Key features
+## Features
 
-- **Deterministic static analysis + local ML scanning:** Detects hidden Unicode, encoded payloads, rule-evasion obfuscation, shell/RCE, credential exfiltration, safety bypasses, dangerous MCP/hook configs, supply-chain typosquats, and referenced `@imports`/scripts — paired with a 100% local pure-Rust **Tier 1A ML classifier** (`da-linear-v1`, 294 KB, <1 ms/file, bundled in release archives or fetched via `doubleagent ml download`) using chunked max-pooling and adversarial-safe asymmetric fusion (`ML001`).
-- **Provenance & shadow risk:** Flags untracked, dirty, downloaded (MOTW / macOS quarantine), vendored, symlinked, or rapidly changing files, plus nested files shadowing trusted parent instructions — all configurable via declarative rules with MITRE ATLAS v2026.11 mappings.
-- **CI, baselines & git hooks:** PR diff scanning (`scan --diff`), line-number-independent committed baselines (`.doubleagent-baseline.json`), `git-hook install`, pre-launch checks (`inspect` / `launch`), and MCP tool inspection (`mcp-tools`).
-- **Continuous monitoring & editor support:** Cross-platform `watch` / `daemon` with periodic reconcile, keyboard `tui`, native Windows desktop app with system tray (`doubleagent-gui`), and a VS Code extension backed by `doubleagent-lsp`.
-- **Safe by default:** Report-only unless you opt in to notifications, hooks, or non-destructive quarantine/restore; single-handle TOCTOU-safe reads, hash pins, custom `rules.d` packs, in-memory archive scanning, and a hash-chained audit log.
+- Deterministic static analysis and local ML scanning: detects hidden Unicode, encoded payloads, rule-evasion obfuscation, shell/RCE, credential exfiltration, safety bypasses, dangerous MCP/hook configs, supply-chain typosquats, and referenced `@imports`/scripts. It runs alongside a local pure-Rust Tier 1A ML classifier (`da-linear-v1`, 294 KB, <1 ms/file, bundled in release archives or fetched via `doubleagent ml download`) using chunked max-pooling and adversarial-safe asymmetric fusion (`ML001`).
+- Provenance and shadow risk: flags untracked, dirty, downloaded (MOTW / macOS quarantine), vendored, symlinked, or rapidly changing files, plus nested files shadowing trusted parent instructions (configurable via declarative rules with MITRE ATLAS v2026.11 mappings).
+- CI, baselines, and git hooks: supports PR diff scanning (`scan --diff`), line-number-independent committed baselines (`.doubleagent-baseline.json`), `git-hook install`, pre-launch checks (`inspect` / `launch`), and MCP tool inspection (`mcp-tools`).
+- Continuous monitoring and editor support: includes cross-platform `watch` / `daemon` with periodic reconcile, a keyboard `tui`, a native Windows desktop app with system tray (`doubleagent-gui`), and a VS Code extension backed by `doubleagent-lsp`.
+- Safe by default: stays report-only unless you opt in to notifications, hooks, or non-destructive quarantine/restore, with single-handle TOCTOU-safe reads, hash pins, custom `rules.d` packs, in-memory archive scanning, and a hash-chained audit log.
 
 ## Download
 
@@ -43,17 +43,18 @@ Every build can run ONNX models (ONNX Runtime is built in), but the ONNX models 
 
 For stronger semantic detection and fewer false positives on benign docs, you can optionally download the **Tier 1B** quantized INT8 transformer (`da-onnx-v2`, 22 MB, ~9 ms/file on CPU) from [Hugging Face (`Blam23/DoubleAgent`)](https://huggingface.co/Blam23/DoubleAgent):
 
-- **CLI:**
-  ```powershell
-  doubleagent ml download --tier 1b        # downloads & verifies da-onnx-v2.onnx + tokenizer
-  doubleagent ml status                    # confirm Tier 1A and Tier 1B are loaded
-  ```
-  Then set `mode = "hybrid"` (fast Tier 1A escalating to Tier 1B) or `mode = "onnx"` under `[ml]` in `config.toml`.
-- **Desktop app (`doubleagent-gui`):** Open **Settings → Machine learning**, click **Download Tier 1B ONNX (22 MB)**, choose **Hybrid** or **ONNX** under **Classifier mode**, and click **Save & apply**.
+From the CLI:
 
-For maximum accuracy on borderline prose files, you can also opt in to the **Tier 2** local ONNX judge (`da-tier2-qwen05b-v1`, 346 MB INT4+INT8):
-- Run `doubleagent ml download --tier 2` (or click **Download Tier 2 ONNX (346 MB)** in **Settings → Machine learning**) and set `[ml.tier2] enabled = true`.
-- **Resource note:** Tier 2 uses noticeably more memory (~500–700 MB while active) and time (~250 ms per escalated chunk on CPU) during scans. To keep overhead low, it only runs on uncertain Tier 1 scores (`20..=85`) or medium+ soft static findings (`>= 30`), caps scoring at the top 3 focused chunks per file, loads lazily on demand, and unloads after `idle_unload_secs` (default 60) without use.
+```powershell
+doubleagent ml download --tier 1b        # downloads & verifies da-onnx-v2.onnx + tokenizer
+doubleagent ml status                    # confirm Tier 1A and Tier 1B are loaded
+```
+
+Then set `mode = "hybrid"` (fast Tier 1A escalating to Tier 1B) or `mode = "onnx"` under `[ml]` in `config.toml`.
+
+In the desktop app (`doubleagent-gui`), open **Settings → Machine learning**, click **Download Tier 1B ONNX (22 MB)**, choose **Hybrid** or **ONNX** under **Classifier mode**, and click **Save & apply**.
+
+For maximum accuracy on borderline prose files, you can also opt in to the **Tier 2** local ONNX judge (`da-tier2-qwen05b-v1`, 346 MB INT4+INT8) by running `doubleagent ml download --tier 2` (or clicking **Download Tier 2 ONNX (346 MB)** in **Settings → Machine learning**) and setting `[ml.tier2] enabled = true`. Note that Tier 2 uses noticeably more memory (~500–700 MB while active) and time (~250 ms per escalated chunk on CPU) during scans, so to keep overhead low it only runs on uncertain Tier 1 scores (`20..=85`) or medium+ soft static findings (`>= 30`), caps scoring at the top 3 focused chunks per file, loads lazily on demand, and unloads after `idle_unload_secs` (default 60) without use.
 
 All downloads are verified against pinned SHA-256 hashes before installation. When building from source, run `doubleagent ml download --tier hybrid` to install Tier 1A and Tier 1B (or `--tier all` for Tier 1A, 1B, and 2).
 
