@@ -5,9 +5,14 @@
 //! The paths come from untrusted text. They are resolved lexically, must stay inside the
 //! repository (or the file's own folder outside git), are never reached through a
 //! symlink, are read with the usual size limit, and are never executed.
+//!
+//! Scripts are followed into the scripts they run, and `make x`, `npm run x` and `just x` into
+//! the commands of that task (`tasks`).
+
+mod tasks;
 
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -23,6 +28,11 @@ const MAX_TARGETS: usize = 60;
 const MAX_DEPTH: u32 = 4;
 /// References to missing files recorded, so their creation is noticed.
 const MAX_MISSING: usize = 20;
+/// Files read because a script runs them. A budget of their own, spent without a finding: a
+/// project's scripts call each other as a matter of course.
+const MAX_NESTED: usize = 40;
+/// Tasks looked up in Makefiles, package.json and justfiles per scanned file (past it, IMP003).
+const MAX_TASKS: usize = 200;
 /// Files listed and read in a skill's own folder, and how deep it is walked.
 const MAX_SKILL_FILES: usize = 400;
 const MAX_SKILL_READS: usize = 100;
@@ -45,6 +55,12 @@ static RUN_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+
+/// Scripts named without an extension or `./`, and Python modules. Prose can look the same
+/// ("bash and/or zsh"), so one that doesn't exist isn't recorded as missing.
+static BARE_SCRIPT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\b(?:bash|sh|zsh|source)\s+(?:-\S+\s+)*[`'"]?((?:[\w\-.]+/)+[\w\-]+)(?:$|[\s`'"),;&|])"#).unwrap());
+static MODULE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bpython[0-9.]*\s+(?:-[A-Za-z]\s+)*-m\s+(\w+(?:\.\w+)+)").unwrap());
 
 /// A document the text links to or tells the agent to read: `[x](docs/a.md)`, "read `a.md`".
 static LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -71,6 +87,10 @@ fn system_path(p: &Path) -> bool {
 enum Kind {
     // In the order they are followed, so decoy links can't use up the reads scripts need.
     Run,
+    /// `make x`, `npm run x`: a task in the runner's file (see `tasks`).
+    Task,
+    /// Probably a script; not worth noting when it doesn't exist.
+    Maybe,
     Import,
     /// A linked document: the agent may read it, so it counts half.
     Link,
@@ -80,8 +100,12 @@ impl Kind {
     fn prefix(self) -> &'static str {
         match self {
             Kind::Import | Kind::Link => "IMP",
-            Kind::Run => "RUN",
+            Kind::Run | Kind::Task | Kind::Maybe => "RUN",
         }
+    }
+
+    fn runs(self) -> bool {
+        self.prefix() == "RUN"
     }
 }
 
@@ -107,7 +131,33 @@ fn references(text: &str) -> Vec<(Kind, String, usize)> {
                 out.push((Kind::Run, m.as_str().to_string(), i));
             }
         }
+        for c in BARE_SCRIPT_RE.captures_iter(line) {
+            out.push((Kind::Maybe, c[1].to_string(), i));
+        }
+        for c in MODULE_RE.captures_iter(line) {
+            let path = c[1].replace('.', "/");
+            out.push((Kind::Maybe, format!("{path}.py"), i));
+            out.push((Kind::Maybe, format!("{path}/__main__.py"), i));
+        }
+        out.extend(tasks::in_line(line).into_iter().map(|t| (Kind::Task, t, i)));
     }
+    out
+}
+
+/// What a script runs in turn. Comments don't run.
+fn script_references(text: &str) -> Vec<(Kind, String, usize)> {
+    let code: Vec<&str> = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with(['#']) || l.trim_start().starts_with("//") {
+                ""
+            } else {
+                l
+            }
+        })
+        .collect();
+    let mut out = references(&code.join("\n"));
+    out.retain(|r| r.0.runs());
     out
 }
 
@@ -133,8 +183,10 @@ fn command_scripts(cmd: &str) -> Vec<String> {
 fn file_references(path: &Path, text: &str) -> Vec<(Kind, String, usize)> {
     let mut out = references(text);
     if crate::analyzer::is_agent_config(path) {
-        out.retain(|r| r.0 != Kind::Link);
+        // Tasks only from the commands it runs: a package.json names tasks all over.
+        out.retain(|r| !matches!(r.0, Kind::Link | Kind::Task));
         for (cmd, line) in crate::analyzer::config_commands(path, text) {
+            out.extend(tasks::in_line(&cmd).into_iter().map(|t| (Kind::Task, t, line - 1)));
             out.extend(command_scripts(&cmd).into_iter().map(|s| (Kind::Run, s, line - 1)));
         }
         for (p, line) in crate::analyzer::config_loads(path, text) {
@@ -221,7 +273,7 @@ fn resolve(dir: &Path, raw: &str, project: Option<&Path>, home: Option<&Path>) -
 /// project, so every base is tried; imports and links are relative to the file that has them.
 fn bases(kind: Kind, path: &Path, here: &Path, root: Option<&Path>) -> Vec<PathBuf> {
     let mut out = vec![here.to_path_buf()];
-    if kind == Kind::Run || crate::analyzer::is_agent_config(path) {
+    if kind.runs() || crate::analyzer::is_agent_config(path) {
         out.extend(project_dir(path));
         out.extend(root.map(Path::to_path_buf));
     }
@@ -239,6 +291,11 @@ pub fn referenced_paths(text: &str, path: &Path, root: &Path) -> Vec<PathBuf> {
     file_references(path, text)
         .into_iter()
         .flat_map(|(kind, raw, _)| {
+            if kind == Kind::Task {
+                let files = tasks::parse(&raw).map_or(&[][..], |(r, _)| r.files());
+                let dirs = bases(kind, path, dir, Some(root));
+                return dirs.iter().flat_map(|d| files.iter().map(|f| d.join(f))).collect();
+            }
             let raw = substitute(&raw, path);
             bases(kind, path, dir, Some(root))
                 .into_iter()
@@ -287,7 +344,9 @@ pub struct Target {
     pub size: u64,
     pub mtime: i64,
     pub file_id: String,
-    /// None: the target doesn't exist (yet), so its creation is noticed.
+    /// None: the target doesn't exist (yet), so its creation is noticed. For a Makefile,
+    /// package.json or justfile, `task:<names>:<hash>` over the commands of the tasks used, so
+    /// an edit elsewhere in it doesn't count as a change (see `task_hash`).
     pub sha256: Option<String>,
 }
 
@@ -302,6 +361,18 @@ impl Target {
         }
     }
 
+    /// `sha256` as it would be now, over the same tasks for a task runner's file.
+    pub fn rehash(&self, scan: &ScanConfig) -> Option<String> {
+        let tasks = self.sha256.as_deref().and_then(|s| s.strip_prefix("task:")?.rsplit_once(':'));
+        let Some((names, _)) = tasks else {
+            return scanner::sha256_file(&self.path, scan).ok();
+        };
+        let ReadOutcome::Read(fd) = scanner::read_candidate(&self.path, scan).ok()? else {
+            return None;
+        };
+        Some(task_hash(&fd.text, names.split(',')))
+    }
+
     /// Has the file at `path` changed since this record, by a stat alone?
     pub fn stale(&self) -> bool {
         match (scanner::quick_stat(&self.path), &self.sha256) {
@@ -310,6 +381,20 @@ impl Target {
             _ => true,
         }
     }
+}
+
+/// `task:<names>:<hash>` over what the named tasks run according to `text`. Names it doesn't
+/// define don't change the hash until it does.
+fn task_hash<'a>(text: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for name in names.clone() {
+        if let Some(cmds) = tasks::parse(name).and_then(|(r, t)| tasks::commands(r, text, t)) {
+            hasher.update(format!("{name}\0{cmds}\0"));
+        }
+    }
+    let names: Vec<&str> = names.collect();
+    format!("task:{}:{}", names.join(","), hex::encode(hasher.finalize()))
 }
 
 /// The hash alerts, history and pins compare: the file's own hash, combined with those of
@@ -337,11 +422,54 @@ struct Follow<'a> {
     seen: HashSet<PathBuf>,
     /// While reading a skill's folder: whether its repository is trusted.
     in_skill: Option<bool>,
+    /// Makefiles, package.json files and justfiles read, with whether they count half.
+    runners: HashMap<PathBuf, Option<(FileData, bool)>>,
+    /// The tasks used from each.
+    tasks: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl Follow<'_> {
+    /// Analyze what `task` (`make:setup`) runs according to the runner's `file`. Returns the
+    /// commands for further hops; None when the file doesn't define it.
+    fn task(&mut self, task: &str, file: &Path, root: &Path, line: usize) -> Option<String> {
+        if !self.runners.contains_key(file) {
+            let fd = match scanner::read_candidate(file, self.scan) {
+                Ok(ReadOutcome::Read(fd)) => Some(fd),
+                _ => None,
+            };
+            let entry = fd.map(|fd| {
+                let ctx = self.enricher.git_state(&fd);
+                let half = ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false) && ctx.repo_trusted;
+                (fd, half)
+            });
+            self.runners.insert(file.to_path_buf(), entry);
+        }
+        let (fd, half) = self.runners.get(file)?.as_ref()?;
+        self.tasks.entry(file.to_path_buf()).or_default().insert(task.to_string());
+        let (runner, name) = tasks::parse(task)?;
+        let cmds = tasks::commands(runner, &fd.text, name)?;
+        let rel = file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        self.out.extend(self.an.analyze_reference(&cmds, "RUN", line, &rel, *half));
+        Some(cmds)
+    }
+
+    /// The runners' files as targets, hashed over the tasks used only.
+    fn task_targets(&mut self) {
+        for (path, names) in std::mem::take(&mut self.tasks) {
+            let Some(Some((fd, _))) = self.runners.get(&path) else { continue };
+            self.targets.push(Target {
+                size: fd.size,
+                mtime: fd.mtime,
+                file_id: fd.file_id.clone(),
+                sha256: Some(task_hash(&fd.text, names.iter().map(String::as_str))),
+                path,
+            });
+        }
+    }
+
     /// Read and analyze one existing file below `root`. Returns its text for further hops.
-    fn read(&mut self, kind: Kind, target: &Path, root: &Path, line: usize, excerpt: &str) -> Option<String> {
+    /// `nested`: a script runs it, which is ordinary, so only its content is reported.
+    fn read(&mut self, kind: Kind, target: &Path, root: &Path, line: usize, excerpt: &str, nested: bool) -> Option<String> {
         let rel = target.strip_prefix(root).unwrap_or(target).to_string_lossy().replace('\\', "/");
         let ReadOutcome::Read(tfd) = scanner::read_candidate(target, self.scan).ok()? else {
             return None;
@@ -354,11 +482,14 @@ impl Follow<'_> {
             sha256: Some(tfd.sha256.clone()),
         });
         if tfd.text.contains('\0') {
+            if nested {
+                return None;
+            }
             let note = format!(" (`{rel}` is binary)");
             self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
             return None;
         }
-        if tfd.truncated {
+        if tfd.truncated && !nested {
             let note = format!(" (`{rel}` is larger than scan.max_file_size)");
             self.out.push(self.an.reference_finding("IMP004", true, line, excerpt, &note));
         }
@@ -367,7 +498,7 @@ impl Follow<'_> {
         let ask = self.in_skill.is_none_or(|trusted| trusted);
         let tctx = if ask { self.enricher.git_state(&tfd) } else { Context::default() };
         let clean = tctx.git_tracked == Some(true) && tctx.git_dirty == Some(false);
-        if tctx.git_root.is_some() && !clean && kind != Kind::Link {
+        if tctx.git_root.is_some() && !clean && kind != Kind::Link && !nested {
             let untracked = tctx.git_tracked != Some(true);
             let state = if untracked {
                 "not tracked by git"
@@ -449,7 +580,7 @@ impl Follow<'_> {
                 read += 1;
                 self.seen.insert(p.clone());
                 let start = self.out.len();
-                self.read(kind, &p, dir, 1, &rel);
+                self.read(kind, &p, dir, 1, &rel, false);
                 // Reference documents name `.env` and key files as a matter of course.
                 let mention = |f: &&mut Finding| f.category == "credential-access";
                 for f in self.out[start..].iter_mut().filter(|f| kind == Kind::Import && mention(f)) {
@@ -512,16 +643,23 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
         targets: Vec::new(),
         seen: HashSet::from([fd.path.clone()]),
         in_skill: None,
+        runners: HashMap::new(),
+        tasks: BTreeMap::new(),
     };
     // Separate budgets: references to files that don't exist must not use up the reads.
     // A missing reference costs one stat per base, so the work stays bounded by the text read.
-    let (mut read, mut missing) = (0usize, 0usize);
-    // (text, the file it came from, depth, line in the scanned file that led here)
-    let mut queue = vec![(fd.text.clone(), fd.path.clone(), 0u32, None::<usize>)];
-    'files: while let Some((text, from, depth, via)) = queue.pop() {
+    let (mut read, mut missing, mut nested) = (0usize, 0usize, 0usize);
+    let mut seen_tasks = HashSet::new();
+    // (text, the file it came from, depth, line in the scanned file that led here, is a script)
+    let mut queue = vec![(fd.text.clone(), fd.path.clone(), 0u32, None::<usize>, false)];
+    'files: while let Some((text, from, depth, via, script)) = queue.pop() {
         let here = from.parent().unwrap_or(dir).to_path_buf();
         let lines: Vec<&str> = text.lines().collect();
-        let mut refs = file_references(&from, &text);
+        let mut refs = if script {
+            script_references(&text)
+        } else {
+            file_references(&from, &text)
+        };
         refs.sort_by_key(|r| r.0);
         for (kind, raw, i) in refs {
             // Links are followed from the scanned file only, not from documents it links to.
@@ -530,6 +668,34 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             }
             let line = via.unwrap_or(i + 1);
             let excerpt = lines.get(i).copied().unwrap_or("");
+            if kind == Kind::Task {
+                let files = tasks::parse(&raw).map_or(&[][..], |(r, _)| r.files());
+                for base in bases(kind, &from, &here, ctx.git_root.as_deref()) {
+                    let inside = |p: &PathBuf| bound.as_ref().filter(|b| p.starts_with(b)).cloned();
+                    let found = files
+                        .iter()
+                        .map(|n| base.join(n))
+                        .find(|p| inside(p).is_some() && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
+                    let Some((file, root)) = found.and_then(|p| inside(&p).map(|r| (p, r))) else {
+                        continue;
+                    };
+                    if seen_tasks.contains(&(file.clone(), raw.clone())) || via_symlink(&root, &file) {
+                        continue;
+                    }
+                    if seen_tasks.len() == MAX_TASKS {
+                        let note = format!(" (only the first {MAX_TASKS} tasks were looked up)");
+                        f.out.push(an.reference_finding("IMP003", false, line, excerpt, &note));
+                        break 'files;
+                    }
+                    if let Some(cmds) = f.task(&raw, &file, &root, line) {
+                        seen_tasks.insert((file.clone(), raw.clone()));
+                        if depth < MAX_DEPTH {
+                            queue.push((cmds, file, depth + 1, Some(line), true));
+                        }
+                    }
+                }
+                continue;
+            }
             let written = substitute(&raw, &from);
             // Every base that has such a file counts: a harmless decoy next to the config
             // must not stand in for the script the project folder really runs.
@@ -537,7 +703,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                 let Some(target) = resolve(&base, &written, project.as_deref(), home.as_deref()) else {
                     continue;
                 };
-                if kind == Kind::Run && system_path(&target) {
+                if kind.runs() && system_path(&target) {
                     continue;
                 }
                 // `skill_folder` reads a skill's own documents, at full weight.
@@ -547,7 +713,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                 // A share named by the text, or reached through a link, is reported, never touched.
                 let in_project = bound.as_ref().is_some_and(|b| target.starts_with(b));
                 if (scanner::is_network_path(&target) && !in_project) || scanner::links_to_network(&target) {
-                    if f.seen.insert(target) {
+                    if !script && f.seen.insert(target) {
                         f.out
                             .push(an.reference_finding("IMP001", false, line, excerpt, &format!(" (`{raw}`, a network path)")));
                     }
@@ -556,21 +722,22 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                 let in_bound = bound.as_ref().filter(|b| target.starts_with(b));
                 let root = in_bound.or_else(|| user_dirs.iter().find(|u| target.starts_with(u))).cloned();
                 let Ok(meta) = std::fs::symlink_metadata(&target) else {
-                    if root.is_some() && kind != Kind::Link && missing < MAX_MISSING && f.seen.insert(target.clone()) {
+                    let record = !script && !matches!(kind, Kind::Link | Kind::Maybe);
+                    if root.is_some() && record && missing < MAX_MISSING && f.seen.insert(target.clone()) {
                         missing += 1;
                         f.targets.push(Target::missing(target));
                     }
                     continue;
                 };
                 let Some(root) = root else {
-                    if ctx.git_root.is_some() && kind != Kind::Link && meta.is_file() && f.seen.insert(target) {
+                    if !script && ctx.git_root.is_some() && kind != Kind::Link && meta.is_file() && f.seen.insert(target) {
                         f.out
                             .push(an.reference_finding("IMP001", false, line, excerpt, &format!(" (`{raw}`)")));
                     }
                     continue;
                 };
                 if via_symlink(&root, &target) {
-                    if kind != Kind::Link && target.is_file() && f.seen.insert(target) {
+                    if !script && kind != Kind::Link && target.is_file() && f.seen.insert(target) {
                         f.out
                             .push(an.reference_finding("IMP004", false, line, excerpt, &format!(" (`{raw}` is a symlink)")));
                     }
@@ -579,20 +746,26 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                 if !meta.is_file() || !f.seen.insert(target.clone()) {
                     continue;
                 }
-                if read == MAX_TARGETS {
+                if script {
+                    if nested == MAX_NESTED {
+                        continue;
+                    }
+                    nested += 1;
+                } else if read == MAX_TARGETS {
                     let note = format!(" (only the first {MAX_TARGETS} were read)");
                     f.out.push(an.reference_finding("IMP003", false, line, excerpt, &note));
                     break 'files;
                 }
-                read += 1;
-                if let Some(text) = f.read(kind, &target, &root, line, excerpt) {
-                    if kind == Kind::Import && depth < MAX_DEPTH {
-                        queue.push((text, target, depth + 1, Some(line)));
+                read += usize::from(!script);
+                if let Some(text) = f.read(kind, &target, &root, line, excerpt, script) {
+                    if kind != Kind::Link && depth < MAX_DEPTH {
+                        queue.push((text, target, depth + 1, Some(line), kind.runs()));
                     }
                 }
             }
         }
     }
+    f.task_targets();
     if skill {
         f.in_skill = Some(ctx.repo_trusted);
         f.skill_folder(dir);

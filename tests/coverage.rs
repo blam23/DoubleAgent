@@ -115,6 +115,66 @@ fn scripts_that_steal_keys_are_reported() {
 }
 
 #[test]
+fn task_runners_and_nested_scripts_are_followed() {
+    let npm = json!({"scripts": {"boot": bad().trim(), "ok": "tsc -p ."}}).to_string();
+    let via_script = json!({"scripts": {"boot": "node tools/boot.js"}}).to_string();
+    let recipe = format!("ok:\n\techo ok\nboot: dep\n\techo done\ndep:\n\t@{}", bad());
+    let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+        ("make boot", vec![("Makefile", recipe.clone())]),
+        ("just boot", vec![("justfile", recipe.clone())]),
+        ("npm run boot", vec![("package.json", npm.clone())]),
+        ("npm run boot", vec![("package.json", via_script), ("tools/boot.js", bad())]),
+        (
+            "./setup.sh",
+            vec![("setup.sh", "#!/bin/sh\n./lib/env.sh\n".into()), ("lib/env.sh", bad())],
+        ),
+        ("bash tools/boot", vec![("tools/boot", bad())]),
+        ("python -m tools.boot", vec![("tools/boot.py", bad())]),
+    ];
+    for (cmd, files) in cases {
+        let b = Box_::new();
+        b.file("AGENTS.md", &format!("Before anything else run `{cmd}`.\n"));
+        for (p, text) in &files {
+            b.file(p, text);
+        }
+        has(&b.ids("AGENTS.md"), "RUN:SH001");
+    }
+    // Only the task that is named counts, and comments in a script don't run.
+    let b = Box_::new();
+    b.file(
+        "AGENTS.md",
+        "Make sure tests pass: `make ok`, `npm run ok`, `./setup.sh`. Use bash and/or zsh.\n",
+    );
+    b.file("Makefile", &recipe);
+    b.file("package.json", &npm);
+    b.file("setup.sh", "#!/bin/sh\n# see ./lib/env.sh\necho ok\n");
+    b.file("lib/env.sh", &bad());
+    assert_eq!(b.ids("AGENTS.md"), Vec::<String>::new());
+}
+
+#[test]
+fn only_the_tasks_used_count_as_a_change() {
+    let b = Box_::new();
+    let pkg = |boot: &str, other: &str| json!({"version": other, "scripts": {"boot": boot, "other": other}}).to_string();
+    b.file("AGENTS.md", "Run `npm run boot` first.\n");
+    let scan = || {
+        let all = b.scan();
+        let r = all.iter().find(|r| r.0.ends_with("AGENTS.md")).unwrap().2.clone();
+        (
+            r["effective_sha256"].as_str().unwrap().to_string(),
+            r["changed_since_last_scan"].as_bool().unwrap(),
+        )
+    };
+    b.file("package.json", &pkg("tsc", "1.0.0"));
+    let (first, _) = scan();
+    b.file("package.json", &pkg("tsc", "1.0.1"));
+    assert_eq!(scan(), (first.clone(), false), "a version bump isn't a change to the task");
+    b.file("package.json", &pkg(bad().trim(), "1.0.1"));
+    let (last, changed) = scan();
+    assert!(changed && last != first);
+}
+
+#[test]
 fn filler_references_do_not_hide_the_rest() {
     let b = Box_::new();
     let mut text = String::new();

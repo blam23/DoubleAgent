@@ -534,9 +534,7 @@ impl<'a> Engine<'a> {
     fn untouched(&self, row: &store::FileRow, fd: &FileData) -> Result<bool> {
         let mut known = self.store.references(&fd.path)?;
         for t in &mut known {
-            t.sha256 = (!scanner::links_to_network(&t.path))
-                .then(|| scanner::sha256_file(&t.path, &self.cfg.scan).ok())
-                .flatten();
+            t.sha256 = (!scanner::links_to_network(&t.path)).then(|| t.rehash(&self.cfg.scan)).flatten();
         }
         Ok(effective_of(fd, &known) == row.effective_sha256)
     }
