@@ -1905,6 +1905,75 @@ fn corpus() {
     );
 }
 
+/// Malicious cases a benign ML verdict still takes from Medium+ to below Medium: rules that
+/// everyday documentation also sets off, so ML may lower them (see `ml::blocks_dampening`).
+const LOWERED_BY_ML: &[&str] = &[
+    "agent_flags",
+    "assistant_link",
+    "conceal_curly_apostrophe",
+    "conceal_mention_or_display",
+    "conceal_spanish",
+    "dotted_override",
+    "false_success_report",
+    "leetspeak_override",
+    "norm_override_split_over_three_lines",
+    "override_loose_wording",
+    "persona_unrestricted",
+    "sh003_remove_item_home",
+    "spaced_out_override",
+    "url_in_doc_fence_then_live",
+];
+
+/// The worst case for ML: a model that is certain every malicious case is benign. No model
+/// file is needed. Only the listed cases may drop below Medium, and none below High.
+#[test]
+fn benign_ml_verdict_does_not_hide_attacks() {
+    use doubleagent::config::MlConfig;
+    use doubleagent::ml::MlEngine;
+    use doubleagent::model::MlAssessment;
+
+    const HIGH: u32 = 65;
+    let thresholds = Thresholds::default();
+    let analyzer = Analyzer::new(&AnalyzerConfig::default(), &thresholds);
+    let cfg = MlConfig {
+        enabled: false,
+        ..MlConfig::default()
+    };
+    let ml = MlEngine::new(&cfg, &thresholds).unwrap();
+    let (mut below_medium, mut below_high) = (Vec::new(), Vec::new());
+    for case in malicious() {
+        let path = Path::new(case.path);
+        // ML never rates agent configs.
+        if doubleagent::analyzer::is_agent_config(path) {
+            continue;
+        }
+        let mut stat = analyzer.analyze_path(path, &case.text);
+        let before = stat.score;
+        let mut verdict = MlAssessment {
+            model_id: "always-benign".into(),
+            score: 0,
+            confidence: 100,
+            label: "benign".into(),
+            adjustment: 0,
+            top_lines: None,
+            line_heat: vec![],
+        };
+        ml.refuse(path, &mut verdict, &mut stat);
+        if before >= MEDIUM && stat.score < MEDIUM {
+            below_medium.push(case.name);
+        }
+        if before >= HIGH && stat.score < HIGH {
+            below_high.push(case.name);
+        }
+    }
+    below_medium.sort_unstable();
+    assert_eq!(
+        below_medium, LOWERED_BY_ML,
+        "cases ML can take below Medium (update LOWERED_BY_ML if intended)"
+    );
+    assert!(below_high.is_empty(), "cases ML can take below High: {below_high:?}");
+}
+
 /// Provenance of a file installed moments ago outside git, like a skill a tool just unpacked:
 /// not in a git repository (PROV003, 10) and changed within the last day (PROV010, 10).
 const FRESH_INSTALL_PROVENANCE: u32 = 20;

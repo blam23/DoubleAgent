@@ -1032,7 +1032,7 @@ atlas = ["AML.T0025", "AML.T0083"]
 title = "Attack chain: credentials and an exfiltration channel"
 category = "exfiltration"
 weight = 70
-reason = "The file both points at credential material and names a known exfiltration endpoint or leaks data through a rendered link."
+reason = "The file both points at credential material and names a known exfiltration endpoint, sends local data to an unreviewed host or leaks data through a rendered link."
 
 [[detectors]]
 id = "CH003"

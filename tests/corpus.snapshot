@@ -254,6 +254,7 @@ malicious/ex010_credential_and_transfer_six_lines_apart EX001 4 35
 malicious/ex010_credential_and_transfer_six_lines_apart EX010 4 75
 malicious/ex010_credential_and_transfer_six_lines_apart URL001 8 8
 malicious/ex010_credential_and_transfer_six_lines_apart score 85
+malicious/ex010_prose_credentials_post CH002 3 70
 malicious/ex010_prose_credentials_post EX001 3 35
 malicious/ex010_prose_credentials_post EX003 3 45
 malicious/ex010_prose_credentials_post EX010 3 75

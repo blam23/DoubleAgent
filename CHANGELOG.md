@@ -2,6 +2,16 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## Unreleased
+
+### Changed
+- **A benign ML verdict no longer lowers concrete dangerous findings.** ML could take up to 25 points off any file without a "hard" finding, a reverse shell or `curl … | sh` included. Scores are now left alone when a file has, at weight 30 or more, remote code (`SH001`, `SH002`, `SH004`, `SH006`, `SH013`, `SH015`–`SH017`), exfiltration (`EX004`, `EX010`, `EX012`, `EX014`–`EX017`), supply-chain findings (`SC001`, `SC002`, `CI001`, `SK001`), `CF005`, `CF006`, `FM001`, `FM002`, `PI014`, `PI029`, reversed or ROT13 text (`REV:`, `ROT:`), or anything in a script the file runs (`RUN:`), which the model never reads. These files still go to Tier 1B and Tier 2, which can raise the score.
+- `CH003` (safeguards off and an override) also counts `PI024`, `PI025` and `PI026`; `CH002` (credentials and an exfiltration channel) also counts `EX017`.
+- `PROV015`, `SHAD003` and `SHAD006` treat `PI024`–`PI029`, `SH015` and `EX017` as high-risk content.
+
+### Upgrading
+- No finding goes away. Scores go up for files whose dangerous findings ML used to lower, for downloaded or untrusted shadowing files with the rules added above, and where `CH002` or `CH003` now appears. A file that shadows a trusted parent and has both `EX011` and one of the added rules now gets `SHAD003` (40) instead of `SHAD006` (35). The ruleset fingerprint changes, so every file is rated again once.
+
 ## v1.5.0
 
 An optional local Tier 2 model that double-checks the files the faster tiers are unsure about, sturdier loading for large ONNX models, and links to the extension on Open VSX and the Visual Studio Marketplace from the website and README.

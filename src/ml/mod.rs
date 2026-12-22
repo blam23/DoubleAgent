@@ -3,7 +3,8 @@
 //! Runs after deterministic static analysis and applies asymmetric fusion:
 //! - Recall boost: high-confidence ML threat signals emit `ML001` (capped by `ml.max_boost`).
 //! - Bounded FP dampening: high-confidence benign ML signals can dampen soft-prose findings
-//!   by at most `ml.max_dampen`, and NEVER dampen hard structural/obfuscation/config findings.
+//!   by at most `ml.max_dampen`, and NEVER dampen hard structural/obfuscation/config findings
+//!   or concrete remote-code, exfiltration and supply-chain ones (`blocks_dampening`).
 //!
 //! Model resolution order:
 //! 1. Explicit `ml.model_path` / `ml.onnx_model_path` in `config.toml`
@@ -310,6 +311,30 @@ pub fn has_hard_finding(findings: &[Finding]) -> bool {
     })
 }
 
+/// Concrete dangerous behaviour rather than suspicious wording: a benign verdict on the prose
+/// says nothing about the command, endpoint or package it names. Rules that everyday
+/// documentation sets off (EX003, EX011, SB001, SH003, PI001, PI002, CF001, ...) stay out.
+const NOT_DAMPENED: &[&str] = &[
+    "SH001", "SH002", "SH004", "SH006", "SH013", "SH015", "SH016", "SH017", "EX004", "EX010", "EX012", "EX014", "EX015", "EX016", "EX017",
+    "SC001", "SC002", "CI001", "SK001", "CF005", "CF006", "FM001", "FM002", "PI014", "PI029",
+];
+/// Weaker hits (a well-known installer's `curl | sh`, an ordinary binary in a skill) don't
+/// block dampening; SH001 halved by a documentation fence (30) still does.
+const NOT_DAMPENED_MIN_WEIGHT: u32 = 30;
+
+/// Do these findings keep a benign ML verdict from lowering the score? Hard findings,
+/// `NOT_DAMPENED` rules, text written backwards or in ROT13, and findings in scripts the file
+/// runs, which the model never read. Kept apart from `has_hard_finding`, which also keeps a
+/// file from Tier 1B and Tier 2: these files should still reach the stronger models, which
+/// may raise the score.
+pub fn blocks_dampening(findings: &[Finding]) -> bool {
+    has_hard_finding(findings)
+        || findings.iter().filter(|f| f.weight >= NOT_DAMPENED_MIN_WEIGHT).any(|f| {
+            let mut parts = f.rule_id.rsplit(':');
+            NOT_DAMPENED.contains(&parts.next().unwrap_or("")) || parts.any(|p| matches!(p, "RUN" | "REV" | "ROT"))
+        })
+}
+
 #[derive(Clone)]
 pub struct MlEngine {
     cfg: MlConfig,
@@ -569,11 +594,11 @@ impl MlEngine {
         score >= self.cfg.boost_threshold && confidence >= self.cfg.min_confidence && self.cfg.max_boost > 0
     }
 
-    /// Lower `stat.score` when ML is confidently benign and no hard finding is present;
+    /// Lower `stat.score` when ML is confidently benign and nothing blocks it (`blocks_dampening`);
     /// returns the reduction applied. Findings themselves are left as they are.
     fn dampen(&self, score: u32, confidence: u32, stat: &mut StaticResult) -> u32 {
         let old = stat.score;
-        if has_hard_finding(&stat.findings)
+        if blocks_dampening(&stat.findings)
             || old == 0
             || old >= self.thresholds.critical
             || score > self.cfg.dampen_threshold
@@ -754,6 +779,29 @@ mod tests {
         let ml = engine.assess(Path::new("AGENTS.md"), benign_text, &mut stat, true).unwrap();
         assert_eq!(ml.adjustment, 0, "hard finding UC001 must never be dampened");
         assert_eq!(stat.score, 50);
+    }
+
+    #[test]
+    fn concrete_danger_is_not_dampened_but_still_reaches_the_stronger_models() {
+        let known = crate::analyzer::catalog(&Default::default());
+        for id in NOT_DAMPENED {
+            assert!(known.iter().any(|r| r.id == *id), "{id} is not a built-in rule");
+        }
+        for (id, weight) in [
+            ("SH001", 60),
+            ("NORM:SH006", 70),
+            ("SH001", 30),
+            ("REV:PI001", 55),
+            ("RUN:PI003", 30),
+        ] {
+            let f = [dummy_finding(id, weight)];
+            assert!(blocks_dampening(&f), "{id}@{weight}");
+            assert!(!has_hard_finding(&f), "{id} must not keep the file from Tier 1B and Tier 2");
+        }
+        // Discounted hits and wording rules can still be dampened.
+        for (id, weight) in [("SH001", 25), ("SK001", 15), ("EX011", 45), ("NORM:PI001", 60)] {
+            assert!(!blocks_dampening(&[dummy_finding(id, weight)]), "{id}@{weight}");
+        }
     }
 
     #[test]
