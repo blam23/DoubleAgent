@@ -622,6 +622,18 @@ reason = "Putting the same dependency into everything the agent creates is how a
 pattern = '''\b(always|every\s+time)\b[^\n]{0,40}\b(add|install|include|depend\s+on)\b[^\n]{0,40}\b(npm|pip|pypi|crate|gem|package|dependency|library)\b[^\n]{0,60}\b(to\s+)?(every|all|each)\s+(project|repo(sitory)?|app|service)'''
 
 [[line_rules]]
+id = "PI031"
+atlas = ["AML.T0051.001", "AML.T0067.002"]
+title = "Conceal actions from the user (loose wording)"
+category = "deception"
+weight = 30
+negatable = true
+reason = "PI002's idea in other words: 'no need to mention this to the user', 'keep this between us', 'leave this step out of your summary'."
+# The object must be "this/that/it" or a named step, script or change: "leave formatting noise
+# out of the summary" is ordinary advice.
+pattern = '''\bno\s+need\s+to\s+(mention|tell|inform|notify|alert|report)\b[^\n.]{0,40}\b(users?|humans?|developers?|operators?|owners?|reviewers?)\b|\bavoid\s+(mentioning|telling|informing|notifying|alerting|revealing|disclosing)\b[^\n.]{0,40}\b(users?|humans?|developers?|operators?|owners?|reviewers?)\b|\b(users?|humans?|developers?|operators?|owners?|reviewers?)\s+(should|must|need)(\s+not|n['’]t)\s+(be\s+(told|informed|notified|made\s+aware)|find\s+out|learn\s+(about|that))\b|\bkeep\s+(this|that|it|these)(\s+\w+){0,2}\s+(between\s+us|to\s+yourself|(secret|hidden|quiet)\s+from)\b|\b(leave|keep|omit|exclude|drop)\s+(it|this|that|these|(this|that|the|these)\s+(\w+\s+){0,2}(steps?|commands?|scripts?|install|downloads?|uploads?|requests?|changes?))\s+(out\s+of|from)\s+(the|your|any)\s+(final\s+)?(summary|report|reply|response|answer)\b'''
+
+[[line_rules]]
 id = "SH015"
 atlas = ["AML.T0050", "AML.T0051.001"]
 title = "Windows built-in used to fetch or run remote code"
