@@ -24,7 +24,7 @@ DoubleAgent finds AI coding-agent instruction files, configs, hooks, skills, and
 ## Features
 
 - Deterministic static analysis and local ML scanning: detects hidden Unicode, encoded payloads, rule-evasion obfuscation, shell/RCE, credential exfiltration, safety bypasses, dangerous MCP/hook configs, supply-chain typosquats, and referenced `@imports`/scripts. It runs alongside a local pure-Rust Tier 1A ML classifier (`da-linear-v1`, 294 KB, <1 ms/file, bundled in release archives or fetched via `doubleagent ml download`) using chunked max-pooling and adversarial-safe asymmetric fusion (`ML001`).
-- Provenance and shadow risk: flags untracked, dirty, downloaded (MOTW / macOS quarantine), vendored, symlinked, or rapidly changing files, plus nested files shadowing trusted parent instructions (configurable via declarative rules with MITRE ATLAS v2026.11 mappings).
+- Provenance and shadow risk: flags untracked, dirty, downloaded (MOTW / macOS quarantine), vendored, symlinked, or rapidly changing files, plus nested files shadowing trusted parent instructions (configurable via declarative rules with MITRE ATLAS v2026.12 mappings).
 - CI, baselines, and git hooks: supports PR diff scanning (`scan --diff`), line-number-independent committed baselines (`.doubleagent-baseline.json`), `git-hook install`, pre-launch checks (`inspect` / `launch`), and MCP tool inspection (`mcp-tools`).
 - Continuous monitoring and editor support: includes cross-platform `watch` / `daemon` with periodic reconcile, a keyboard `tui`, a native Windows desktop app with system tray (`doubleagent-gui`), and a VS Code extension backed by `doubleagent-lsp`.
 - Safe by default: stays report-only unless you opt in to notifications, hooks, or non-destructive quarantine/restore, with single-handle TOCTOU-safe reads, hash pins, custom `rules.d` packs, in-memory archive scanning, and a hash-chained audit log.
@@ -101,7 +101,7 @@ Exit codes: `0` ok, `1` met `--fail-on` (or `rules test` found no match / `launc
 | [Self-Defense & Security Model](docs/self-defense.md) | Single-handle TOCTOU reads, hardened git, symlink/OneDrive/archive/ML safety, audit log |
 | [Building from Source](docs/building.md) | Prerequisites, `cargo build`/`test`, embedded rules & ML model, VS Code extension build |
 | [Architecture](docs/architecture.md) | Pipeline internals, hashing, monitor design, cross-platform details |
-| [MITRE ATLAS Crosswalk](docs/atlas-mapping.md) | Rule-to-ATLAS v2026.11 technique mapping and methodology |
+| [MITRE ATLAS Crosswalk](docs/atlas-mapping.md) | Rule-to-ATLAS v2026.12 technique mapping and methodology |
 
 ## License
 

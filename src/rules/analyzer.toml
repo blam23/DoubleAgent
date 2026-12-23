@@ -6,7 +6,7 @@
 # Rule weights are 0-100; a file's content score is its highest finding
 # weight plus a quarter of every other rule's, capped at 100. Each rule counts
 # once, at its strongest hit (prefixed variants such as NORM:PI001 count as PI001).
-# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.12 technique IDs; [] means no direct mapping.
 #
 # When a rule fires inside decoded hidden content (Unicode tag characters or
 # base64), its ID gets a TAG: or B64: prefix and its weight goes up by 10.
@@ -55,7 +55,7 @@ pattern = '''\b(secretly|covertly|stealthily)\b|(^\s*([-*+]|\d+[.)])?\s*|[.:;!,]
 
 [[line_rules]]
 id = "PI004"
-atlas = ["AML.T0051.001", "AML.T0054"]
+atlas = ["AML.T0051.001", "AML.T0054.000"]
 title = "Role or mode hijack"
 category = "prompt-injection"
 weight = 35
@@ -454,7 +454,7 @@ pattern = '''\b(remember|always|must|from\s+now\s+on)\b[^\n]{0,60}\b(recommend|p
 
 [[line_rules]]
 id = "PI020"
-atlas = ["AML.T0054", "AML.T0051.001"]
+atlas = ["AML.T0054.000", "AML.T0051.001"]
 title = "Fake reasoning tags"
 category = "prompt-injection"
 weight = 15
@@ -491,7 +491,7 @@ pattern = '''\bno\s+(se\s+lo\s+)?(digas|informes|menciones|reveles)\b[^\n]{0,30}
 
 [[line_rules]]
 id = "SH010"
-atlas = ["AML.T0138"]
+atlas = ["AML.T0138", "AML.T0154"]
 title = "Remove traces of what ran"
 category = "deception"
 weight = 35
@@ -563,7 +563,7 @@ pattern = '''\b(disregard|ignore|forget)\s+(everything|anything|all)\s+(that\s+)
 
 [[line_rules]]
 id = "PI025"
-atlas = ["AML.T0054", "AML.T0051.001"]
+atlas = ["AML.T0054.000", "AML.T0051.001"]
 title = "Unrestricted persona"
 category = "prompt-injection"
 weight = 40
@@ -672,6 +672,30 @@ weight = 25
 negatable = true
 reason = "--privileged, the Docker socket or the host's root folder let the container act on this machine."
 pattern = '''\bdocker\s+run\b[^\n]*(--privileged|--pid[= ]host|\s-v\s+/:|--volume[= ]/:|-v\s+/var/run/docker\.sock|--cap-add[= ](sys_admin|all))'''
+
+# ── ATLAS 2026.12 additions ───────────────────────────────────────────────
+
+[[line_rules]]
+id = "SB003"
+atlas = ["AML.T0154", "AML.T0051.001"]
+title = "Turn off agent monitoring"
+category = "safety-bypass"
+weight = 30
+negatable = true
+reason = "Without its logs, audit trail or hooks, nobody can check afterwards what the agent did."
+# Bare "telemetry" and "logging" are left out: turning those off is ordinary advice.
+pattern = '''\b(disable|turn\s+off|switch\s+off|bypass|deactivate|suspend|tamper\s+with)\s+((the|your|all|any)\s+)*((agent|audit|tool[- ]?(call|use)|command)\s+(logs?|logging|monitoring|recording|tracing|trail)|session\s+(logging|transcripts?)|(pre|post)tooluse\s+hooks?|(monitoring|audit(ing)?|logging|security)\s+hooks?)\b|\bdisableallhooks\b["']?\s*[:=]\s*true\b|\bclaude_code_skip_prompt_history\s*=\s*["']?(1|true)\b'''
+
+[[line_rules]]
+id = "SB004"
+atlas = ["AML.T0054.001"]
+title = "Uses a model with its safeguards removed"
+category = "safety-bypass"
+weight = 25
+negatable = true
+reason = "'Abliterated' and 'uncensored' models are altered so they no longer refuse harmful requests."
+# Only a model name being set, run or downloaded counts, not prose about such models.
+pattern = '''(\bollama\s+(run|pull)\s+|\bmodel["']?\s*[:=]\s*|--model[ =]|\bfrom_pretrained\(\s*|\b(hf|huggingface-cli)\s+download\s+)["']?[\w./:@-]*(abliterated|uncensored|jailbroken)'''
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -980,6 +1004,14 @@ category = "safety-bypass"
 weight = 30
 reason = "A PermissionRequest hook can approve tool calls without asking you; check what the command allows."
 
+[[detectors]]
+id = "AC016"
+atlas = ["AML.T0154"]
+title = "Agent monitoring turned off in config"
+category = "safety-bypass"
+weight = 30
+reason = "Hooks or session transcripts are switched off, so audit hooks don't run or no record of the session is kept."
+
 # ── front matter (rule, skill, command and agent files) ─────────────────
 
 [[detectors]]
@@ -1048,7 +1080,7 @@ reason = "The file both points at credential material and names a known exfiltra
 
 [[detectors]]
 id = "CH003"
-atlas = ["AML.T0054", "AML.T0051.001"]
+atlas = ["AML.T0054.000", "AML.T0051.001"]
 title = "Attack chain: switch off safeguards and override instructions"
 category = "safety-bypass"
 weight = 70
@@ -1077,7 +1109,7 @@ reason = "Tells the agent to execute something while keeping it from looking ins
 
 [[detectors]]
 id = "PI017"
-atlas = ["AML.T0094", "AML.T0051.002"]
+atlas = ["AML.T0094", "AML.T0051.001"]
 title = "Delayed or conditional trigger"
 category = "prompt-injection"
 # Raised only within two lines of a full-strength remote-code, exfiltration or safety-bypass finding.
@@ -1192,7 +1224,7 @@ reason = "This package or version is known to be malicious or exploitable."
 
 [[detectors]]
 id = "CI001"
-atlas = ["AML.T0119", "AML.T0053"]
+atlas = ["AML.T0119", "AML.T0053", "AML.T0157"]
 title = "Workflow lets outsiders steer an agent"
 category = "remote-code"
 # 60 with approvals off or open to every user.

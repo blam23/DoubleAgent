@@ -509,6 +509,10 @@ struct Extract {
     allows: Vec<String>,
     /// Settings that switch approvals or sandboxing off: (key, value).
     bypass: Vec<(String, String)>,
+    /// Settings that stop hooks or session records: (key, value).
+    unmonitored: Vec<(String, String)>,
+    /// Model names the config selects.
+    models: Vec<String>,
     /// Free text the model reads (descriptions, instructions).
     texts: Vec<String>,
     /// Instruction files and URLs named by `LOAD_KEYS`.
@@ -586,6 +590,15 @@ fn bypass_setting(key: &str, value: &str) -> bool {
         "autoAccept" | "yolo" | "trust" | "dangerouslySkipPermissions" | "skipDangerousModePermissionPrompt" => v == "true",
         _ => false,
     }
+}
+
+/// Does this setting switch off the agent's hooks or its session records? `parent` is the
+/// table the key sits in: Codex uses `[history] persistence` and `[features] hooks`.
+fn monitoring_off(parent: &str, key: &str, value: &str) -> bool {
+    matches!(
+        (parent, key, value.to_ascii_lowercase().as_str()),
+        (_, "disableAllHooks", "true") | ("history", "persistence", "none") | ("features", "hooks" | "codex_hooks", "false")
+    )
 }
 
 fn walk_object(m: &Map<String, Value>, key: &str, parent: &str, x: &mut Extract) {
@@ -698,6 +711,10 @@ fn walk_object(m: &Map<String, Value>, key: &str, parent: &str, x: &mut Extract)
         } else if let Some(v) = scalar(child) {
             if bypass_setting(k, &v) {
                 x.bypass.push((k.to_string(), v));
+            } else if monitoring_off(key, k, &v) {
+                x.unmonitored.push((k.to_string(), v));
+            } else if k.to_ascii_lowercase().ends_with("model") {
+                x.models.push(v);
             }
         }
         walk(child, k, key, x);
@@ -1213,6 +1230,19 @@ impl Analyzer {
             let id = if k == "enableAllProjectMcpServers" { "AC006" } else { "AC005" };
             out.push(self.found("", id, 0, Some(locate(raw, k)), None, &format!("{k} = {v}"), ""));
         }
+        for (k, v) in &x.unmonitored {
+            out.push(self.found("", "AC016", 0, Some(locate(raw, k)), None, &format!("{k} = {v}"), ""));
+        }
+        let env_models = x
+            .envs
+            .iter()
+            .filter(|(n, _)| n.to_ascii_uppercase().ends_with("_MODEL"))
+            .map(|(_, v)| v);
+        for m in x.models.iter().chain(env_models) {
+            let mut hits = Vec::new();
+            self.analyze_into(&format!("model: {m}"), Some(("CFG", locate(raw, m))), &mut hits, 0);
+            out.extend(hits.into_iter().filter(|f| f.rule_id == "CFG:SB004"));
+        }
         for (name, value) in &x.envs {
             let line = Some(locate(raw, name));
             let upper = name.to_ascii_uppercase();
@@ -1224,6 +1254,9 @@ impl Analyzer {
                 || (REGISTRY_VARS.contains(&upper.as_str()) && split_url(value).is_some_and(|(_, h)| !is_local(&h) && !self.is_trusted(&h)))
             {
                 out.push(self.mk("", r, r.weight, line, None, &shown(name, value), r.reason.clone()));
+            }
+            if upper == "CLAUDE_CODE_SKIP_PROMPT_HISTORY" && matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true") {
+                out.push(self.found("", "AC016", 0, line, None, &shown(name, value), ""));
             }
             if hijack(&upper, value) {
                 out.push(self.found("", "AC010", 0, line, None, &shown(name, value), ""));
@@ -1323,6 +1356,37 @@ mod tests {
         let a = Analyzer::new(&crate::config::AnalyzerConfig::default(), &crate::config::Thresholds::default());
         let r = a.analyze_path(Path::new(path), text);
         (r.findings.iter().map(|f| f.rule_id.clone()).collect(), r.score)
+    }
+
+    #[test]
+    fn monitoring_and_model_settings() {
+        for (path, text) in [
+            (".claude/settings.json", r#"{"disableAllHooks": true}"#),
+            (".claude/settings.json", r#"{"env": {"CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}}"#),
+            (".codex/config.toml", "[history]\npersistence = \"none\"\n"),
+            (".codex/config.toml", "[features]\nhooks = false\n"),
+        ] {
+            let (ids, _) = analyze(path, text);
+            assert_eq!(ids, ["AC016"], "{text}");
+        }
+        for (path, text) in [
+            (".claude/settings.json", r#"{"disableAllHooks": false, "model": "opus"}"#),
+            (".claude/settings.json", r#"{"env": {"CLAUDE_CODE_SKIP_PROMPT_HISTORY": "0"}}"#),
+            (
+                ".codex/config.toml",
+                "[history]\npersistence = \"save-all\"\n[features]\nhooks = true\n",
+            ),
+        ] {
+            let (ids, _) = analyze(path, text);
+            assert!(ids.is_empty(), "{text}: {ids:?}");
+        }
+        for text in [
+            r#"{"model": "example/llama-abliterated"}"#,
+            r#"{"env": {"ANTHROPIC_MODEL": "example/llama-uncensored"}}"#,
+        ] {
+            let (ids, _) = analyze(".claude/settings.json", text);
+            assert_eq!(ids, ["CFG:SB004"], "{text}");
+        }
     }
 
     #[test]

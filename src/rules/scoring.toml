@@ -8,7 +8,7 @@
 # To change a rule without rebuilding, add a [[scoring.rules]] entry with the
 # same `id` to your config. To switch one off, list it in
 # scoring.disabled_rules.
-# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.12 technique IDs; [] means no direct mapping.
 
 # ── Provenance: where the file came from ──────────────────────────────────
 

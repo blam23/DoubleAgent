@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-pub const VERSION: &str = "2026.11";
+pub const VERSION: &str = "2026.12";
 
 /// Every technique in that release, one `ID name` per line.
 const LIST: &str = include_str!("rules/atlas-techniques.txt");
@@ -15,7 +15,13 @@ static TECHNIQUES: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|
 });
 
 /// Techniques removed upstream. User rules that cite one still load, with a warning.
-const RETIRED: &[(&str, &str)] = &[("AML.T0057", "LLM Data Leakage, removed in ATLAS 2026.10")];
+const RETIRED: &[(&str, &str)] = &[
+    (
+        "AML.T0051.002",
+        "LLM Prompt Injection: Triggered, replaced by AML.T0157 in ATLAS 2026.12",
+    ),
+    ("AML.T0057", "LLM Data Leakage, removed in ATLAS 2026.10"),
+];
 
 pub fn is_known_technique(id: &str) -> bool {
     TECHNIQUES.iter().any(|(t, _)| *t == id)
@@ -46,7 +52,7 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), TECHNIQUES.len(), "duplicate technique ID");
-        assert_eq!(sorted.len(), 235, "ATLAS 2026.11 has 235 techniques and sub-techniques");
+        assert_eq!(sorted.len(), 240, "ATLAS 2026.12 has 240 techniques and sub-techniques");
     }
 
     /// Each row of the crosswalk document names its technique as ATLAS does.
