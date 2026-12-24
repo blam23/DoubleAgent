@@ -37,7 +37,7 @@ png = "0.18"
 raw-window-handle = "0.6"
 regex = "1"
 rfd = "0.17.2"
-rusqlite = { version = "0.41.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10.0"
