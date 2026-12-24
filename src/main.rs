@@ -1183,7 +1183,7 @@ fn run() -> Result<i32> {
                 apply_actions: !no_actions,
                 skip_unchanged: true,
             };
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines();
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines().for_monitor();
             watch::run(&engine, &roots, |out, label| {
                 let shown: Vec<&model::Report> = out.reports.iter().filter(|r| !r.suppressed && r.severity >= min_severity).collect();
                 let ts = chrono::Local::now().format("%H:%M:%S");
@@ -1218,7 +1218,7 @@ fn run() -> Result<i32> {
                 apply_actions: !no_actions,
                 skip_unchanged: true,
             };
-            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines();
+            let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines().for_monitor();
             watch::run(&engine, &roots, |out, label| {
                 if label != "change" || !out.reports.is_empty() {
                     eprintln!("{label}: {} files checked, {} unchanged", out.reports.len(), out.unchanged);
@@ -1302,6 +1302,7 @@ fn run() -> Result<i32> {
                 AllowCmd::Remote { pattern, note } => {
                     let id = store.add_allow("remote", &pattern, None, note.as_deref())?;
                     println!("Added remote rule #{id}: {pattern} (critical findings still surface)");
+                    println!("It covers only clones you trusted with `doubleagent allow repo`: any folder can claim this remote.");
                     for w in doubleagent::score::remote_warnings([pattern.as_str()], "remote rule") {
                         eprintln!("warning: {w}");
                     }

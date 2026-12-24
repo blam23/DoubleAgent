@@ -1,4 +1,4 @@
-//! Opt-in look inside archives (`scan.archives`, used by `scan` only): zip files and formats
+//! A look inside archives (`scan.archives`, used by `scan` only): zip files and formats
 //! built on them (skills, extensions, wheels) and gzipped tars. Instruction files packed in a download are scored before anyone unpacks them. Matching entries
 //! are read into memory within fixed limits; nothing is extracted to disk.
 //!
@@ -125,6 +125,11 @@ impl Reader<'_> {
 
     fn entry(&mut self, i: usize, name: &Path, size: u64, r: impl Read) {
         let virt = self.archive.join(name);
+        // Before reading: thousands of entries past the limit would each be unpacked for nothing.
+        if self.read >= MAX_READ_BYTES && self.matcher.is_candidate(&virt) {
+            self.out.unread.push((name.to_path_buf(), "archive read limit reached".into()));
+            return;
+        }
         let mut bytes = Vec::new();
         // A corrupt stream or CRC mismatch drops that entry, not the rest of the archive.
         if let Err(e) = r.take(self.cfg.max_file_size.saturating_add(1)).read_to_end(&mut bytes) {

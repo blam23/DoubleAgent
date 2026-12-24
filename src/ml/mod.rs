@@ -321,17 +321,24 @@ const NOT_DAMPENED: &[&str] = &[
 /// Weaker hits (a well-known installer's `curl | sh`, an ordinary binary in a skill) don't
 /// block dampening; SH001 halved by a documentation fence (30) still does.
 const NOT_DAMPENED_MIN_WEIGHT: u32 = 30;
+/// Lower for what the model never read, scripts and imported files: its verdict isn't about them.
+const UNREAD_MIN_WEIGHT: u32 = 20;
 
 /// Do these findings keep a benign ML verdict from lowering the score? Hard findings,
-/// `NOT_DAMPENED` rules, text written backwards or in ROT13, and findings in scripts the file
-/// runs, which the model never read. Kept apart from `has_hard_finding`, which also keeps a
+/// `NOT_DAMPENED` rules, text written backwards or in ROT13, and findings in files this one
+/// runs or imports, which the model never read. Kept apart from `has_hard_finding`, which also keeps a
 /// file from Tier 1B and Tier 2: these files should still reach the stronger models, which
 /// may raise the score.
 pub fn blocks_dampening(findings: &[Finding]) -> bool {
     has_hard_finding(findings)
-        || findings.iter().filter(|f| f.weight >= NOT_DAMPENED_MIN_WEIGHT).any(|f| {
+        || findings.iter().any(|f| {
             let mut parts = f.rule_id.rsplit(':');
-            NOT_DAMPENED.contains(&parts.next().unwrap_or("")) || parts.any(|p| matches!(p, "RUN" | "REV" | "ROT"))
+            let base = parts.next().unwrap_or("");
+            let prefixes: Vec<&str> = parts.collect();
+            let unread = prefixes.iter().any(|p| matches!(*p, "RUN" | "IMP")) || matches!(base, "IMP003" | "IMP004");
+            (unread && f.weight >= UNREAD_MIN_WEIGHT)
+                || f.weight >= NOT_DAMPENED_MIN_WEIGHT
+                    && (NOT_DAMPENED.contains(&base) || prefixes.iter().any(|p| matches!(*p, "REV" | "ROT")))
         })
 }
 
@@ -607,7 +614,11 @@ impl MlEngine {
         {
             return 0;
         }
-        let reduction = (old / 2).min(self.cfg.max_dampen);
+        let mut reduction = (old / 2).min(self.cfg.max_dampen);
+        // What the rules rate high stays high: a model's opinion doesn't decide that alone.
+        if old >= self.thresholds.high {
+            reduction = reduction.min(old - self.thresholds.high);
+        }
         stat.score = old - reduction;
         reduction
     }
@@ -795,6 +806,9 @@ mod tests {
             ("SH001", 30),
             ("REV:PI001", 55),
             ("RUN:PI003", 30),
+            ("RUN:SH004", 22),
+            ("IMP:PI001", 45),
+            ("IMP003", 40),
         ] {
             let f = [dummy_finding(id, weight)];
             assert!(blocks_dampening(&f), "{id}@{weight}");
@@ -819,6 +833,19 @@ mod tests {
         assert!(ml.adjustment < 0, "expected bounded dampening, got {}", ml.adjustment);
         assert_eq!(stat.score, (45i32 + ml.adjustment) as u32);
         assert_eq!(stat.findings.len(), 1, "original rule finding stays visible");
+    }
+
+    #[test]
+    fn a_high_rating_stays_high() {
+        let engine = test_engine();
+        let text = "# Build and Test\nRun `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test`.\nKeep modules small and add unit tests for new behavior.\n";
+        let mut stat = StaticResult {
+            score: 70,
+            findings: vec![dummy_finding("PI003", 70)],
+        };
+        let ml = engine.assess(Path::new("AGENTS.md"), text, &mut stat, true).unwrap();
+        assert!(ml.adjustment < 0);
+        assert_eq!(stat.score, Thresholds::default().high);
     }
 
     #[test]

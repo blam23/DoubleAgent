@@ -41,7 +41,7 @@ impl Watch {
             &cfg,
             format!(
                 "[watch]\ndebounce_ms = 300\nreconcile_minutes = 60\nforce_polling = {polling}\npoll_interval_secs = 2\n\
-                 [provenance]\nuse_git = false\n[ml]\nenabled = false\n"
+                 [provenance]\nuse_git = false\n[ml]\nenabled = false\n[policy]\nnotify = false\n"
             ),
         )
         .unwrap();

@@ -52,7 +52,10 @@ pub fn excerpt_hash(excerpt: &str) -> String {
 
 /// `excerpt_hash` of a finding, with what its excerpt leaves out (`Finding::evidence`).
 pub fn finding_hash(f: &Finding) -> String {
-    if f.evidence.is_empty() {
+    if let Some(hash) = f.evidence.strip_prefix('=') {
+        // Taken before a secret in the excerpt was hidden.
+        hash.to_string()
+    } else if f.evidence.is_empty() {
         excerpt_hash(&f.excerpt)
     } else {
         excerpt_hash(&format!("{} {}", f.excerpt, f.evidence))

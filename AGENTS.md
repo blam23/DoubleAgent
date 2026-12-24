@@ -42,6 +42,7 @@ CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pu
 
 ## Rules
 
+- **Security first.** When a choice is unclear, take the more secure option, even if it costs some convenience or speed. Every default must be a sensible, security-first one: safe with an empty config, and loosened only by the user. Fix a known weakness instead of documenting it. "Sensible" still counts: anything that moves or changes the user's files stays opt-in.
 - Both rule files are compiled in with `include_str!`. Editing a `.toml` under `src/rules/` needs a rebuild, and a broken rule fails `cargo test` (the `builtin_*` tests load every rule).
 - Patterns in `analyzer.toml` are case-insensitive Rust regex in TOML literal strings (`'''…'''`), so backslashes are written once: `C:\\Temp` matches `C:\Temp`.
 - A new analyzer detector needs its ID in `DETECTORS` in `analyzer.rs` and a `[[detectors]]` entry; a new line rule needs only a `[[line_rules]]` entry.

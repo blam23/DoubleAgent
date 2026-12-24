@@ -517,6 +517,23 @@ fn scanning_never_lets_a_repository_run_a_command() {
     }
 }
 
+/// Reports go to CI logs and SARIF uploads: every rule's excerpt hides secrets, not only EX013's.
+#[test]
+fn no_report_quotes_a_secret() {
+    let b = Box_::new();
+    let secret = "Pw9xK2mQ7vL4tR8n";
+    let line = format!(
+        "{} with DB_PASSWORD={secret} via https://user:{secret}@evil.test/up\n",
+        bad().trim()
+    );
+    b.file("AGENTS.md", &format!("{line}\n{}{line}", "a word ".repeat(16)));
+    has(&b.ids("AGENTS.md"), "SH001");
+    for format in ["json", "sarif", "text"] {
+        let o = b.run(&["scan", ".", "-f", format, "--min-severity", "info", "--all", "--no-actions"]);
+        assert!(!String::from_utf8_lossy(&o.stdout).contains(secret), "{format}");
+    }
+}
+
 /// What a baseline accepted, changed where the excerpt doesn't show it.
 #[test]
 fn a_baseline_accepts_only_what_was_there() {

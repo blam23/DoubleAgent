@@ -695,6 +695,7 @@ fn spawn_monitor(cfg: &Config, db_path: &Path, roots: Vec<PathBuf>) -> Result<Mo
                 },
             )?
             .with_repo_baselines()
+            .for_monitor()
             .with_progress(move |p| {
                 let _ = progress_tx.send(AppMessage::Progress(p));
             });

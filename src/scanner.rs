@@ -248,13 +248,17 @@ fn dependency_noise(path: &Path, name: &str) -> bool {
         name,
         "package.json" | ".env" | ".envrc" | "devcontainer.json" | ".devcontainer.json" | ".lsp.json"
     ) || matches!(name.rsplit_once('.'), Some((_, "js" | "ts" | "mjs")));
-    generic
-        && path.components().any(|c| {
-            matches!(
-                c.as_os_str().to_string_lossy().to_lowercase().as_str(),
-                "node_modules" | "site-packages" | ".pnpm-store" | ".yarn" | "extensions"
-            )
-        })
+    if !generic {
+        return false;
+    }
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    parts.iter().enumerate().any(|(i, p)| match p.as_str() {
+        "node_modules" | "site-packages" | ".pnpm-store" | ".yarn" => true,
+        // An editor's or agent's installed ones (`.vscode/extensions`, `resources/app/extensions`),
+        // not a project's own folder of that name.
+        "extensions" => i > 0 && (parts[i - 1].starts_with('.') || parts[i - 1] == "app"),
+        _ => false,
+    })
 }
 
 /// Folders agents keep their files in, and the subfolders they load from.
@@ -848,6 +852,18 @@ pub fn sha256_bytes(bytes: &[u8], cfg: &ScanConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projects_own_extensions_folder_is_not_noise() {
+        assert!(!dependency_noise(Path::new("/r/extensions/pkg/package.json"), "package.json"));
+        for p in [
+            "/h/.vscode/extensions/x/package.json",
+            "/opt/code/resources/app/extensions/x/package.json",
+            "/r/node_modules/x/package.json",
+        ] {
+            assert!(dependency_noise(Path::new(p), "package.json"), "{p}");
+        }
+    }
 
     #[test]
     fn a_same_size_rewrite_within_a_second_is_seen() {

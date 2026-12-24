@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::{app_dir, Config};
-use crate::model::Report;
+use crate::model::{Report, Severity};
 use crate::scanner::{sha256_file, sha256_whole_file};
 use crate::store::Store;
 
@@ -17,24 +17,78 @@ pub fn quarantine_dir(cfg: &Config) -> PathBuf {
     cfg.policy.quarantine_dir.clone().unwrap_or_else(|| app_dir().join("quarantine"))
 }
 
+/// The notifications of one run: a few on their own, the rest in one summary, so a first scan
+/// with many findings doesn't bury the screen.
+pub struct Notices {
+    at: Option<Severity>,
+    /// Asked for in the config. The default stays quiet where there is no desktop to show it.
+    asked: bool,
+    shown: usize,
+    more: usize,
+    failed: bool,
+}
+
+impl Notices {
+    const EACH: usize = 3;
+
+    pub fn new(cfg: &Config, monitor: bool) -> Notices {
+        Notices {
+            at: cfg.policy.notify_level(monitor),
+            asked: cfg.policy.notify_at.is_some(),
+            shown: 0,
+            more: 0,
+            failed: false,
+        }
+    }
+
+    pub fn on(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Announce `report` if it is due. None when it isn't.
+    fn announce(&mut self, report: &Report) -> Option<String> {
+        if self.at.is_none_or(|at| report.severity < at) || self.failed {
+            return None;
+        }
+        if self.shown == Self::EACH {
+            self.more += 1;
+            return Some("notified".into());
+        }
+        let msg = format!(
+            "{} risk ({}) agent file: {}",
+            report.severity.as_str().to_uppercase(),
+            report.scores.final_score,
+            report.path.display()
+        );
+        match notify(&msg) {
+            Ok(()) => {
+                self.shown += 1;
+                Some("notified".into())
+            }
+            Err(e) => {
+                self.failed = true;
+                self.asked.then(|| format!("notify failed: {e}"))
+            }
+        }
+    }
+
+    /// Announce the ones counted but not shown.
+    pub fn finish(self) {
+        if self.more > 0 {
+            let _ = notify(&format!("{} more agent files need a look.", self.more));
+        }
+    }
+}
+
 /// Apply configured actions to one report. Returns a description of each action taken.
-pub fn apply(report: &mut Report, cfg: &Config, store: &Store, fresh: bool) -> Vec<String> {
+pub fn apply(report: &mut Report, cfg: &Config, store: &Store, fresh: bool, notices: &mut Notices) -> Vec<String> {
     let mut done = Vec::new();
     if report.suppressed {
         return done;
     }
     let sev = report.severity;
-    if fresh && cfg.policy.notify_at.map(|t| sev >= t).unwrap_or(false) {
-        let msg = format!(
-            "{} risk ({}) agent file: {}",
-            sev.as_str().to_uppercase(),
-            report.scores.final_score,
-            report.path.display()
-        );
-        match notify(&msg) {
-            Ok(()) => done.push("notified".to_string()),
-            Err(e) => done.push(format!("notify failed: {e}")),
-        }
+    if fresh {
+        done.extend(notices.announce(report));
     }
     if fresh && cfg.policy.hook_at.map(|t| sev >= t).unwrap_or(false) && !cfg.policy.hook_command.is_empty() {
         match run_hook(&cfg.policy.hook_command, report, HOOK_WAIT) {
@@ -393,7 +447,21 @@ pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Scores, Severity};
+    use crate::model::Scores;
+
+    fn apply(report: &mut Report, cfg: &Config, store: &Store, fresh: bool) -> Vec<String> {
+        super::apply(report, cfg, store, fresh, &mut Notices::new(cfg, false))
+    }
+
+    #[test]
+    fn monitors_notify_by_default_and_scans_do_not() {
+        let mut p = Config::default().policy;
+        assert_eq!((p.notify_level(true), p.notify_level(false)), (Some(Severity::High), None));
+        p.notify_at = Some(Severity::Medium);
+        assert_eq!(p.notify_level(false), Some(Severity::Medium));
+        p.notify = false;
+        assert_eq!(p.notify_level(true), None);
+    }
 
     struct Fixture {
         tmp: tempfile::TempDir,

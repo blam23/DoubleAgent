@@ -49,7 +49,7 @@ An `AGENTS.md` is an instruction file that coding agents read and obey automatic
 - Match filenames case-insensitively, since macOS and Windows are case-insensitive by default.
 - The filename list is configurable: `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `copilot-instructions.md`, and so on.
 - Glob patterns come in three kinds. Narrow patterns (`.cursor/rules/*.mdc`, `.claude/agents/*.md`) always match. Broad patterns that also match ordinary files (`.vscode/settings.json`, `.vscode/tasks.json`, `~/.claude.json`) are **content-gated**: the file is read and kept only if it holds agent settings (MCP servers, hooks, folder-open tasks, agent instructions). Gated-out files are stored with `agent_relevant = 0` so they are not re-read until they change, and they never appear in reports. Memory files (`~/.claude/projects/*/memory/*.md`, `memory-bank/*.md` and similar) are matched like instruction files; the memory-write finding `CF004` is not raised inside them.
-- Do not descend into archives by default. `scan.archives` opts `scan` into reading `.zip` entries in memory (size, entry and ratio limits, never extracted), reported under `<archive>.zip/<entry>` with `context.archive`.
+- `scan` reads archive entries in memory unless `scan.archives` is off; the monitors don't open archives (size, entry and ratio limits, never extracted), reported under `<archive>.zip/<entry>` with `context.archive`.
 
 **Monitor.**
 - Native watchers per OS, debounced and coalesced.

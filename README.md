@@ -27,7 +27,7 @@ DoubleAgent finds AI coding-agent instruction files, configs, hooks, skills, and
 - Provenance and shadow risk: flags untracked, dirty, downloaded (MOTW / macOS quarantine), vendored, symlinked, or rapidly changing files, plus nested files shadowing trusted parent instructions (configurable via declarative rules with MITRE ATLAS v2026.12 mappings).
 - CI, baselines, and git hooks: supports PR diff scanning (`scan --diff`), line-number-independent committed baselines (`.doubleagent-baseline.json`), `git-hook install`, pre-launch checks (`inspect` / `launch`), and MCP tool inspection (`mcp-tools`).
 - Continuous monitoring and editor support: includes cross-platform `watch` / `daemon` with periodic reconcile, a keyboard `tui`, a native Windows desktop app with system tray (`doubleagent-gui`), and a VS Code extension backed by `doubleagent-lsp`.
-- Safe by default: stays report-only unless you opt in to notifications, hooks, or non-destructive quarantine/restore, with single-handle TOCTOU-safe reads, hash pins, custom `rules.d` packs, in-memory archive scanning, and a hash-chained audit log.
+- Safe by default: never touches your files unless you opt in to hooks or non-destructive quarantine/restore, notifies you when a monitor finds something high, with single-handle TOCTOU-safe reads, hash pins, custom `rules.d` packs, in-memory archive scanning, and a hash-chained audit log.
 
 ## Download
 

@@ -46,11 +46,12 @@ Changing `[ml]` settings or updating the model automatically updates the scanner
 
 ## Policy (report-only by default)
 
-DoubleAgent never modifies or deletes files unless you opt in to actions under `[policy]`:
+DoubleAgent never modifies or deletes files unless you opt in to actions under `[policy]`. The monitors (`watch`, `daemon`, the desktop app) show a notification for new high and critical results by default; `notify = false` turns that off, and `scan` notifies only when `notify_at` is set:
 
 ```toml
 [policy]
-notify_at = "high"          # native OS notification
+notify = true               # false: no OS notifications at all
+notify_at = "high"          # native OS notification; more than 3 in one run are summed up in one
 hook_at = "high"            # run hook_command with report JSON on stdin (a scan waits up to 60 s for it)
 hook_command = ["powershell", "-File", "C:/tools/on-rogue.ps1"]
 quarantine_at = "critical"  # move to quarantine folder (never deletes)
@@ -79,12 +80,12 @@ doubleagent allow remove 3
 ```
 
 - **Hash pins (`pin`):** Suppress the file only while its **effective hash** (`effective_sha256` — its own content plus every imported or referenced script) matches. Any edit marks it `pin-mismatch`, raises provenance risk (`PROV011`), and brings it back for review.
-- **Path & remote rules (`path`, `remote`):** Suppress findings below **Critical** (Critical is never suppressed). Remote rules apply only to committed, unmodified files in repositories without a download mark, matching host and whole leading path segments (`github.com/acme` matches `github.com/acme/app`, not `github.com/acme-evil` or `evil.com/github.com/acme`). The same matching rules apply to `provenance.trusted_remotes`.
+- **Path & remote rules (`path`, `remote`):** Suppress findings below **Critical** (Critical is never suppressed). A remote is what the repository says about itself, and any folder can claim one, so remote rules apply only in clones you also trusted with `allow repo` (or `scan --trust-repos`), and there only to committed, unmodified files in repositories without a download mark, matching host and whole leading path segments (`github.com/acme` matches `github.com/acme/app`, not `github.com/acme-evil` or `evil.com/github.com/acme`). The same matching rules apply to `provenance.trusted_remotes`.
 - **Viewing suppressed files:** Pass `--all` to `scan` or `report`.
 
 ## Scanning archives
 
-Set `scan.archives = true` to inspect `.zip`, `.skill`, `.vsix`, `.whl`, `.mcpb`, `.dxt`, `.nupkg`, `.tgz`, and `.tar.gz` archives during `doubleagent scan`:
+`doubleagent scan` looks inside `.zip`, `.skill`, `.vsix`, `.whl`, `.mcpb`, `.dxt`, `.nupkg`, `.tgz`, and `.tar.gz` archives (`scan.archives = false` turns this off):
 
 - Entries are read in memory (never extracted) under strict size, entry-count, and compression-ratio limits (512 MB archive max, 50,000 entries, 32 MB read).
 - Reported as `<archive>.zip/<entry>` with `context.archive` set, scored as untrusted (`PROV020`), and inheriting the archive's OS download mark if present.

@@ -91,7 +91,8 @@ pub struct Finding {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: usize,
     /// What a baseline must know beyond the excerpt: a hash of the part that was cut off or
-    /// hidden, and of the findings `omitted` counts. Empty when the excerpt says it all.
+    /// hidden, and of the findings `omitted` counts (`=` and the final hash once a report hides
+    /// secrets in the excerpt). Empty when the excerpt says it all.
     #[serde(skip)]
     pub evidence: String,
     /// The imported, linked or run file the finding is in, when it isn't the reported file

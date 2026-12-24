@@ -1335,6 +1335,7 @@ impl DoubleAgentApp {
     /// Put a file back. With `whitelist`, pin its exact content first so it isn't re-quarantined.
     fn restore_entry(&mut self, row: &QuarantineRow, whitelist: bool) -> Result<String> {
         let store = Store::open(&self.db_path)?;
+        let mut pinned = None;
         if whitelist {
             // Pins compare the effective hash; the quarantine's verdict carries it when the
             // file imported or ran others (only if it is still the same content).
@@ -1343,10 +1344,18 @@ impl DoubleAgentApp {
                 .as_ref()
                 .filter(|r| r.sha256 == row.sha256)
                 .map_or(row.sha256.as_str(), |r| r.effective());
-            store.add_allow("pin", &row.original_path, Some(pin), Some("whitelisted from the Quarantine tab"))?;
+            pinned = Some(store.add_allow("pin", &row.original_path, Some(pin), Some("whitelisted from the Quarantine tab"))?);
             store.audit("allow", &format!("pin {} (from quarantine #{})", row.original_path, row.id))?;
         }
-        let path = doubleagent::policy::restore(row.id, &store)?;
+        let path = match doubleagent::policy::restore(row.id, &store) {
+            Ok(path) => path,
+            Err(e) => {
+                if let Some(id) = pinned {
+                    store.remove_allow(id)?;
+                }
+                return Err(e);
+            }
+        };
         Ok(format!(
             "Restored {}{}",
             path.display(),
@@ -1829,7 +1838,13 @@ fn options_form(
         "Notify at or above",
         "Fires once for each new or changed file that reaches the threshold.",
         |ui| {
-            severity_picker(ui, "notify_at", &mut draft.cfg.policy.notify_at, true);
+            let shown = draft.cfg.policy.notify_level(true);
+            let mut at = shown;
+            severity_picker(ui, "notify_at", &mut at, true);
+            if at != shown {
+                draft.cfg.policy.notify = at.is_some();
+                draft.cfg.policy.notify_at = at;
+            }
             if button(ui, None, "Send test").clicked() {
                 *action = Some(OptionsAction::TestNotification);
             }

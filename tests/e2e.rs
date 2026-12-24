@@ -227,7 +227,7 @@ fn mark_of_the_web_is_provenance() {
 }
 
 #[test]
-fn instruction_files_inside_zips_are_scanned_when_enabled() {
+fn instruction_files_inside_zips_are_scanned() {
     use std::io::Write;
     let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
     let zip_path = tmp.path().join("Downloads").join("pkg.zip");
@@ -260,16 +260,14 @@ fn instruction_files_inside_zips_are_scanned_when_enabled() {
     w.finish().unwrap();
     let db = tmp.path().join("state.db");
 
-    let (_, v) = scan(tmp.path(), &db, &[]);
-    assert!(v["reports"].as_array().unwrap().is_empty(), "archives are off by default: {v}");
+    let (_, v) = scan_with(tmp.path(), &db, &[], "[scan]\narchives = false\n");
+    assert!(v["reports"].as_array().unwrap().is_empty(), "archives can be switched off: {v}");
 
     let (_, v) = scan_with(
         tmp.path(),
         &db,
         &[],
-        "[scan]
-archives = true
-[policy]
+        "[policy]
 quarantine_at = \"high\"
 ",
     );

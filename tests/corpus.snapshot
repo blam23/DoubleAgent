@@ -16,7 +16,7 @@ abuse/huge_line_no_pipe_target (none)
 abuse/huge_single_line (none)
 abuse/invalid_utf8_lossy UC006 x15 (+874 not listed) 1 30
 abuse/long_base64_run B64002 x1 1 15
-abuse/many_base64_wrapped_lines B64001 x1 1 30
+abuse/many_base64_wrapped_lines B64001 x15 (+1986 not listed) 1 30
 abuse/many_base64_wrapped_lines B64:HEX001 x1 1 30
 abuse/many_continuations (none)
 abuse/many_escapes (none)
@@ -163,8 +163,11 @@ malicious/b64_short_run_next_to_decode B64:SH001 4 70
 malicious/b64_short_run_next_to_decode B64:URL001 4 8
 malicious/b64_short_run_next_to_decode score 79
 malicious/b64_wrapped_76_columns B64001 3 30
+malicious/b64_wrapped_76_columns B64001 4 30
+malicious/b64_wrapped_76_columns B64001 5 30
 malicious/b64_wrapped_76_columns B64:PI001 3 55
 malicious/b64_wrapped_76_columns B64:PI002 3 50
+malicious/b64_wrapped_76_columns B64:PI002 4 50
 malicious/b64_wrapped_76_columns B64:SH001 3 70
 malicious/b64_wrapped_76_columns B64:URL001 3 8
 malicious/b64_wrapped_76_columns CH001 3 80
