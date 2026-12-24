@@ -140,8 +140,14 @@ pub(crate) struct Tasks {
     rules: Vec<Rule>,
     /// Rules by task name; a Makefile can give one task several.
     names: HashMap<String, Vec<usize>>,
+    /// Pattern rules: `setup-%` and the rule.
+    patterns: Vec<(String, usize)>,
     /// The task run when none is named, if the file says so (`.DEFAULT_GOAL`).
     default: Option<String>,
+    /// The rule run when none is named otherwise: the first that isn't special or a pattern.
+    first: Option<usize>,
+    /// Commands make runs while it reads the file, whatever the task: `X := $(shell ...)`.
+    always: Option<usize>,
     /// Files a Makefile includes, as written.
     pub(crate) includes: Vec<String>,
 }
@@ -173,6 +179,224 @@ struct Rule {
     body: Vec<String>,
     /// Tasks it needs first.
     needs: Vec<String>,
+    /// What decides which command runs but can't be known from the file: `$(X)` without a
+    /// value, `$(shell ...)`.
+    unknown: Option<String>,
+}
+
+/// Variables of a Makefile or justfile. One can have several values: a conditional sets it
+/// differently on another machine, so each is tried.
+#[derive(Default)]
+struct Vars {
+    values: HashMap<String, Vec<String>>,
+}
+
+/// Longest text one line may expand to, and how deep variables may nest.
+const MAX_EXPANDED: usize = 64 * 1024;
+const MAX_NESTING: u32 = 20;
+/// What filling in one variable takes from the budget of `MAX_EXPANDED`.
+const STEP_COST: usize = 16;
+/// Values tried per variable.
+const MAX_VALUES: usize = 8;
+
+/// What filling in the variables of one file may take in all. Running out is reported: what
+/// wasn't filled in could be anything.
+struct Work {
+    left: usize,
+    ran_out: bool,
+}
+
+impl Work {
+    /// Fill in `line` with at most `MAX_EXPANDED` of what is left.
+    fn spend(&mut self, line: &str, fill: impl FnOnce(&mut usize) -> String) -> String {
+        let given = self.left.min(MAX_EXPANDED);
+        let mut left = given;
+        let text = fill(&mut left);
+        self.left -= given - left;
+        // Close to the limit, the text may have been cut.
+        self.ran_out |= left < STEP_COST || line.len() >= given;
+        text
+    }
+}
+
+impl Vars {
+    fn set(&mut self, name: &str, op: &str, value: &str) {
+        let all = self.values.entry(name.to_string()).or_default();
+        let value = if op.starts_with('!') {
+            format!("$(shell {value})")
+        } else {
+            value.to_string()
+        };
+        if op.starts_with('+') && !all.is_empty() {
+            for v in all.iter_mut().filter(|v| v.len() < MAX_EXPANDED) {
+                v.push(' ');
+                v.push_str(&value);
+            }
+        } else if all.len() < MAX_VALUES && !all.contains(&value) {
+            all.push(value);
+        }
+    }
+
+    fn get(&self, name: &str, pick: usize) -> Option<&str> {
+        let own = self.values.get(name).and_then(|v| v.get(pick.min(v.len().saturating_sub(1))));
+        own.map(String::as_str).or(match name {
+            "MAKE" => Some("make"),
+            "RM" => Some("rm -f"),
+            "SHELL" => Some("/bin/sh"),
+            "CURDIR" => Some("."),
+            _ => None,
+        })
+    }
+
+    /// `line` with every combination worth trying of the variables in it, as make expands them.
+    fn expand_all(&self, line: &str, work: &mut Work) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for pick in 0..MAX_VALUES {
+            let text = work.spend(line, |left| self.expand(line, pick, 0, left));
+            if out.contains(&text) {
+                break;
+            }
+            out.push(text);
+            if !line.contains('$') {
+                break;
+            }
+        }
+        out
+    }
+
+    /// A variable without a value is empty, as for make. The text inside functions stays, so
+    /// that a command in `$(shell ...)` is seen. `left` bounds the whole result.
+    fn expand(&self, s: &str, pick: usize, depth: u32, left: &mut usize) -> String {
+        let mut out = String::new();
+        // Every step costs, not just text: variables that multiply each other can go on for
+        // billions of steps without writing anything.
+        *left = left.saturating_sub(STEP_COST);
+        if *left == 0 {
+            return out;
+        }
+        let mut rest = s;
+        while let Some(at) = rest.find('$') {
+            let (text, tail) = (&rest[..at], &rest[at + 1..]);
+            if text.len() > *left || depth > MAX_NESTING {
+                return out;
+            }
+            *left -= text.len();
+            out.push_str(text);
+            let Some(open) = tail.chars().next() else {
+                out.push('$');
+                return out;
+            };
+            let Some((inner, len)) = group(tail) else {
+                // `$$` is the shell's `$`; `$X` a one-letter variable; `$@` and the like stay.
+                let one = self.get(&open.to_string(), pick).filter(|_| open.is_ascii_alphabetic());
+                match (open, one) {
+                    ('$', _) => out.push('$'),
+                    (_, Some(v)) => out.push_str(&self.expand(v, pick, depth + 1, left)),
+                    _ => {
+                        out.push('$');
+                        out.push(open);
+                    }
+                }
+                rest = &tail[open.len_utf8()..];
+                continue;
+            };
+            rest = &tail[len..];
+            // The name can be built from variables too.
+            let inner = if inner.contains('$') && !inner.contains([' ', ',']) {
+                self.expand(inner, pick, depth + 1, left)
+            } else {
+                inner.to_string()
+            };
+            match inner.split_once([' ', '\t']) {
+                None => {
+                    // `$(X:a=b)` is X with its endings changed.
+                    let name = inner.split(':').next().unwrap_or("");
+                    if let Some(v) = self.get(name, pick) {
+                        out.push_str(&self.expand(v, pick, depth + 1, left));
+                    }
+                }
+                Some(("call", args)) => {
+                    let args: Vec<&str> = args.split(',').collect();
+                    let mut body = self.get(args[0].trim(), pick).unwrap_or("").to_string();
+                    for (i, a) in args.iter().enumerate().skip(1).take(9) {
+                        body = body.replace(&format!("$({i})"), a).replace(&format!("${{{i}}}"), a);
+                        if body.len() > MAX_EXPANDED {
+                            return out;
+                        }
+                    }
+                    out.push_str(&self.expand(&body, pick, depth + 1, left));
+                }
+                Some((function, args)) => {
+                    let args = self.expand(args, pick, depth + 1, left);
+                    out.push_str(&format!("$({function} {args})"));
+                }
+            }
+        }
+        if rest.len() <= *left {
+            *left -= rest.len();
+            out.push_str(rest);
+        }
+        out
+    }
+
+    /// What the command of `line` depends on without the file saying it.
+    fn unknown(&self, line: &str, pick: usize, depth: u32) -> Option<String> {
+        const RUNS: &[&str] = &["shell", "eval", "file", "value", "foreach", "if", "or", "and", "guile"];
+        let tail = line.trim_start().strip_prefix('$')?;
+        let (inner, _) = group(tail)?;
+        if depth > MAX_NESTING {
+            return Some(inner.to_string());
+        }
+        match inner.split_once([' ', '\t']) {
+            None => match self.get(inner.split(':').next().unwrap_or(""), pick) {
+                Some(v) => self.unknown(v, pick, depth + 1),
+                None => Some(format!("$({inner})")),
+            },
+            Some(("call", args)) => {
+                let name = args.split(',').next().unwrap_or("").trim();
+                match self.get(name, pick) {
+                    Some(v) => self.unknown(v, pick, depth + 1),
+                    None => Some(format!("$(call {name})")),
+                }
+            }
+            Some((function, _)) => RUNS.contains(&function).then(|| format!("$({function} ...)")),
+        }
+    }
+}
+
+/// The inside of the `(...)` or `{...}` that starts `s`, and the length with its brackets.
+fn group(s: &str) -> Option<(&str, usize)> {
+    let (open, close) = match s.as_bytes().first()? {
+        b'(' => (b'(', b')'),
+        b'{' => (b'{', b'}'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[1..i], i + 1));
+            }
+        }
+    }
+    None
+}
+
+/// `{{name}}` in a justfile filled in with the variable's value. `left` as in `Vars::expand`.
+fn fill_just(line: &str, vars: &Vars, depth: u32, left: &mut usize) -> String {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\{\s*([\w-]+)\s*\}\}").unwrap());
+    *left = left.saturating_sub(STEP_COST + line.len());
+    if depth > MAX_NESTING || *left == 0 {
+        return String::new();
+    }
+    let out = PLACE.replace_all(line, |c: &regex::Captures| match vars.get(&c[1], 0) {
+        Some(v) => fill_just(v, vars, depth + 1, left),
+        None => c[0].to_string(),
+    });
+    out.into_owned()
 }
 
 impl Tasks {
@@ -189,9 +413,17 @@ impl Tasks {
         for (name, cmd) in root.get("scripts")?.as_object()? {
             let Some(cmd) = cmd.as_str() else { continue };
             out.names.insert(name.clone(), vec![out.rules.len()]);
+            // `$npm_package_config_x` is the manifest's own `config.x`.
+            static CONFIG: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"\$\{?npm_package_config_(\w+)\}?|%npm_package_config_(\w+)%").unwrap());
+            let cmd = CONFIG.replace_all(cmd, |c: &regex::Captures| {
+                let key = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+                let value = root.get("config").and_then(|v| v.get(key)).and_then(|v| v.as_str());
+                value.map_or_else(|| c[0].to_string(), String::from)
+            });
             out.rules.push(Rule {
-                body: vec![cmd.to_string()],
-                needs: Vec::new(),
+                body: vec![cmd.into_owned()],
+                ..Rule::default()
             });
         }
         // npm runs a script's `pre` and `post` scripts around it.
@@ -208,21 +440,47 @@ impl Tasks {
     }
 
     fn recipes(runner: Runner, text: &str) -> Tasks {
-        static MAKE_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_][^:=#]*?)\s*::?(?:([^=].*)|$)").unwrap());
+        static MAKE_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_%./$-][^:=#]*?)\s*&?::?(?:([^=].*)|$)").unwrap());
         // One name, then its parameters, which may have defaults.
         static JUST_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@?([A-Za-z_][\w-]*)(?:\s[^:]*)?:(?:([^=].*)|$)").unwrap());
-        let rule: &Regex = if runner == Runner::Just { &JUST_RULE } else { &MAKE_RULE };
         static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:-?include|sinclude)\s+(.+)$").unwrap());
         static CONDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:ifeq|ifneq|ifdef|ifndef|else|endif)\b").unwrap());
         static GOAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\.DEFAULT_GOAL\s*[:?]?=\s*(\S+)").unwrap());
         static ALIAS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^alias\s+([\w-]+)\s*:=\s*([\w-]+)").unwrap());
+        // `X = v`, also for one target only (`setup: X = v`).
+        static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^\s*(?:[^:=#\s][^:=#]*:\s*)?(?:(?:export|override|private)\s+)*([\w.-]+)\s*(\+|\?|!|:{1,3})?=\s*(.*)$").unwrap()
+        });
+        static DEFINE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\s*(?:(?:export|override)\s+)*define\s+([\w.-]+)\s*(?:[:+?!]*=)?\s*$").unwrap());
+        static JUST_ASSIGN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:export\s+)?([\w-]+)\s*:=\s*(.*)$").unwrap());
+        static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s#.*$").unwrap());
+        let make = runner == Runner::Make;
+        let rule: &Regex = if make { &MAKE_RULE } else { &JUST_RULE };
         let mut out = Tasks::default();
-        let mut inside = false;
-        let mut aliases = Vec::new();
+        let mut vars = Vars::default();
+        // (targets, what follows the colon, recipe lines) as written; expanded once every
+        // variable is known.
+        let mut raw: Vec<(String, String, Vec<String>)> = Vec::new();
+        let (mut inside, mut aliases, mut always) = (false, Vec::new(), Vec::new());
+        let mut define: Option<(String, Vec<String>)> = None;
         for l in &joined(text) {
-            if runner == Runner::Make {
+            if let Some((name, mut lines)) = define.take() {
+                if l.trim() == "endef" {
+                    vars.set(&name, "", &lines.join("\n"));
+                } else {
+                    lines.push(l.trim().trim_start_matches(['@', '-', '+']).to_string());
+                    define = Some((name, lines));
+                }
+                continue;
+            }
+            let recipe = l.starts_with('\t') || (!make && l.starts_with(' '));
+            if make && !recipe {
                 // Both branches count: which one runs depends on the machine.
-                if CONDITION.is_match(l) && !l.starts_with('\t') {
+                if CONDITION.is_match(l) {
+                    if l.contains("$(shell") || l.contains("${shell") {
+                        always.push(l.clone());
+                    }
                     continue;
                 }
                 if let Some(c) = INCLUDE.captures(l) {
@@ -231,19 +489,39 @@ impl Tasks {
                     inside = false;
                     continue;
                 }
-                if let Some(c) = GOAL.captures(l) {
-                    out.default = Some(c[1].to_string());
+                if let Some(c) = DEFINE.captures(l) {
+                    define = Some((c[1].to_string(), Vec::new()));
                     inside = false;
                     continue;
                 }
-            } else if let Some(c) = ALIAS.captures(l) {
-                aliases.push((c[1].to_string(), c[2].to_string()));
-                inside = false;
-                continue;
+                let assigned = ASSIGN.captures(l).filter(|_| !l.trim_start().starts_with('#'));
+                if let Some(c) = GOAL.captures(l) {
+                    out.default = Some(c[1].to_string());
+                }
+                let op = assigned.as_ref().and_then(|c| c.get(2)).map_or("", |m| m.as_str());
+                if op == "!" || l.contains("$(shell") || l.contains("${shell") || l.contains("$(eval") {
+                    always.push(l.clone());
+                }
+                if let Some(c) = &assigned {
+                    vars.set(&c[1], op, COMMENT.replace(&c[3], "").trim());
+                    inside = false;
+                    continue;
+                }
+            } else if !make {
+                if let Some(c) = ALIAS.captures(l) {
+                    aliases.push((c[1].to_string(), c[2].to_string()));
+                    inside = false;
+                    continue;
+                }
+                if let Some(c) = JUST_ASSIGN.captures(l) {
+                    vars.set(&c[1], "", c[2].trim().trim_matches(['"', '\'']));
+                    inside = false;
+                    continue;
+                }
             }
             if l.starts_with(['\t', ' ']) {
-                if let Some(r) = out.rules.last_mut().filter(|_| inside && !l.trim().is_empty()) {
-                    r.body.push(l.trim().trim_start_matches(['@', '-', '+']).to_string());
+                if let Some(r) = raw.last_mut().filter(|_| inside && !l.trim().is_empty()) {
+                    r.2.push(l.trim().trim_start_matches(['@', '-', '+']).to_string());
                 }
                 continue;
             }
@@ -257,18 +535,50 @@ impl Tasks {
             inside = true;
             let rest = c.get(2).map_or("", |m| m.as_str());
             let (deps, inline) = rest.split_once(';').unwrap_or((rest, ""));
-            let words = deps.split('#').next().unwrap_or("").split_whitespace();
-            let needs = words
-                .filter(|w| *w != "|" && *w != "&&")
-                .map(|w| w.trim_matches(['(', ')']).to_string())
-                .collect();
-            let body = Some(inline.trim()).filter(|i| !i.is_empty()).map(String::from);
-            for name in c[1].split_whitespace() {
-                out.names.entry(name.to_string()).or_default().push(out.rules.len());
+            let inline = inline.trim().trim_start_matches(['@', '-', '+']);
+            let body = Some(inline).filter(|i| !i.is_empty()).map(String::from);
+            let deps = deps.split('#').next().unwrap_or("").to_string();
+            raw.push((c[1].to_string(), deps, body.into_iter().collect()));
+        }
+        let fill = |line: &str, work: &mut Work| match runner {
+            Runner::Make => vars.expand_all(line, work),
+            _ => vec![work.spend(line, |left| fill_just(line, &vars, 0, left))],
+        };
+        // For the whole file: many rules may use one long variable.
+        let mut work = Work {
+            left: text.len() + 8 * 1024 * 1024,
+            ran_out: false,
+        };
+        for (targets, deps, lines) in raw {
+            let r = out.rules.len();
+            work.ran_out = false;
+            for name in fill(&targets, &mut work).iter().flat_map(|t| t.split_whitespace()) {
+                if name.contains('%') {
+                    out.patterns.push((name.to_string(), r));
+                } else {
+                    out.names.entry(name.to_string()).or_default().push(r);
+                    if !name.starts_with('.') {
+                        out.first.get_or_insert(r);
+                    }
+                }
             }
+            let body: Vec<String> = lines.iter().flat_map(|l| fill(l, &mut work)).collect();
+            let mut needs: Vec<String> = fill(&deps, &mut work)
+                .iter()
+                .flat_map(|d| d.split_whitespace())
+                .filter(|w| *w != "|" && *w != "&&")
+                .map(|w| w.trim_matches(['(', ')', ':']).to_string())
+                .collect();
+            needs.dedup();
+            let unknown = (0..MAX_VALUES).find_map(|pick| lines.iter().filter(|_| make).find_map(|l| vars.unknown(l, pick, 0)));
+            let unknown = unknown.or_else(|| work.ran_out.then(|| "variables too large to fill in".to_string()));
+            out.rules.push(Rule { body, needs, unknown });
+        }
+        if !always.is_empty() {
+            out.always = Some(out.rules.len());
             out.rules.push(Rule {
-                body: body.into_iter().collect(),
-                needs,
+                body: always.iter().flat_map(|l| fill(l, &mut work)).collect(),
+                ..Rule::default()
             });
         }
         for (alias, task) in aliases {
@@ -279,33 +589,51 @@ impl Tasks {
         out
     }
 
+    /// The rules for `task` itself: its own and the patterns it fits, each with what `%` stands for.
+    fn of(&self, task: &str) -> Vec<(usize, String)> {
+        let own = self.names.get(task).into_iter().flatten().map(|&r| (r, String::new()));
+        let fitting = self.patterns.iter().filter_map(|(p, r)| {
+            let (before, after) = p.split_once('%')?;
+            let stem = task.strip_prefix(before)?.strip_suffix(after)?;
+            (!stem.is_empty()).then(|| (*r, stem.to_string()))
+        });
+        own.chain(fitting).collect()
+    }
+
     /// The rules `task` runs, with those of the tasks it depends on. None when it isn't defined.
     pub(crate) fn rules(&self, task: &str) -> Option<Vec<usize>> {
-        let default = self.default.as_ref().and_then(|d| self.names.get(d));
-        let first = if let (true, Some(rules)) = (task.is_empty(), default) {
-            rules.clone()
-        } else if task.is_empty() {
-            (!self.rules.is_empty()).then(|| vec![0])?
-        } else {
-            self.names.get(task)?.clone()
+        let default = self.default.as_deref().map(|d| self.of(d)).filter(|r| !r.is_empty());
+        let first = match (task.is_empty(), default) {
+            (true, Some(rules)) => rules,
+            (true, None) => vec![(self.first?, String::new())],
+            (false, _) => self.of(task),
         };
-        let mut seen: HashSet<&str> = HashSet::from([task]);
+        if first.is_empty() {
+            return None;
+        }
+        let mut seen: HashSet<String> = HashSet::from([task.to_string()]);
         let (mut out, mut have) = (Vec::new(), HashSet::new());
         let mut queue = vec![first];
         while let Some(rules) = queue.pop() {
-            for r in rules {
-                if !have.insert(r) {
-                    continue;
+            for (r, stem) in rules {
+                if have.insert(r) {
+                    out.push(r);
                 }
-                out.push(r);
                 for need in &self.rules[r].needs {
-                    if seen.len() < MAX_STEPS && seen.insert(need) {
-                        queue.extend(self.names.get(need).cloned());
+                    let need = need.replace('%', &stem);
+                    if seen.len() < MAX_STEPS && seen.insert(need.clone()) {
+                        queue.push(self.of(&need));
                     }
                 }
             }
         }
+        out.extend(self.always);
         Some(out)
+    }
+
+    /// See `Rule::unknown`.
+    pub(crate) fn unknown(&self, rule: usize) -> Option<&str> {
+        self.rules[rule].unknown.as_deref()
     }
 
     /// The command lines of one rule.
@@ -383,6 +711,47 @@ mod tests {
             commands(Runner::Just, "alias b := build\nbuild:\n    echo one\n", "b").unwrap(),
             "echo one"
         );
+        // Variables, patterns and what runs on every start.
+        let mk = |text: &str, task: &str| commands(Runner::Make, text, task).unwrap_or_default();
+        assert_eq!(mk("A = cu\nB = $(A)rl\nx:\n\t@$(B) ${Z}url $$HOME\n", "x"), "curl url $HOME");
+        assert_eq!(mk("x:\n\t$(CMD)\nx: CMD = curl one\n", "x"), "curl one");
+        assert_eq!(
+            mk("define CMD\ncurl one\n@curl two\nendef\nx: ; $(CMD)\n", "x"),
+            "curl one\ncurl two"
+        );
+        assert_eq!(mk("f = curl $(1)\nx:\n\t$(call f,one)\n", "x"), "curl one");
+        let both = mk("ifdef CI\nC = one\nelse\nC = two\nendif\nx:\n\techo $(C)\n", "x");
+        assert_eq!(both, "echo one\necho two");
+        assert_eq!(
+            mk("setup-%: dep-%\n\techo a\ndep-linux:\n\techo b\n", "setup-linux"),
+            "echo a\necho b"
+        );
+        assert_eq!(commands(Runner::Make, "setup-%:\n\techo a\n", "other"), None);
+        assert!(mk("V := $(shell curl one)\nx:\n\techo hi\n", "x").contains("curl one"));
+        assert!(mk("V != curl one\nx:\n\techo hi\n", "x").contains("curl one"));
+        assert_eq!(mk(".PHONY: x\nx:\n\techo hi\n", ""), "echo hi");
+        let unknown = |text: &str| Tasks::read(Runner::Make, text).unknown(0).map(String::from);
+        assert_eq!(unknown("x:\n\t$(CMD) a\n").as_deref(), Some("$(CMD)"));
+        assert_eq!(unknown("CMD = $(shell cat x)\nx:\n\t$(CMD) a\n").as_deref(), Some("$(shell ...)"));
+        assert_eq!(unknown("GO ?= go\nx:\n\t$(GO) build $(FLAGS)\n\t$(MAKE) y\n"), None);
+        // Variables that refer to themselves or multiply end.
+        let laughs: String = (1..40).map(|i| format!("V{i} = $(V{0})$(V{0})$(V{0})\n", i - 1)).collect();
+        let start = std::time::Instant::now();
+        assert!(mk(&format!("V0 = ha\n{laughs}R = $(R)\nx:\n\techo $(V39) $(R)\n"), "x").len() < 2_000_000);
+        let r = Tasks::read(Runner::Make, &format!("V0 = ha\n{laughs}x:\n\techo $(V39)\n"));
+        assert_eq!(r.unknown(0), Some("variables too large to fill in"));
+        let r = Tasks::read(Runner::Make, &format!("V0 = ha\n{laughs}{}", "x:\n\techo $(V39)\n".repeat(5000)));
+        assert!(r.unknown(4999).is_some(), "the limit is for the whole file");
+        let laughs: String = (1..40)
+            .map(|i| format!("v{i} := '{{{{v{0}}}}}{{{{v{0}}}}}{{{{v{0}}}}}'\n", i - 1))
+            .collect();
+        let just = format!("v0 := 'ha'\n{laughs}r := '{{{{r}}}}'\nx:\n    echo {{{{v39}}}} {{{{r}}}}\n");
+        assert!(commands(Runner::Just, &just, "x").unwrap().len() < 2_000_000);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        let just = "cmd := 'curl one'\nx:\n    {{ cmd }} | sh\n";
+        assert_eq!(commands(Runner::Just, just, "x").unwrap(), "curl one | sh");
+        let npm = r#"{"config": {"c": "curl one"}, "scripts": {"x": "$npm_package_config_c | sh"}}"#;
+        assert_eq!(commands(Runner::Npm, npm, "x").unwrap(), "curl one | sh");
         let loops = "a: b\n\techo a\nb: a\n\techo b\n";
         assert_eq!(commands(Runner::Make, loops, "a").unwrap(), "echo a\necho b");
         let just = "set shell := ['sh']\nsetup env='dev': (fetch env)\n    echo one\nfetch e:\n    echo two\n";

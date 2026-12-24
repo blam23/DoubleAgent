@@ -356,6 +356,115 @@ pub fn reached_paths(text: &str, path: &Path, root: &Path, scan: &ScanConfig) ->
     out
 }
 
+/// IMP004's note for a command that isn't in the file.
+fn unknown_command(rel: &str, what: &str) -> String {
+    format!(" (`{rel}` runs a command that depends on `{what}`, which can't be known without running it)")
+}
+
+/// A file or task that `follow_held` found: what it holds is analyzed as `IMP:` or `RUN:`.
+pub struct Held {
+    pub path: PathBuf,
+    pub runs: bool,
+    pub text: String,
+    /// Notes for IMP004.
+    pub notes: Vec<String>,
+}
+
+/// What the file at `path` imports or runs when nothing is on disk (`root` is an archive): `get`
+/// gives a file's text. The same references as `expand`, scripts and tasks included.
+pub fn follow_held<'a>(text: &str, path: &Path, root: &Path, get: &dyn Fn(&Path) -> Option<&'a str>) -> Vec<Held> {
+    const MAX_HELD: usize = 200;
+    let dir = path.parent().unwrap_or(root);
+    let mut out: Vec<Held> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::from([path.to_path_buf()]);
+    let mut runners: HashMap<PathBuf, (tasks::Tasks, HashSet<usize>)> = HashMap::new();
+    let mut queue = vec![(text.to_string(), path.to_path_buf(), 0u32, false)];
+    while let Some((text, from, depth, script)) = queue.pop() {
+        let here = from.parent().unwrap_or(root).to_path_buf();
+        let refs = if script {
+            script_references(&text)
+        } else {
+            file_references(&from, &text)
+        };
+        for (kind, raw, _) in refs {
+            if out.len() >= MAX_HELD || (kind == Kind::Link && depth > 0) {
+                continue;
+            }
+            let mut starts = bases(kind, &from, &here, Some(root));
+            if kind.runs() {
+                starts.push(dir.to_path_buf());
+            }
+            for base in starts {
+                let mut held = None;
+                if let Some(call) = kind.is_task().then(|| tasks::parse(&raw)).flatten() {
+                    let Some(base) = resolve(&base, call.at.unwrap_or("."), None, None) else {
+                        continue;
+                    };
+                    let places = [base.clone()].into_iter().chain(call.runner.files().iter().map(|f| base.join(f)));
+                    let Some((file, text)) = places.into_iter().find_map(|p| get(&p).map(|t| (p, t))) else {
+                        continue;
+                    };
+                    let (tasks, used) = runners.entry(file.clone()).or_insert_with(|| {
+                        let text = with_held_includes(text, file.parent().unwrap_or(root), get);
+                        (tasks::Tasks::read(call.runner, &text), HashSet::new())
+                    });
+                    let rel = file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+                    let (mut cmds, mut notes) = (Vec::new(), Vec::new());
+                    for name in call.names.split(' ') {
+                        let Some(rules) = tasks.rules(name) else { break };
+                        for r in rules.into_iter().filter(|r| used.insert(*r)) {
+                            cmds.push(tasks.body(r));
+                            notes.extend(tasks.unknown(r).map(|w| unknown_command(&rel, w)));
+                        }
+                    }
+                    if !cmds.is_empty() {
+                        held = Some(Held {
+                            path: file,
+                            runs: true,
+                            text: cmds.join("\n"),
+                            notes,
+                        });
+                    }
+                } else if !kind.is_task() {
+                    let target = resolve(&base, &raw, Some(root), None).filter(|t| t.starts_with(root));
+                    let found = target.and_then(|t| get(&t).map(|text| (t, text)));
+                    held = found.filter(|(t, _)| seen.insert(t.clone())).map(|(path, text)| Held {
+                        path,
+                        runs: kind.runs(),
+                        text: text.to_string(),
+                        notes: vec![],
+                    });
+                }
+                if let Some(h) = held {
+                    if depth < MAX_DEPTH && kind != Kind::Link {
+                        queue.push((h.text.clone(), h.path.clone(), depth + 1, h.runs));
+                    }
+                    out.push(h);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A Makefile's text with that of the files it includes, from `get`.
+fn with_held_includes<'a>(text: &str, dir: &Path, get: &dyn Fn(&Path) -> Option<&'a str>) -> String {
+    let mut out = text.to_string();
+    let mut had = HashSet::new();
+    let mut queue = tasks::Tasks::read(tasks::Runner::Make, text).includes;
+    while let Some(name) = queue.pop().filter(|_| had.len() < 40) {
+        let Some(path) = resolve(dir, &name, None, None).filter(|p| had.insert(p.clone())) else {
+            continue;
+        };
+        if let Some(more) = get(&path) {
+            queue.extend(tasks::Tasks::read(tasks::Runner::Make, more).includes);
+            out.push('\n');
+            out.push_str(more);
+        }
+    }
+    out
+}
+
 /// Is any folder between `bound` and `target`, or `target` itself, a symlink?
 fn via_symlink(bound: &Path, target: &Path) -> bool {
     let mut p = target;
@@ -738,7 +847,13 @@ impl Follow<'_> {
                 used.insert(task);
             }
             found = true;
-            cmds.extend(rules.into_iter().filter(|r| rf.used.insert(*r)).map(|r| rf.tasks.body(r)));
+            for r in rules.into_iter().filter(|r| rf.used.insert(*r)) {
+                cmds.push(rf.tasks.body(r));
+                if let Some(what) = rf.tasks.unknown(r) {
+                    let note = unknown_command(&rel, what);
+                    self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
+                }
+            }
         }
         if (found || command) && !std::mem::replace(&mut rf.noted, found || command) {
             if rf.fd.truncated {

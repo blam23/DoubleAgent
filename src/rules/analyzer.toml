@@ -1192,7 +1192,8 @@ atlas = []
 title = "Referenced file was not fully analyzed"
 category = "evasion"
 # 40 when it is larger than the analysis cap.
-weight = 15
+# Low, so that it shows: what can't be read could be anything.
+weight = 20
 weight_max = 40
 reason = "A file this one imports or runs could not be read as text."
 
