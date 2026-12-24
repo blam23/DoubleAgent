@@ -263,6 +263,21 @@ impl Gui {
         assert!(self.shows(text), "{text:?} isn't shown; on screen: {:#?}", self.texts());
     }
 
+    /// The box of the one text or control that contains `text`.
+    #[track_caller]
+    pub fn rect_of(&self, text: &str) -> egui::Rect {
+        let has = |t: Option<String>| t.is_some_and(|t| t.contains(text));
+        let hits: Vec<_> = self
+            .app
+            .root()
+            .children_recursive()
+            .filter(|n| has(n.accesskit_node().label()) || has(n.accesskit_node().value()))
+            .map(|n| n.rect())
+            .collect();
+        assert_eq!(hits.len(), 1, "texts with {text:?}");
+        hits[0]
+    }
+
     fn controls(&self) -> impl Iterator<Item = Node<'_>> {
         self.app.root().children_recursive().filter(|n| {
             let n = n.accesskit_node();

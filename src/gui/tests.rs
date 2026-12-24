@@ -263,6 +263,26 @@ fn closing_hides_the_window_and_the_tray_brings_it_back() {
     assert!(sent.iter().any(closes), "{sent:?}");
 }
 
+#[test]
+fn a_message_is_centred_in_its_bar() {
+    let long = "The server could not be reached. ".repeat(12);
+    let mut g = Gui::open_with(&[("CLAUDE.md", BENIGN)], SMALLEST, |_| {});
+    g.click("Settings");
+    for (error, name) in [("no network", "short"), (long.trim(), "long")] {
+        *g.desktop.download_error.lock().unwrap() = Some(error.into());
+        g.click("Download 1A + 1B");
+        g.wait_until("the download fails", |g| g.shows(error));
+        g.shot(&format!("message-{name}"));
+        let (text, close) = (g.rect_of(error), g.rect_of("Dismiss"));
+        let off = text.center().y - close.center().y;
+        assert!(
+            off.abs() <= 2.0,
+            "{name}: text is {off} px off centre: {text:?}, close button {close:?}"
+        );
+        g.click("Dismiss");
+    }
+}
+
 /// Also at the smallest size, where the navigation pane shows icons only.
 #[test]
 fn every_control_fits_the_window_and_has_a_name() {

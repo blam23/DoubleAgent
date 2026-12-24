@@ -365,22 +365,38 @@ pub fn info_bar(ui: &mut Ui, severity: Note, message: &str) -> bool {
         .corner_radius(4)
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(icon_text(ui, icon, 16.0).color(color));
-                ui.add_space(4.0);
-                let width = ui.available_width() - 40.0;
-                ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-                    ui.add(egui::Label::new(RichText::new(message).color(p.text)).wrap());
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let glyph = if fluent_icons(ui) { "\u{E711}" } else { "✕" };
-                    let close_button = egui::Button::new(RichText::new(glyph).font(FontId::new(12.0, FontFamily::Name(ICONS.into()))))
-                        .frame(false)
-                        .min_size(Vec2::splat(28.0));
-                    close = ui.add(close_button).accessible_name("Dismiss").on_hover_text("Dismiss").clicked();
-                });
-            });
+            // The text is laid out first, as the row is as high as it needs: egui can't centre
+            // text that wraps in a row whose height isn't known yet.
+            const ICON: f32 = 28.0;
+            const CLOSE: f32 = 32.0;
+            let width = ui.available_width();
+            let font = FontId::proportional(14.0);
+            let galley = ui
+                .painter()
+                .layout(message.to_owned(), font.clone(), p.text, width - ICON - CLOSE - 8.0);
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, galley.size().y.max(CLOSE)), Sense::hover());
+            let glyph = icon.glyph(fluent_icons(ui));
+            let icon_font = FontId::new(16.0, FontFamily::Name(ICONS.into()));
+            ui.painter()
+                .text(egui::pos2(row.left(), row.center().y), Align2::LEFT_CENTER, glyph, icon_font, color);
+            // One line is centred on its capitals, like a button's; more lines as a block.
+            let top = if galley.rows.len() == 1 {
+                text_top(ui.painter(), font, row.center().y)
+            } else {
+                row.center().y - galley.size().y / 2.0
+            };
+            let text = egui::Rect::from_min_size(egui::pos2(row.left() + ICON, top), galley.size());
+            ui.allocate_rect(text, Sense::hover())
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, message));
+            ui.painter().galley(text.min, galley, p.text);
+            let glyph = if fluent_icons(ui) { "\u{E711}" } else { "✕" };
+            let close_button = egui::Button::new(RichText::new(glyph).font(FontId::new(12.0, FontFamily::Name(ICONS.into())))).frame(false);
+            let at = egui::Rect::from_center_size(egui::pos2(row.right() - CLOSE / 2.0, row.center().y), Vec2::splat(CLOSE));
+            close = ui
+                .put(at, close_button)
+                .accessible_name("Dismiss")
+                .on_hover_text("Dismiss")
+                .clicked();
         });
     close
 }
