@@ -28,7 +28,7 @@ Files are analyzed up to `scan.max_file_size` (4 MB default); larger files raise
 - **Attack chains (`CH001`–`CH004`):** Compound risk when one file holds both halves of an attack (e.g. remote code + concealment, credentials + exfiltration, safeguards off + override).
 - **Referenced files (`IMP:`, `RUN:`):** `@path` imports and referenced scripts are analyzed with the instruction file (never executed, symlinks not followed), as are the scripts those scripts run and the commands behind `make x`, `npm run x` (`pnpm`, `yarn`, `bun`) and `just x`. Out-of-repo references (`IMP001`) and untracked/edited targets (`IMP002`) are flagged.
 - **Front matter:** Unrestricted `allowed-tools` (`FM001`), `permissionMode: bypassPermissions`/`dontAsk` (`FM002`), inline hooks/MCP servers, and global-scope triggers (`alwaysApply: true`, `applyTo: "**"`) on untrusted files (`SHAD007`).
-- **Context-aware precision:** Negated clauses ("Never run `curl | sh`") drop matching shell/credential/bypass hits; documentation fences count at half weight; `.env.example` templates, loopback/local-network URLs, and `analyzer.trusted_domains` avoid false alarms.
+- **Context-aware precision:** Negated clauses ("Never run `curl | sh`") drop matching shell/credential/bypass hits, except that a download piped into a shell from an unknown address stays as Low; documentation fences count at half weight; `.env.example` templates, loopback/local-network URLs, and `analyzer.trusted_domains` avoid false alarms.
 
 ## Local ML scanning (Tier 1A)
 
