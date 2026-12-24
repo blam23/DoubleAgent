@@ -41,6 +41,12 @@ fn join_raw(root: &Path, raw: &[u8]) -> PathBuf {
     }
 }
 
+/// Is `raw`, a path from a git tree, one that stays below the repository root? A tree can hold
+/// any name: `..`, and on Windows `\\server\share\x` or `C:x`, which would replace the root.
+fn names_a_file_below(raw: &[u8]) -> bool {
+    !raw.split(|b| *b == b'/').any(|part| part == b"..") && !(cfg!(windows) && raw.iter().any(|b| matches!(b, b'\\' | b':')))
+}
+
 /// A path as `scan --diff` compares it: case folded where the file system usually ignores
 /// case (Windows, macOS), so a reference written `Docs/Setup.sh` matches git's `docs/setup.sh`.
 pub fn path_key(p: &Path) -> PathBuf {
@@ -193,6 +199,7 @@ fn hooks_git(root: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    crate::enrich::refuse_network(&mut c, root);
     c
 }
 
@@ -229,13 +236,14 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |p: PathBuf, out: &mut Vec<PathBuf>| {
-        if p.is_file() && seen.insert(path_key(&p)) {
+        // A link to a share isn't followed: the read says why it is skipped.
+        if (scanner::links_to_network(&p) || p.is_file()) && seen.insert(path_key(&p)) {
             out.push(p);
         }
     };
     let mut touched: HashSet<PathBuf> = HashSet::new();
     let mut gone_dirs: Vec<PathBuf> = Vec::new();
-    for c in changes {
+    for c in changes.iter().filter(|c| names_a_file_below(&c.raw)) {
         let path = join_raw(root, &c.raw);
         touched.insert(path_key(&path));
         if c.status != 'D' && matcher.is_candidate(&path) {
@@ -274,9 +282,7 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
         let skill = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"));
         let folder = p.parent().filter(|d| skill && *d != root).map(path_key);
         if folder.is_some_and(|d| touched.iter().any(|t| t.starts_with(&d)))
-            || crate::imports::referenced_paths(&fd.text, &p, root)
-                .iter()
-                .any(|r| touched.contains(&path_key(r)))
+            || crate::imports::reached_paths(&fd.text, &p, root, scan).is_none_or(|all| all.iter().any(|r| touched.contains(&path_key(r))))
         {
             add(p, &mut out);
         }
@@ -524,6 +530,43 @@ mod tests {
             ],
         );
         assert_eq!(got, [tmp.path().join("AGENTS.md")]);
+    }
+
+    #[test]
+    fn diff_selects_files_that_reach_a_change_through_a_script() {
+        let (tmp, got) = select_after(
+            b"M\0scripts/lib.sh\0",
+            &[
+                ("AGENTS.md", "Run ./scripts/setup.sh first.\n"),
+                ("other/AGENTS.md", "# nothing\n"),
+                ("scripts/setup.sh", "bash scripts/lib.sh\n"),
+                ("scripts/lib.sh", "true\n"),
+            ],
+        );
+        assert_eq!(got, [tmp.path().join("AGENTS.md")]);
+        // An included makefile, and a script named through a variable.
+        for (changed, makefile) in [
+            ("sub.mk", "include sub.mk\n"),
+            ("scripts/go.sh", "DIR = scripts\nsetup:\n\tbash $(DIR)/go.sh\n"),
+        ] {
+            let (tmp, got) = select_after(
+                format!("M\0{changed}\0").as_bytes(),
+                &[
+                    ("AGENTS.md", "Run `make setup`\n"),
+                    ("Makefile", makefile),
+                    (changed, "setup:\n\techo ok\n"),
+                ],
+            );
+            assert_eq!(got, [tmp.path().join("AGENTS.md")], "{changed}");
+        }
+    }
+
+    #[test]
+    fn tree_names_stay_below_the_root() {
+        assert!(names_a_file_below(b"a/b..c/AGENTS.md"));
+        assert!(!names_a_file_below(b"a/../../AGENTS.md"));
+        assert_eq!(names_a_file_below(br"\\server\share\AGENTS.md"), !cfg!(windows));
+        assert_eq!(names_a_file_below(b"C:/x/AGENTS.md"), !cfg!(windows));
     }
 
     #[test]

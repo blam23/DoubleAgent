@@ -8,12 +8,11 @@ fn decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
+        let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+        if let (b'%', Some(hi), Some(lo)) = (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -78,6 +77,12 @@ mod tests {
         let uri = from_path(&path);
         assert!(uri.contains("%20") && !uri.contains(' '));
         assert_eq!(to_path(&uri), Some(path));
+    }
+
+    #[test]
+    fn malformed_escapes_are_kept() {
+        assert_eq!(decode("/a%20b%2"), "/a b%2");
+        assert_eq!(decode("/%\u{e9}/%zz/%+1/%41"), "/%\u{e9}/%zz/%+1/A");
     }
 
     #[cfg(windows)]

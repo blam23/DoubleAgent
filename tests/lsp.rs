@@ -214,6 +214,30 @@ fn scans_workspace_files_that_were_never_opened() {
     assert_eq!(summary["params"]["service"], false);
 }
 
+/// VS Code writes `file:///c%3A/...` for a file the server found as `file:///C:/...`.
+#[cfg(windows)]
+#[test]
+fn an_open_file_counts_once_however_its_uri_is_spelled() {
+    let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let file = dir.join("proj").join("AGENTS.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, MALICIOUS).unwrap();
+    let mut client = Client::start(&dir);
+    let found = client
+        .wait(|m| m["method"] == "textDocument/publishDiagnostics" && m["params"]["diagnostics"].as_array().is_some_and(|d| d.len() >= 2));
+    let theirs = found["params"]["uri"].as_str().unwrap().to_owned();
+    let (drive, rest) = theirs.strip_prefix("file:///").unwrap().split_once(':').unwrap();
+    let ours = format!("file:///{}%3A{rest}", drive.to_lowercase());
+
+    client.open(&ours, MALICIOUS);
+    client.diagnostics_for(&theirs, |d| d.is_empty());
+    client.diagnostics_for(&ours, |d| d.len() >= 2);
+    let reports = client.request("doubleagent/reports", json!({}));
+    assert_eq!(reports.as_array().unwrap().len(), 1, "{reports}");
+    assert_eq!(reports[0]["uri"], ours.as_str());
+}
+
 #[test]
 fn ignores_files_that_are_not_agent_instructions() {
     let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();

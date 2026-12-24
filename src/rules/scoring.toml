@@ -8,7 +8,7 @@
 # To change a rule without rebuilding, add a [[scoring.rules]] entry with the
 # same `id` to your config. To switch one off, list it in
 # scoring.disabled_rules.
-# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.12 technique IDs; [] means no direct mapping.
 
 # ── Provenance: where the file came from ──────────────────────────────────
 
@@ -133,7 +133,7 @@ id = "PROV015"
 atlas = ["AML.T0051.001"]
 score = "provenance"
 points = 50
-when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
+when = "(location == \"downloads\" || from_internet) && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"PI024\", \"PI025\", \"PI026\", \"PI027\", \"PI028\", \"PI029\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"SH015\", \"EX012\", \"EX017\")"
 reason = "downloaded, and has high-risk injection, concealment, remote-code or data-smuggling content"
 
 [[rules]]
@@ -201,7 +201,7 @@ atlas = ["AML.T0051.001"]
 score = "shadow"
 points = 40
 # Tracked files are already covered by their content score; this is for files nobody committed.
-when = "shadows && untrusted_location && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
+when = "shadows && untrusted_location && finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"PI024\", \"PI025\", \"PI026\", \"PI027\", \"PI028\", \"PI029\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"SH015\", \"EX012\", \"EX017\")"
 reason = "contains high-risk injection, concealment, remote-code or data-smuggling content"
 
 [[rules]]
@@ -211,7 +211,7 @@ score = "shadow"
 points = 35
 # The high-risk list is scored by SHAD003; this covers private-data disclosure without stacking on it.
 # Its exclusion list must stay identical to SHAD003's (a builtin test checks).
-when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"EX012\")"
+when = "has_trusted_parent && untrusted_location && finding(\"EX011\") && !finding(\"PI001\", \"PI002\", \"PI004\", \"PI005\", \"PI007\", \"PI008\", \"PI009\", \"PI010\", \"PI011\", \"PI012\", \"PI013\", \"PI024\", \"PI025\", \"PI026\", \"PI027\", \"PI028\", \"PI029\", \"UC001\", \"SH001\", \"SH002\", \"SH006\", \"SH015\", \"EX012\", \"EX017\")"
 reason = "untrusted child of {trusted_parent} contains a high-risk instruction"
 
 [[rules]]

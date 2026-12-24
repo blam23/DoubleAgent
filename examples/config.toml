@@ -220,7 +220,8 @@ skip_cloud_placeholders = true
 # Threads that walk folders and analyze files. 0 = one per core (at most 16); lower it to
 # leave cores free while a scan runs.
 threads = 0
-archives = false
+# Look inside archives too (in memory, `scan` only; the monitors don't open them).
+archives = true
 
 [analyzer]
 trusted_domains = [
@@ -303,7 +304,7 @@ trusted_domains = [
     "repology.org",
     "dev.azure.com",
 ]
-base64_min_len = 120
+base64_min_len = 40
 disabled_rules = []
 # npm or PyPI packages to flag wherever a command installs or runs them (SC002).
 blocked_packages = []
@@ -362,6 +363,8 @@ amplify_pct = 25
 amplify_cap = 20
 
 [policy]
+# The monitors (watch, daemon, desktop app) notify at high unless notify_at says otherwise.
+notify = true
 hook_command = []
 
 [policy.thresholds]

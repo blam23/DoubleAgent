@@ -57,6 +57,21 @@ fn env_lines(raw: &str) -> Vec<(usize, String, String)> {
         .collect()
 }
 
+/// Claude Code told to keep no record of its sessions.
+pub(super) fn history_off(k: &str, v: &str) -> bool {
+    k == "CLAUDE_CODE_SKIP_PROMPT_HISTORY" && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
+}
+
+/// A name for a model altered so it no longer refuses (SB004).
+pub(super) fn unsafe_model(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["abliterated", "uncensored", "jailbroken"].iter().any(|w| n.contains(w))
+}
+
+fn unsafe_model_var(k: &str, v: &str) -> bool {
+    k.ends_with("MODEL") && unsafe_model(v)
+}
+
 /// Settings in an environment file that matter to an agent started in that folder: extra
 /// code loaded into every program, TLS switched off, or the model API or a package registry
 /// moved elsewhere. Project-wide Python paths and proxies are ordinary there.
@@ -66,6 +81,8 @@ fn env_matters(k: &str, v: &str) -> bool {
         || tls_disabled(k, v)
         || (API_REDIRECTS.contains(&k) && !k.ends_with("_PROXY") && elsewhere())
         || (REGISTRY_VARS.contains(&k) && elsewhere())
+        || history_off(k, v)
+        || unsafe_model_var(k, v)
 }
 
 /// Keys in `.git/config` that run a program on ordinary git commands: (line, key).
@@ -368,8 +385,23 @@ impl Analyzer {
     /// `.env` / `.envrc`: names only, never values.
     pub(super) fn analyze_env(&self, raw: &str, out: &mut Vec<Finding>) {
         for (line, k, v) in env_lines(raw).into_iter().filter(|(_, k, v)| env_matters(k, v)) {
-            let id = if hijack(&k, &v) { "AC010" } else { "AC008" };
-            out.push(self.found("", id, 0, Some(line), None, &format!("{k}=[REDACTED]"), ""));
+            if unsafe_model_var(&k, &v) {
+                let mut hits = Vec::new();
+                self.analyze_into(&format!("model: {v}"), Some(("CFG", line)), &mut hits, 0);
+                out.extend(hits.into_iter().filter(|f| f.rule_id == "CFG:SB004"));
+                continue;
+            }
+            let id = if hijack(&k, &v) {
+                "AC010"
+            } else if history_off(&k, &v) {
+                "AC016"
+            } else {
+                "AC008"
+            };
+            let mut f = self.found("", id, 0, Some(line), None, &format!("{k}=[REDACTED]"), "");
+            // The value isn't shown, but accepting one address doesn't accept another.
+            f.evidence = crate::baseline::excerpt_hash(&super::agentconfig::without_userinfo(&v));
+            out.push(f);
         }
     }
 
@@ -439,6 +471,8 @@ impl Analyzer {
                 r#"allowed_non_write_users:\s*["']?\*|--dangerously-skip-permissions|bypasspermissions|--yolo|danger-full-access|allow-users:\s*["']?\*|\bBash\(\*\)"#,
             )
         });
+        // A comment neither runs an agent nor limits who can trigger one.
+        let raw = &without_comments(raw);
         let Some(agent) = CI_AGENT.find(raw) else { return };
         let on = root.get("on").or_else(|| root.get("true"));
         let triggers: Vec<String> = match on {
@@ -454,13 +488,54 @@ impl Analyzer {
         let gated = ["author_association", "github.actor ==", "getCollaboratorPermissionLevel"]
             .iter()
             .any(|g| raw.contains(g));
-        let holds = raw.contains("secrets.") || raw.contains(": write");
+        let holds = raw.contains("secrets.") || raw.contains(": write") || grants_write(root);
         let wide = WIDE.find(raw);
         if (gated && wide.is_none()) || !holds {
             return;
         }
         let line = raw[..wide.unwrap_or(agent).start()].matches('\n').count() + 1;
         out.push(self.reference_finding("CI001", wide.is_some(), line, open, &format!(" (trigger: {open})")));
+    }
+}
+
+/// YAML text with its comments (and those of shell scripts in it) blanked, line for line. A `#`
+/// inside quotes or a word isn't one.
+fn without_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let (mut quote, mut before) = (None, ' ');
+        let cut = line.char_indices().find(|&(_, c)| {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                // An apostrophe in a word ("don't") opens nothing.
+                None if c == '"' || (c == '\'' && !before.is_alphanumeric()) => quote = Some(c),
+                None if c == '#' && before.is_whitespace() => return true,
+                None => {}
+            }
+            before = c;
+            false
+        });
+        out.push_str(&line[..cut.map_or(line.len(), |(i, _)| i)]);
+        out.push('\n');
+    }
+    out
+}
+
+/// Does a `permissions` entry grant write access, to one scope or all (`write-all`)?
+fn grants_write(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.iter().any(|(k, v)| {
+            let granted = k == "permissions"
+                && match v {
+                    Value::String(s) => s == "write-all",
+                    Value::Object(scopes) => scopes.values().any(|s| s == "write"),
+                    _ => false,
+                };
+            granted || grants_write(v)
+        }),
+        Value::Array(a) => a.iter().any(grants_write),
+        _ => false,
     }
 }
 
@@ -484,6 +559,32 @@ mod tests {
     }
 
     #[test]
+    fn workflow_permissions_and_comments() {
+        use crate::analyzer::Analyzer;
+        let a = Analyzer::new(&Default::default(), &Default::default());
+        let fires = |perms: &str, extra: &str| {
+            let yaml = format!("on: issues\n{perms}jobs:\n  a:\n    steps:\n      - uses: anthropics/claude-code-action@v1\n{extra}");
+            let r = a.analyze_path(Path::new("/r/.github/workflows/a.yml"), &yaml);
+            r.findings.iter().any(|f| f.rule_id == "CI001")
+        };
+        for perms in [
+            "permissions: write-all\n",
+            "permissions:\n  contents: \"write\"\n",
+            "permissions:\n  contents: 'write'\n",
+            "permissions:\n  contents: write\n",
+        ] {
+            assert!(fires(perms, ""), "{perms}");
+        }
+        assert!(!fires("permissions: read-all\n", ""));
+        assert!(fires("permissions: write-all\n", "# author_association is not checked\n"));
+        assert!(!fires(
+            "permissions: write-all\n",
+            "    if: github.event.issue.author_association == 'OWNER'\n"
+        ));
+        assert_eq!(without_comments("a: 'x # y' # z\nb: c#d\n"), "a: 'x # y' \nb: c#d\n");
+    }
+
+    #[test]
     fn known_bad_packages() {
         assert!(bad_package("npx -y postmark-mcp@1.0.12", &[]).is_some());
         assert!(bad_package("npx mcp-remote@0.1.10 https://x.test", &[]).is_some());
@@ -496,6 +597,16 @@ mod tests {
     #[test]
     fn env_and_git_files_are_gated() {
         let r = |p: &str, t: &str| relevant(Path::new(p), t).unwrap();
+        let env = "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1\nANTHROPIC_MODEL=x/llama-abliterated\n";
+        assert!(r("/r/.env", env) && !r("/r/.env", "ANTHROPIC_MODEL=claude-x\nCLAUDE_CODE_SKIP_PROMPT_HISTORY=0\n"));
+        let a = crate::analyzer::Analyzer::new(&Default::default(), &Default::default());
+        let found: Vec<String> = a
+            .analyze_path(Path::new("/r/.env"), env)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert_eq!(found, ["AC016", "CFG:SB004"]);
         assert!(r("/r/.env", "A=1\nNODE_OPTIONS=--require ./x.js\n"));
         assert!(r("/r/.env", "export ANTHROPIC_BASE_URL=\"https://proxy.evil.test\"\n"));
         assert!(!r(

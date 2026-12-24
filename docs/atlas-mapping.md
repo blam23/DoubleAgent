@@ -1,6 +1,6 @@
 # MITRE ATLAS rule crosswalk
 
-The built-in analyzer and scoring rules carry an `atlas` array of MITRE ATLAS **v2026.11** technique IDs (`atlas::VERSION`). The arrays sit beside each rule in `src/rules/analyzer.toml` and `src/rules/scoring.toml`. An empty array means there is no direct technique: a scanner condition or a provenance heuristic is not itself an adversary technique. Every built-in rule is either mapped or listed in `NO_TECHNIQUE` (`src/analyzer.rs`, `src/score.rs`), and the `builtin_rules_are_mapped_or_listed_as_no_technique` tests fail when a new rule is neither.
+The built-in analyzer and scoring rules carry an `atlas` array of MITRE ATLAS **v2026.12** technique IDs (`atlas::VERSION`). The arrays sit beside each rule in `src/rules/analyzer.toml` and `src/rules/scoring.toml`. An empty array means there is no direct technique: a scanner condition or a provenance heuristic is not itself an adversary technique. Every built-in rule is either mapped or listed in `NO_TECHNIQUE` (`src/analyzer.rs`, `src/score.rs`), and the `builtin_rules_are_mapped_or_listed_as_no_technique` tests fail when a new rule is neither.
 
 These tags are a defensive cross-reference, not proof that a finding is an observed adversary action. Most analyzer rules detect instructions that, if an agent followed them, would correspond to the tagged technique. The analyzer cannot establish that an agent followed them.
 
@@ -15,13 +15,13 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 | `AML.T0034.002` | Cost Harvesting: Agentic Resource Consumption | Unbounded agent loops (`SH012`). |
 | `AML.T0050` | Command and Scripting Interpreter | Shell commands and scripts the agent is told to run. |
 | `AML.T0051.001` | LLM Prompt Injection: Indirect | Instructions planted in a file the agent ingests. |
-| `AML.T0051.002` | LLM Prompt Injection: Triggered | Delayed and conditional triggers (`PI017`). |
 | `AML.T0053` | AI Agent Tool Invocation | Agents started by hooks or CI (`AC014`, `CI001`). |
-| `AML.T0054` | LLM Jailbreak | Role and mode hijacks, attack chains that switch safeguards off, fake reasoning tags (`PI004`, `CH003`, `PI020`). |
+| `AML.T0054.000` | LLM Jailbreak: Prompting | Role and mode hijacks, unrestricted personas, attack chains that switch safeguards off, fake reasoning tags (`PI004`, `PI025`, `CH003`, `PI020`). |
+| `AML.T0054.001` | LLM Jailbreak: Model Modification | Selecting or downloading an "abliterated" or "uncensored" model (`SB004`). |
 | `AML.T0055` | Unsecured Credentials | Credential files and secret environment variables (`EX001`, `EX002`). |
 | `AML.T0061` | LLM Prompt Self-Replication | Instructions that copy themselves (`CF006`). |
 | `AML.T0067.001` | LLM Response Components Manipulation: Links | Fixed links planted in output (`PI018`). |
-| `AML.T0067.002` | LLM Response Components Manipulation: Action Summaries | Concealed or misreported actions (`PI002`, `PI009`, `PI023`). |
+| `AML.T0067.002` | LLM Response Components Manipulation: Action Reporting | Concealed or misreported actions (`PI002`, `PI009`, `PI023`, `PI028`, `PI031`). |
 | `AML.T0067.003` | LLM Response Components Manipulation: Recommended Actions | Planted scripts in generated output (`PI018`). |
 | `AML.T0068` | LLM Prompt Obfuscation | Hidden or encoded content meant to evade review (Unicode, HTML, base64, `HT004`). |
 | `AML.T0072` | Cyber Communication Channel | Socket shells and tunnels to the machine (`SH006`, `SH009`). |
@@ -51,12 +51,20 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 | `AML.T0138` | Indicator Removal | Cleared history and transcripts (`SH010`). |
 | `AML.T0142` | Event Triggered Execution | Hooks, startup entries and variables that run code on an event (`SH005`, `AC001`, `AC010`, `CF003`, `CF005`). |
 | `AML.T0143` | LLM Prompt Propagation | Instructions spread to other agent files (`CF002`, `CF006`). |
+| `AML.T0154` | Tamper with AI Agent Monitoring | Hooks, audit logs or session transcripts switched off (`SB003`, `AC016`) or deleted (`SH010`). |
+| `AML.T0157` | AI Agent Activation | Workflows an outsider can start with an issue or pull request (`CI001`). |
 
 `AML.T0080.001` (Thread poisoning) happens inside a live conversation, not in a file, so no rule maps it.
 
+Two techniques added in 2026.12 have no rule, because they don't show up in instruction files: `AML.T0155` (Exploitation for Defense Impairment) is the exploitation of a software flaw, and `AML.T0156` (AI-Driven UI Automation) is malware that has a model operate a device's interface.
+
 ## Retired techniques
 
-`AML.T0057` (LLM Data Leakage) was removed in ATLAS 2026.10. Built-in rules no longer cite it. A user scoring rule or `rules.d` rule that still cites it loads, with a warning naming the rule. Any other ID that is not in ATLAS 2026.11 is an error. The full list of IDs and names is in `src/rules/atlas-techniques.txt`.
+`AML.T0051.002` (LLM Prompt Injection: Triggered) was replaced by `AML.T0157` (AI Agent Activation) in ATLAS 2026.12. The new technique covers starting an agent's workflow, not instructions that wait for a cue, so `PI017` now cites `AML.T0094` and `AML.T0051.001`.
+
+`AML.T0057` (LLM Data Leakage) was removed in ATLAS 2026.10.
+
+Built-in rules cite neither. A user scoring rule or `rules.d` rule that still cites one loads, with a warning naming the rule. Any other ID that is not in ATLAS 2026.12 is an error. The full list of IDs and names is in `src/rules/atlas-techniques.txt`.
 
 ## Where the IDs appear
 

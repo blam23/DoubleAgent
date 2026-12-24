@@ -1,6 +1,6 @@
 [package]
 name = "doubleagent"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 default-run = "doubleagent"
 description = "Rogue AGENTS.md sentinel: finds, scores and reports malicious agent instruction files"
@@ -46,9 +46,20 @@ sha2 = "0.11.1"
 tar = "0.4.46"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 toml = "1.1.8"
-tray-icon = "0.28.0"
 ureq = { version = "3.5.0", features = ["json"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# Windows has an icon font of its own; elsewhere the icons come from the ones egui can bundle.
+[target.'cfg(not(windows))'.dependencies]
+egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.28.0"
+
+# The default Linux backend needs GTK and its event loop, which eframe doesn't run.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 # Mica on Windows, vibrancy on macOS (src/gui/theme.rs); nothing to apply elsewhere.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
@@ -62,6 +73,8 @@ uds_windows = "1.2.1"
 winresource = "0.1"
 
 [dev-dependencies]
+egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+egui_kittest = { version = "0.37.0", default-features = false, features = ["eframe", "wgpu"] }
 tempfile = "3"
 
 [profile.release]

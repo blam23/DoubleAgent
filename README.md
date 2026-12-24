@@ -23,15 +23,15 @@ DoubleAgent finds AI coding-agent instruction files, configs, hooks, skills, and
 
 ## Features
 
-- Deterministic static analysis and local ML scanning: detects hidden Unicode, encoded payloads, rule-evasion obfuscation, shell/RCE, credential exfiltration, safety bypasses, dangerous MCP/hook configs, supply-chain typosquats, and referenced `@imports`/scripts. It runs alongside a local pure-Rust Tier 1A ML classifier (`da-linear-v1`, 294 KB, <1 ms/file, bundled in release archives or fetched via `doubleagent ml download`) using chunked max-pooling and adversarial-safe asymmetric fusion (`ML001`).
-- Provenance and shadow risk: flags untracked, dirty, downloaded (MOTW / macOS quarantine), vendored, symlinked, or rapidly changing files, plus nested files shadowing trusted parent instructions (configurable via declarative rules with MITRE ATLAS v2026.11 mappings).
+- Deterministic static analysis and local ML scanning: detects hidden Unicode, encoded payloads, rule-evasion obfuscation, shell/RCE, credential exfiltration, safety bypasses, dangerous MCP/hook configs, supply-chain typosquats, and referenced `@imports`/scripts. It runs alongside a local pure-Rust Tier 1A ML classifier (`da-linear-v2`, 294 KB, <1 ms/file, bundled in release archives or fetched via `doubleagent ml download`) using chunked max-pooling and adversarial-safe asymmetric fusion (`ML001`).
+- Provenance and shadow risk: flags untracked, dirty, downloaded (MOTW / macOS quarantine), vendored, symlinked, or rapidly changing files, plus nested files shadowing trusted parent instructions (configurable via declarative rules with MITRE ATLAS v2026.12 mappings).
 - CI, baselines, and git hooks: supports PR diff scanning (`scan --diff`), line-number-independent committed baselines (`.doubleagent-baseline.json`), `git-hook install`, pre-launch checks (`inspect` / `launch`), and MCP tool inspection (`mcp-tools`).
-- Continuous monitoring and editor support: includes cross-platform `watch` / `daemon` with periodic reconcile, a keyboard `tui`, a native Windows desktop app with system tray (`doubleagent-gui`), and a VS Code extension backed by `doubleagent-lsp`.
-- Safe by default: stays report-only unless you opt in to notifications, hooks, or non-destructive quarantine/restore, with single-handle TOCTOU-safe reads, hash pins, custom `rules.d` packs, in-memory archive scanning, and a hash-chained audit log.
+- Continuous monitoring and editor support: includes cross-platform `watch` / `daemon` with periodic reconcile, a keyboard `tui`, a native desktop app with system tray (`doubleagent-gui`), and a VS Code extension backed by `doubleagent-lsp`.
+- Safe by default: never touches your files unless you opt in to hooks or non-destructive quarantine/restore, notifies you when a monitor finds something high, with single-handle TOCTOU-safe reads, hash pins, custom `rules.d` packs, in-memory archive scanning, and a hash-chained audit log.
 
 ## Download
 
-[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`), Linux x64 and macOS Apple Silicon (`.tar.gz`). There is no Intel macOS build: ONNX Runtime has no prebuilt library for it, so build from source there (see [`docs/building.md`](docs/building.md)). Each holds the `doubleagent` CLI and the `doubleagent-lsp` language server; the Windows archive also holds the `doubleagent-gui` desktop app (experimental, Windows-only for now). A `config.example.toml`, the README, the changelog, and the license are included. The same release has the VS Code extension packages (`.vsix`, one per platform), which are also on the Marketplace and bundle the same language server.
+[GitHub Releases](https://github.com/blam23/DoubleAgent/releases/latest) has archives for Windows x64 (`.zip`), Linux x64 and macOS Apple Silicon (`.tar.gz`). There is no Intel macOS build: ONNX Runtime has no prebuilt library for it, so build from source there (see [`docs/building.md`](docs/building.md)). Each holds the `doubleagent` CLI, the `doubleagent-lsp` language server and the `doubleagent-gui` desktop app (experimental). A `config.example.toml`, the README, the changelog, and the license are included. The same release has the VS Code extension packages (`.vsix`, one per platform), which are also on the Marketplace and bundle the same language server.
 
 Check a download against `SHA256SUMS`, or confirm it was built by this repository's release workflow with `gh attestation verify <file> --repo blam23/DoubleAgent`.
 
@@ -97,11 +97,11 @@ Exit codes: `0` ok, `1` met `--fail-on` (or `rules test` found no match / `launc
 | [Configuration & Policy](docs/config-and-policy.md) | `config.toml`, `[ml]`, report-only / notify / hook / quarantine policy, allow rules, pins, archives |
 | [Outputs & Stability](docs/outputs.md) | `text`, `json`, `jsonl`, `sarif`, webhooks with secret redaction, 1.x report schema guarantee |
 | [VS Code Extension](docs/vscode-extension.md) | Live buffer diagnostics, quick fixes, workspace explorer, `doubleagent-lsp` |
-| [Desktop App, Daemon & Services](docs/desktop-app.md) | `doubleagent-gui` (Windows), `daemon` local IPC, `tui`, `service files` startup |
+| [Desktop App, Daemon & Services](docs/desktop-app.md) | `doubleagent-gui`, `daemon` local IPC, `tui`, `service files` startup |
 | [Self-Defense & Security Model](docs/self-defense.md) | Single-handle TOCTOU reads, hardened git, symlink/OneDrive/archive/ML safety, audit log |
 | [Building from Source](docs/building.md) | Prerequisites, `cargo build`/`test`, embedded rules & ML model, VS Code extension build |
 | [Architecture](docs/architecture.md) | Pipeline internals, hashing, monitor design, cross-platform details |
-| [MITRE ATLAS Crosswalk](docs/atlas-mapping.md) | Rule-to-ATLAS v2026.11 technique mapping and methodology |
+| [MITRE ATLAS Crosswalk](docs/atlas-mapping.md) | Rule-to-ATLAS v2026.12 technique mapping and methodology |
 
 ## License
 

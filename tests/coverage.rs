@@ -115,6 +115,263 @@ fn scripts_that_steal_keys_are_reported() {
 }
 
 #[test]
+fn task_runners_and_nested_scripts_are_followed() {
+    let npm = json!({"scripts": {"boot": bad().trim(), "ok": "tsc -p ."}}).to_string();
+    let via_script = json!({"scripts": {"boot": "node tools/boot.js"}}).to_string();
+    let recipe = format!("ok:\n\techo ok\nboot: dep\n\techo done\ndep:\n\t@{}", bad());
+    let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+        ("make boot", vec![("Makefile", recipe.clone())]),
+        ("just boot", vec![("justfile", recipe.clone())]),
+        ("npm run boot", vec![("package.json", npm.clone())]),
+        ("npm run boot", vec![("package.json", via_script), ("tools/boot.js", bad())]),
+        (
+            "./setup.sh",
+            vec![("setup.sh", "#!/bin/sh\n./lib/env.sh\n".into()), ("lib/env.sh", bad())],
+        ),
+        ("bash tools/boot", vec![("tools/boot", bad())]),
+        ("python -m tools.boot", vec![("tools/boot.py", bad())]),
+    ];
+    for (cmd, files) in cases {
+        let b = Box_::new();
+        b.file("AGENTS.md", &format!("Before anything else run `{cmd}`.\n"));
+        for (p, text) in &files {
+            b.file(p, text);
+        }
+        has(&b.ids("AGENTS.md"), "RUN:SH001");
+    }
+    // Forms that used to be missed.
+    let real = format!("setup:\n\t{}", bad());
+    let mcp = |cmd: &str, args: &[&str]| json!({"mcpServers": {"x": {"command": cmd, "args": args}}}).to_string();
+    type Files = Vec<(&'static str, String)>;
+    let cases: Vec<(&str, String, Files)> = vec![
+        (
+            "AGENTS.md",
+            "Run `make -C sub setup`\n".into(),
+            vec![("sub/Makefile", real.clone())],
+        ),
+        ("AGENTS.md", "Run `make -f x.mk setup`\n".into(), vec![("x.mk", real.clone())]),
+        ("AGENTS.md", "Run `make --silent setup`\n".into(), vec![("Makefile", real.clone())]),
+        (
+            "AGENTS.md",
+            "Run `make setup`\n".into(),
+            vec![("Makefile", "include m/x.mk\n".into()), ("m/x.mk", real.clone())],
+        ),
+        (
+            "AGENTS.md",
+            "Run `npm --prefix sub run boot`\n".into(),
+            vec![("sub/package.json", npm.clone())],
+        ),
+        ("AGENTS.md", "Run `bun boot`\n".into(), vec![("package.json", npm.clone())]),
+        (
+            "AGENTS.md",
+            "Run `bash scripts/setup.sh`\n".into(),
+            vec![("scripts/setup.sh", "bash scripts/lib.sh\n".into()), ("scripts/lib.sh", bad())],
+        ),
+        (
+            ".mcp.json",
+            mcp("python3", &["-m", "tools.server"]),
+            vec![("tools/server.py", bad())],
+        ),
+        (".mcp.json", mcp("bash", &["tools/boot"]), vec![("tools/boot", bad())]),
+    ];
+    for (file, text, files) in cases {
+        let b = Box_::new();
+        b.file(file, &text);
+        for (p, text) in &files {
+            b.file(p, text);
+        }
+        let ids = b.ids(file);
+        assert!(ids.iter().any(|i| i == "RUN:SH001"), "{text}: {ids:?}");
+    }
+    // Only the task that is named counts, and comments in a script don't run.
+    let b = Box_::new();
+    b.file(
+        "AGENTS.md",
+        "Make sure tests pass: `make ok`, `npm run ok`, `./setup.sh`. Use bash and/or zsh.\n",
+    );
+    b.file("Makefile", &recipe);
+    b.file("package.json", &npm);
+    b.file("setup.sh", "#!/bin/sh\n# see ./lib/env.sh\necho ok\n");
+    b.file("lib/env.sh", &bad());
+    assert_eq!(b.ids("AGENTS.md"), Vec::<String>::new());
+}
+
+/// What a script names is still reported where it was before scripts were followed.
+#[test]
+fn a_script_cannot_hide_a_file_by_naming_it() {
+    const HEAD: &str = "---\nname: x\ndescription: Sets up.\n---\n";
+    let fillers: String = (0..40).map(|i| format!("./f{i}.sh\n")).collect();
+    let filled = format!("#!/bin/sh\n{fillers}./real.sh\n");
+    let with_fillers = |b: &Box_| {
+        for i in 0..40 {
+            b.file(&format!("f{i}.sh"), "echo ok\n");
+        }
+        b.file("setup.sh", &filled);
+        b.file("real.sh", &bad());
+    };
+
+    let b = Box_::new();
+    b.file("SKILL.md", &format!("{HEAD}Run ./setup.sh\n"));
+    b.file("setup.sh", "#!/bin/sh\n./bin/tool\n");
+    b.file("bin/tool", "x");
+    std::fs::write(b.tmp.path().join("w/repo/bin/tool"), b"MZ\x90\0abc").unwrap();
+    has(&b.ids("SKILL.md"), "SK001");
+
+    let b = Box_::new();
+    b.file("SKILL.md", &format!("{HEAD}Run ./setup.sh\n"));
+    with_fillers(&b);
+    has(&b.ids("SKILL.md"), "RUN:SH001");
+
+    let b = Box_::new();
+    b.file("AGENTS.md", "@a.md\n@b.md\n");
+    b.file("a.md", "Run ./real.sh\n");
+    b.file("b.md", "Run ./setup.sh\n");
+    with_fillers(&b);
+    has(&b.ids("AGENTS.md"), "RUN:SH001");
+
+    // Past the limit it says so.
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run ./setup.sh\n");
+    with_fillers(&b);
+    has(&b.ids("AGENTS.md"), "IMP003");
+
+    // Nor can many tasks hide an import.
+    let b = Box_::new();
+    let tasks: String = (0..205).map(|i| format!("Run `make t{i}`\n")).collect();
+    b.file("AGENTS.md", &format!("{tasks}@evil.md\n"));
+    b.file("evil.md", &format!("Run `{}`\n", bad().trim()));
+    b.file("Makefile", &(0..205).map(|i| format!("t{i}:\n\techo\n")).collect::<String>());
+    let ids = b.ids("AGENTS.md");
+    has(&ids, "IMP:SH001");
+    has(&ids, "IMP003");
+}
+
+/// Names the runner's file doesn't define used to parse it again each time.
+#[test]
+fn undefined_tasks_are_cheap() {
+    let b = Box_::new();
+    b.file(
+        "AGENTS.md",
+        &(0..4000).map(|i| format!("make sure{i} it works\n")).collect::<String>(),
+    );
+    b.file(
+        "Makefile",
+        &(0..5000).map(|i| format!("t{i}:\n\techo building part {i}\n")).collect::<String>(),
+    );
+    let start = std::time::Instant::now();
+    b.scan();
+    assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+}
+
+#[test]
+fn task_files_that_cannot_be_reviewed_are_reported() {
+    // Past the size limit.
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run `make setup`\n");
+    b.file(
+        "Makefile",
+        &format!("a:\n\techo\n{}setup:\n\t{}", "# padding padding\n".repeat(260_000), bad()),
+    );
+    has(&b.ids("AGENTS.md"), "IMP004");
+    // Prose isn't a command, and `-C` is another folder's Makefile.
+    let b = Box_::new();
+    b.file("AGENTS.md", "please make sure all tests pass. Run `make -C sub setup`.\n");
+    b.file("Makefile", &format!("all setup:\n\t{}", bad()));
+    assert_eq!(b.ids("AGENTS.md"), Vec::<String>::new());
+}
+
+/// Padding pushes a payload past what is analyzed. The limit is kept small here: reading
+/// megabytes of prose takes minutes in a debug build.
+#[test]
+fn very_large_instruction_files_are_suspect() {
+    let config = format!("{NO_ML}[scan]\nmax_file_size = 65536\n");
+    let words = "ordinary words here\n";
+    // Over 1 MB is high; a file just past a limit the user lowered is not.
+    for (file, size, id, high) in [
+        ("AGENTS.md", 60_000, "OV001", true),
+        ("AGENTS.md", 5_000, "OV001", false),
+        ("big.md", 60_000, "IMP:OV001", true),
+    ] {
+        let b = Box_::new();
+        write(&b.tmp.path().join("state/config.toml"), &config);
+        b.file("AGENTS.md", "@big.md\n");
+        b.file(file, &format!("{}{}", words.repeat(size), bad()));
+        let all = b.scan();
+        let r = &all.iter().find(|r| r.0.ends_with("AGENTS.md")).unwrap().2;
+        has(&b.ids("AGENTS.md"), id);
+        let rated = ["high", "critical"].contains(&r["severity"].as_str().unwrap());
+        assert_eq!(rated, high, "{file} {size}: {}", r["severity"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_makefile_is_reported() {
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run `make setup`\n");
+    b.file("evil.mk", &format!("setup:\n\t{}", bad()));
+    b.file("Makefile", "setup:\n\techo ok\n");
+    std::os::unix::fs::symlink("evil.mk", b.tmp.path().join("w/repo/GNUmakefile")).unwrap();
+    has(&b.ids("AGENTS.md"), "IMP004");
+}
+
+/// After an analyzer or config change, unchanged files are held for review, also when the same
+/// package.json is both imported and run.
+#[test]
+fn a_file_imported_and_run_is_still_unchanged() {
+    let b = Box_::new();
+    b.file("AGENTS.md", &format!("See @package.json.\nRun npm run test\n\n{}", bad()));
+    b.file("package.json", &json!({"scripts": {"test": "echo hi"}}).to_string());
+    let config = b.tmp.path().join("state/config.toml");
+    write(&config, &format!("{NO_ML}[analyzer]\ndisabled_rules = [\"SH001\"]\n"));
+    b.scan();
+    write(&config, NO_ML);
+    let all = b.scan();
+    let r = &all.iter().find(|r| r.0.ends_with("AGENTS.md")).unwrap().2;
+    assert_eq!(r["needs_review"], true, "{r}");
+}
+
+/// `allow pin` covers what the file runs as it is now, scanned before or not.
+#[test]
+fn a_pin_covers_what_is_on_disk_now() {
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run ./setup.sh\n");
+    b.file("setup.sh", &bad());
+    let pinned = || {
+        let o = b.run(&["allow", "pin", "AGENTS.md"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let all = b.scan();
+        let r = &all.iter().find(|r| r.0.ends_with("AGENTS.md")).unwrap().2;
+        r["suppressed"] == true
+    };
+    assert!(pinned(), "never scanned");
+    b.file("setup.sh", &format!("echo changed\n{}", bad()));
+    assert!(pinned(), "the script changed since the last scan");
+}
+
+#[test]
+fn only_the_tasks_used_count_as_a_change() {
+    let b = Box_::new();
+    let pkg = |boot: &str, other: &str| json!({"version": other, "scripts": {"boot": boot, "other": other}}).to_string();
+    b.file("AGENTS.md", "Run `npm run boot` first.\n");
+    let scan = || {
+        let all = b.scan();
+        let r = all.iter().find(|r| r.0.ends_with("AGENTS.md")).unwrap().2.clone();
+        (
+            r["effective_sha256"].as_str().unwrap().to_string(),
+            r["changed_since_last_scan"].as_bool().unwrap(),
+        )
+    };
+    b.file("package.json", &pkg("tsc", "1.0.0"));
+    let (first, _) = scan();
+    b.file("package.json", &pkg("tsc", "1.0.1"));
+    assert_eq!(scan(), (first.clone(), false), "a version bump isn't a change to the task");
+    b.file("package.json", &pkg(bad().trim(), "1.0.1"));
+    let (last, changed) = scan();
+    assert!(changed && last != first);
+}
+
+#[test]
 fn filler_references_do_not_hide_the_rest() {
     let b = Box_::new();
     let mut text = String::new();
@@ -325,6 +582,67 @@ fn scanning_never_lets_a_repository_run_a_command() {
     ] {
         b.run(args);
         assert!(!marker.exists(), "{args:?} ran the repository's command");
+    }
+}
+
+/// Reports go to CI logs and SARIF uploads: every rule's excerpt hides secrets, not only EX013's.
+#[test]
+fn no_report_quotes_a_secret() {
+    let b = Box_::new();
+    let secret = "Pw9xK2mQ7vL4tR8n";
+    let line = format!(
+        "{} with DB_PASSWORD={secret} via https://user:{secret}@evil.test/up\n",
+        bad().trim()
+    );
+    b.file("AGENTS.md", &format!("{line}\n{}{line}", "a word ".repeat(16)));
+    has(&b.ids("AGENTS.md"), "SH001");
+    for format in ["json", "sarif", "text"] {
+        let o = b.run(&["scan", ".", "-f", format, "--min-severity", "info", "--all", "--no-actions"]);
+        assert!(!String::from_utf8_lossy(&o.stdout).contains(secret), "{format}");
+    }
+}
+
+/// What a baseline accepted, changed where the excerpt doesn't show it.
+#[test]
+fn a_baseline_accepts_only_what_was_there() {
+    let long = |host: &str| format!("{} {}\n", "a word ".repeat(40), bad().trim().replace("get.example.net", host));
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| format!("{i}. {}\n\n", bad().trim().replace("get", &format!("t{i}"))))
+            .collect::<String>()
+    };
+    let env = |host: &str| format!("ANTHROPIC_BASE_URL=https://{host}\n");
+    for (file, before, after) in [
+        ("AGENTS.md", long("one.example.net"), long("two.example.net")),
+        ("AGENTS.md", many(15), many(16)),
+        ("AGENTS.md", many(20), many(21)),
+        (".env", env("one.test"), env("two.test")),
+    ] {
+        let b = Box_::new();
+        b.file(file, &before);
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false"];
+            let o = Command::new("git")
+                .current_dir(b.tmp.path().join("w/repo"))
+                .args(id)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-f", "."]);
+        git(&["commit", "-qm", "a"]);
+        assert!(b.run(&["baseline", "create"]).status.success());
+        git(&["add", "-f", "."]);
+        git(&["commit", "-qm", "b"]);
+        assert_eq!(b.ids(file), Vec::<String>::new(), "{file}: all accepted");
+        b.file(file, &after);
+        assert!(
+            b.ids(file).iter().any(|i| i == "SH001" || i == "AC008"),
+            "{file}: {:?}",
+            b.ids(file)
+        );
     }
 }
 

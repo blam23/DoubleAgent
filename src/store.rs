@@ -495,8 +495,13 @@ impl Store {
     // ---------- allow rules ----------
     pub fn add_allow(&self, kind: &str, pattern: &str, sha256: Option<&str>, note: Option<&str>) -> Result<i64> {
         if matches!(kind, "pin" | "repo") {
-            self.conn
-                .execute("DELETE FROM allow_rules WHERE kind=?1 AND pattern=?2", params![kind, pattern])?;
+            // Windows spells one path in several cases; the pin it replaces must go either way.
+            let same = if cfg!(windows) {
+                "DELETE FROM allow_rules WHERE kind=?1 AND pattern=?2 COLLATE NOCASE"
+            } else {
+                "DELETE FROM allow_rules WHERE kind=?1 AND pattern=?2"
+            };
+            self.conn.execute(same, params![kind, pattern])?;
         }
         self.conn.execute(
             "INSERT INTO allow_rules(kind,pattern,sha256,note,created) VALUES(?1,?2,?3,?4,?5)",

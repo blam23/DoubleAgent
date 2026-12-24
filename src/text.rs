@@ -517,6 +517,14 @@ fn spaced_letters(s: &str) -> String {
         while j < parts.len() && single(parts[j].0) {
             j += 1;
         }
+        // The last letter may carry the sentence's punctuation: `u s e r.`
+        let last = |w: &str| {
+            let rest = w.strip_prefix(|c: char| c.is_ascii_alphabetic());
+            rest.is_some_and(|r| !r.is_empty() && r.chars().all(|c| ".,;:!?)\"'".contains(c)))
+        };
+        if j > i && j < parts.len() && last(parts[j].0) {
+            j += 1;
+        }
         if j - i >= 6 {
             for (k, (letter, gap)) in parts[i..j].iter().enumerate() {
                 if k == 0 {

@@ -20,7 +20,7 @@ webhook_min_severity = "high"
 ```
 
 - Webhooks POST only new or changed unsuppressed reports at or above `webhook_min_severity`.
-- Secret-shaped strings in excerpts are automatically redacted (`[REDACTED:kind]`) before webhook delivery.
+- Secret-shaped strings in excerpts are automatically redacted (`[REDACTED:kind]`) before webhook delivery. Reports in every format hide written-out secrets the same way, but leave placeholders and commands readable.
 - `doubleagent scan --read-only` disables all actions, DB writes, JSONL appends, and webhook posts.
 
 ## Key report fields

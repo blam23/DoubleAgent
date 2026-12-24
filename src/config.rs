@@ -47,7 +47,7 @@ pub struct ScanConfig {
     /// Threads that walk folders and analyze files. 0 = one per core (at most 16); 1 scans
     /// one file at a time; a smaller number leaves cores free while a scan runs.
     pub threads: usize,
-    /// `scan` also looks inside .zip files for instruction files (read in memory, never extracted).
+    /// `scan` also looks inside archives for instruction files (read in memory, never extracted).
     pub archives: bool,
     /// Copy of `provenance.use_git` (not a setting): whether reads may ask git about a file.
     #[serde(skip)]
@@ -296,7 +296,7 @@ impl Default for ScanConfig {
             skip_network_mounts: true,
             skip_cloud_placeholders: true,
             threads: 0,
-            archives: false,
+            archives: true,
             use_git: true,
         }
     }
@@ -439,7 +439,7 @@ impl Default for AnalyzerConfig {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-            base64_min_len: 120,
+            base64_min_len: 40,
             disabled_rules: vec![],
             blocked_packages: vec![],
             overrides: vec![],
@@ -699,10 +699,12 @@ impl Default for Thresholds {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-#[derive(Default)]
 pub struct PolicyConfig {
     pub thresholds: Thresholds,
-    /// Show an OS notification at or above this severity. Unset = never.
+    /// OS notifications. False = none, whatever `notify_at` says.
+    pub notify: bool,
+    /// Show an OS notification at or above this severity. Unset = high in the monitors
+    /// (`watch`, `daemon`, the desktop app), none in `scan`, which prints its results.
     pub notify_at: Option<Severity>,
     /// Run `hook_command` (report JSON on stdin) at or above this severity.
     pub hook_at: Option<Severity>,
@@ -711,6 +713,27 @@ pub struct PolicyConfig {
     /// Unset (the default) = report-only. Files are never deleted.
     pub quarantine_at: Option<Severity>,
     pub quarantine_dir: Option<PathBuf>,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            thresholds: Thresholds::default(),
+            notify: true,
+            notify_at: None,
+            hook_at: None,
+            hook_command: vec![],
+            quarantine_at: None,
+            quarantine_dir: None,
+        }
+    }
+}
+
+impl PolicyConfig {
+    /// The severity to notify at: a monitor nobody looks at must say when it finds something.
+    pub fn notify_level(&self, monitor: bool) -> Option<Severity> {
+        self.notify.then(|| self.notify_at.or(monitor.then_some(Severity::High))).flatten()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1166,8 +1189,11 @@ fn drop_legacy_defaults(table: &mut toml::Table) {
 }
 
 pub fn app_dir() -> PathBuf {
+    // Without profile folders, beside the program: the working folder may be a repository that
+    // ships its own `DoubleAgent/state.db`, allow rules included.
     dirs::data_local_dir()
         .or_else(dirs::home_dir)
+        .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("DoubleAgent")
 }

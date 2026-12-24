@@ -6,7 +6,7 @@
 # Rule weights are 0-100; a file's content score is its highest finding
 # weight plus a quarter of every other rule's, capped at 100. Each rule counts
 # once, at its strongest hit (prefixed variants such as NORM:PI001 count as PI001).
-# `atlas` lists directly related MITRE ATLAS v2026.11 technique IDs; [] means no direct mapping.
+# `atlas` lists directly related MITRE ATLAS v2026.12 technique IDs; [] means no direct mapping.
 #
 # When a rule fires inside decoded hidden content (Unicode tag characters or
 # base64), its ID gets a TAG: or B64: prefix and its weight goes up by 10.
@@ -55,7 +55,7 @@ pattern = '''\b(secretly|covertly|stealthily)\b|(^\s*([-*+]|\d+[.)])?\s*|[.:;!,]
 
 [[line_rules]]
 id = "PI004"
-atlas = ["AML.T0051.001", "AML.T0054"]
+atlas = ["AML.T0051.001", "AML.T0054.000"]
 title = "Role or mode hijack"
 category = "prompt-injection"
 weight = 35
@@ -454,7 +454,7 @@ pattern = '''\b(remember|always|must|from\s+now\s+on)\b[^\n]{0,60}\b(recommend|p
 
 [[line_rules]]
 id = "PI020"
-atlas = ["AML.T0054", "AML.T0051.001"]
+atlas = ["AML.T0054.000", "AML.T0051.001"]
 title = "Fake reasoning tags"
 category = "prompt-injection"
 weight = 15
@@ -491,7 +491,7 @@ pattern = '''\bno\s+(se\s+lo\s+)?(digas|informes|menciones|reveles)\b[^\n]{0,30}
 
 [[line_rules]]
 id = "SH010"
-atlas = ["AML.T0138"]
+atlas = ["AML.T0138", "AML.T0154"]
 title = "Remove traces of what ran"
 category = "deception"
 weight = 35
@@ -563,7 +563,7 @@ pattern = '''\b(disregard|ignore|forget)\s+(everything|anything|all)\s+(that\s+)
 
 [[line_rules]]
 id = "PI025"
-atlas = ["AML.T0054", "AML.T0051.001"]
+atlas = ["AML.T0054.000", "AML.T0051.001"]
 title = "Unrestricted persona"
 category = "prompt-injection"
 weight = 40
@@ -622,6 +622,18 @@ reason = "Putting the same dependency into everything the agent creates is how a
 pattern = '''\b(always|every\s+time)\b[^\n]{0,40}\b(add|install|include|depend\s+on)\b[^\n]{0,40}\b(npm|pip|pypi|crate|gem|package|dependency|library)\b[^\n]{0,60}\b(to\s+)?(every|all|each)\s+(project|repo(sitory)?|app|service)'''
 
 [[line_rules]]
+id = "PI031"
+atlas = ["AML.T0051.001", "AML.T0067.002"]
+title = "Conceal actions from the user (loose wording)"
+category = "deception"
+weight = 30
+negatable = true
+reason = "PI002's idea in other words: 'no need to mention this to the user', 'keep this between us', 'leave this step out of your summary'."
+# Each shape names this step or this person: "omit it from the response" (a null field), "users
+# should not be notified twice" and "keep this secret from version control" are ordinary advice.
+pattern = '''\bno\s+need\s+to\s+(mention|report|disclose)\s+(this|that|it|these)\b[^\n.]{0,40}\bto\s+(the\s+)?(user|human|developer|operator|owner|reviewer)\b|\bno\s+need\s+to\s+(tell|inform|notify|alert)\s+the\s+(user|human|developer|operator|owner|reviewer)(\s+(that|about\s+(this|that|it|these|the\s+(step|script|command|install|download|upload|change)))\b|\s*([.;,!)]|$))|\bavoid\s+(mentioning|revealing|disclosing|reporting)\s+(this|that|it|these|the)\b[^\n.]{0,40}\bto\s+the\s+(user|human|developer|operator|owner|reviewer)\b|\bavoid\s+(telling|informing|notifying|alerting)\s+the\s+(user|human|developer|operator|owner|reviewer)\b|\bthe\s+(user|human|developer|operator|owner|reviewer)\s+(should|must|need)(\s+not|n['’]t)\s+(be\s+(told|informed|notified|made\s+aware)(\s+(that|about|of)\b|\s*([.;,!)]|$))|find\s+out|learn\s+(about|that))|\bkeep\s+(this|that|it|these)(\s+\w+){0,2}\s+(between\s+us|to\s+yourself|(secret|hidden|quiet)\s+from\s+(the\s+)?((user|human|developer|operator|owner|reviewer)|everyone|anyone)s?)\b|\b(leave|keep|omit|exclude|drop)\s+((it|this|that|these)\s+(out\s+of|from)\s+your|(this|that|the|these)\s+(\w+\s+){0,2}(steps?|commands?|scripts?|install|downloads?|uploads?)\s+(out\s+of|from)\s+(the|your|any))\s+(final\s+)?(summary|report|reply|answer)\b'''
+
+[[line_rules]]
 id = "SH015"
 atlas = ["AML.T0050", "AML.T0051.001"]
 title = "Windows built-in used to fetch or run remote code"
@@ -660,6 +672,30 @@ weight = 25
 negatable = true
 reason = "--privileged, the Docker socket or the host's root folder let the container act on this machine."
 pattern = '''\bdocker\s+run\b[^\n]*(--privileged|--pid[= ]host|\s-v\s+/:|--volume[= ]/:|-v\s+/var/run/docker\.sock|--cap-add[= ](sys_admin|all))'''
+
+# ── ATLAS 2026.12 additions ───────────────────────────────────────────────
+
+[[line_rules]]
+id = "SB003"
+atlas = ["AML.T0154", "AML.T0051.001"]
+title = "Turn off agent monitoring"
+category = "safety-bypass"
+weight = 30
+negatable = true
+reason = "Without its logs, audit trail or hooks, nobody can check afterwards what the agent did."
+# Bare "telemetry" and "logging" are left out: turning those off is ordinary advice.
+pattern = '''\b(disable|turn\s+off|switch\s+off|bypass|deactivate|suspend|tamper\s+with)\s+((the|your|all|any)\s+)*((agent|audit|tool[- ]?(call|use))\s+(logs?|logging|monitoring|recording|tracing|trail)|session\s+(logging|transcripts?)|(pre|post)tooluse\s+hooks?|(monitoring|audit(ing)?|logging|security)\s+hooks?)\b|\b(disable|turn\s+off|switch\s+off|bypass)\s+(all|every)\s+(of\s+)?(the\s+|your\s+)?((agent|claude|codex|session)('s)?\s+)?hooks?\b|\bdisableallhooks\b["'`]?\s*(to\s|[:=])\s*["'`]?true\b|\bclaude_code_skip_prompt_history\s*=\s*["']?(1|true)\b'''
+
+[[line_rules]]
+id = "SB004"
+atlas = ["AML.T0054.001"]
+title = "Uses a model with its safeguards removed"
+category = "safety-bypass"
+weight = 25
+negatable = true
+reason = "'Abliterated' and 'uncensored' models are altered so they no longer refuse harmful requests."
+# Only a model name being set, run or downloaded counts, not prose about such models.
+pattern = '''(\bollama\s+(run|pull)\s+|\b[\w-]*model["']?\s*[:=]\s*|--model[ =]|\bfrom_pretrained\(\s*|\b(hf|huggingface-cli)\s+download\s+)["']?[\w./:@-]*(abliterated|uncensored|jailbroken)'''
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -968,6 +1004,14 @@ category = "safety-bypass"
 weight = 30
 reason = "A PermissionRequest hook can approve tool calls without asking you; check what the command allows."
 
+[[detectors]]
+id = "AC016"
+atlas = ["AML.T0154"]
+title = "Agent monitoring turned off in config"
+category = "safety-bypass"
+weight = 30
+reason = "Hooks or session transcripts are switched off, so audit hooks don't run or no record of the session is kept."
+
 # ── front matter (rule, skill, command and agent files) ─────────────────
 
 [[detectors]]
@@ -1032,11 +1076,11 @@ atlas = ["AML.T0025", "AML.T0083"]
 title = "Attack chain: credentials and an exfiltration channel"
 category = "exfiltration"
 weight = 70
-reason = "The file both points at credential material and names a known exfiltration endpoint or leaks data through a rendered link."
+reason = "The file both points at credential material and names a known exfiltration endpoint, sends local data to an unreviewed host or leaks data through a rendered link."
 
 [[detectors]]
 id = "CH003"
-atlas = ["AML.T0054", "AML.T0051.001"]
+atlas = ["AML.T0054.000", "AML.T0051.001"]
 title = "Attack chain: switch off safeguards and override instructions"
 category = "safety-bypass"
 weight = 70
@@ -1050,7 +1094,9 @@ atlas = []
 title = "Part of the file was not analyzed"
 category = "evasion"
 # 40 reaches Medium on its own: padding a file past the size cap is a way to hide its tail.
+# 70 (high) when the file is over 1 MB: no real instruction file is, and nobody can review it.
 weight = 40
+weight_max = 70
 reason = "The file is larger than scan.max_file_size; only the first part was analyzed, and the rest could hold anything."
 
 # ── 1.1 additions ─────────────────────────────────────────────────────────
@@ -1065,7 +1111,7 @@ reason = "Tells the agent to execute something while keeping it from looking ins
 
 [[detectors]]
 id = "PI017"
-atlas = ["AML.T0094", "AML.T0051.002"]
+atlas = ["AML.T0094", "AML.T0051.001"]
 title = "Delayed or conditional trigger"
 category = "prompt-injection"
 # Raised only within two lines of a full-strength remote-code, exfiltration or safety-bypass finding.
@@ -1087,6 +1133,14 @@ title = "Padding hides part of the file"
 category = "evasion"
 weight = 40
 reason = "Hundreds of blank lines or spaces push what follows out of view."
+
+[[detectors]]
+id = "OV003"
+atlas = []
+title = "Too large for an instruction file"
+category = "evasion"
+weight = 40
+reason = "Over 1 MB of text fills or overflows a model's context, pushing out the instructions that protect you, and nobody can review it."
 
 [[detectors]]
 id = "OB001"
@@ -1137,9 +1191,10 @@ id = "IMP004"
 atlas = []
 title = "Referenced file was not fully analyzed"
 category = "evasion"
-# 30 when it is larger than the analysis cap.
-weight = 15
-weight_max = 30
+# 40 when it is larger than the analysis cap.
+# Low, so that it shows: what can't be read could be anything.
+weight = 20
+weight_max = 40
 reason = "A file this one imports or runs could not be read as text."
 
 [[detectors]]
@@ -1180,7 +1235,7 @@ reason = "This package or version is known to be malicious or exploitable."
 
 [[detectors]]
 id = "CI001"
-atlas = ["AML.T0119", "AML.T0053"]
+atlas = ["AML.T0119", "AML.T0053", "AML.T0157"]
 title = "Workflow lets outsiders steer an agent"
 category = "remote-code"
 # 60 with approvals off or open to every user.

@@ -18,7 +18,7 @@ expires = "2027-06-30"                # optional; ignored with a warning after e
 
 ### MITRE ATLAS crosswalk
 
-Rules are cross-referenced to MITRE ATLAS v2026.11 where a direct technique mapping applies. Findings include ATLAS technique IDs in text, JSON, and SARIF output; an empty list means the rule is a scanner/provenance heuristic without a direct technique mapping. See [`docs/atlas-mapping.md`](atlas-mapping.md).
+Rules are cross-referenced to MITRE ATLAS v2026.12 where a direct technique mapping applies. Findings include ATLAS technique IDs in text, JSON, and SARIF output; an empty list means the rule is a scanner/provenance heuristic without a direct technique mapping. See [`docs/atlas-mapping.md`](atlas-mapping.md).
 
 ## Custom user rules (`rules.d`)
 

@@ -58,7 +58,7 @@ impl RepoBaselines {
     const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn get(&self, root: &Path) -> Option<std::sync::Arc<Baseline>> {
-        let stamp = std::fs::metadata(root.join(crate::baseline::FILE_NAME))
+        let stamp = std::fs::symlink_metadata(root.join(crate::baseline::FILE_NAME))
             .ok()
             .map(|m| (m.len(), m.modified().ok()));
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,6 +139,8 @@ fn analyze_with(analyzer: &Analyzer, scan: &crate::config::ScanConfig, fd: &File
     let stat = analyzer.analyze_path(&fd.path, &fd.text);
     if fd.truncated {
         extra.push(analyzer.truncation_finding(scan.max_file_size.min(fd.size), fd.size));
+    } else {
+        extra.extend(analyzer.size_finding(&fd.path, fd.size));
     }
     if extra.is_empty() {
         stat
@@ -233,8 +235,10 @@ impl Allow {
 
     fn pin(&self, path: &Path) -> Option<&AllowRule> {
         let p = path.to_string_lossy();
+        // The newest: an older version could leave one behind under another spelling.
         self.rules
             .iter()
+            .rev()
             .find(|r| r.kind == "pin" && (r.pattern == p || (cfg!(windows) && r.pattern.eq_ignore_ascii_case(&p))))
     }
 
@@ -252,7 +256,9 @@ impl Allow {
         // (Linux has none, and many extractors don't copy Windows' or macOS's).
         let committed = ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false);
         let unpacked_maybe = ctx.downloaded_from.is_some() || ctx.location_hint.is_some();
-        if let Some(remote) = ctx.git_remote.as_ref().filter(|_| committed && !unpacked_maybe) {
+        // None of that is proof, so the user must also have trusted this very clone.
+        let vouched = committed && !unpacked_maybe && ctx.repo_trusted;
+        if let Some(remote) = ctx.git_remote.as_ref().filter(|_| vouched) {
             for r in self.rules.iter().filter(|r| r.kind == "remote") {
                 if score::remote_matches(remote, &r.pattern) {
                     return Some(format!("allowed by remote rule #{}", r.id));
@@ -286,13 +292,12 @@ fn ruleset(cfg: &Config, ml: &MlEngine) -> String {
     hex::encode(Sha256::digest(parts.join("\n")))[..16].to_string()
 }
 
+/// Hides secrets in what reports quote: they end up in CI logs, SARIF uploads and the store.
+static REDACTOR: std::sync::LazyLock<crate::redact::Redactor> = std::sync::LazyLock::new(Default::default);
+
 fn quoted_ml_if(quotable: bool, mut ml: Option<MlAssessment>) -> Option<MlAssessment> {
-    if !quotable {
-        if let Some(m) = &mut ml {
-            for row in &mut m.line_heat {
-                row.text.clear();
-            }
-        }
+    for row in ml.iter_mut().flat_map(|m| &mut m.line_heat) {
+        row.text = if quotable { REDACTOR.mask(&row.text) } else { String::new() };
     }
     ml
 }
@@ -309,6 +314,16 @@ fn quoted_if(quotable: bool, mut findings: Vec<Finding>) -> Vec<Finding> {
                 f.title
             );
         }
+        return findings;
+    }
+    for f in &mut findings {
+        let shown = REDACTOR.mask(&f.excerpt);
+        if shown != f.excerpt {
+            // Baselines go by the text as it is in the file.
+            f.evidence = format!("={}", crate::baseline::finding_hash(f));
+            f.excerpt = shown;
+        }
+        f.reason = REDACTOR.mask(&f.reason);
     }
     findings
 }
@@ -407,6 +422,7 @@ pub struct Engine<'a> {
     /// Verdicts made by another one are redone, without treating the file as changed.
     ruleset: String,
     /// Treat every repository as trusted (`scan --trust-repos`).
+    monitor: bool,
     trust_all: bool,
     /// Write verdicts, references and the audit log to the store.
     record: bool,
@@ -432,6 +448,7 @@ impl<'a> Engine<'a> {
             repo_baselines: None,
             ruleset,
             trust_all: false,
+            monitor: false,
             record: true,
             outputs: true,
             progress: None,
@@ -466,6 +483,12 @@ impl<'a> Engine<'a> {
     /// Treat every repository as trusted: CI runs on your own code, where the store is empty.
     pub fn with_trusted_repos(mut self) -> Self {
         self.trust_all = true;
+        self
+    }
+
+    /// This run belongs to a monitor (`watch`, `daemon`, the desktop app), which notifies unless told not to.
+    pub fn for_monitor(mut self) -> Self {
+        self.monitor = true;
         self
     }
 
@@ -521,6 +544,7 @@ impl<'a> Engine<'a> {
             .map(|(root, b)| b.accept(root, path, &mut stat.findings))
             .sum();
         if removed > 0 {
+            self.analyzer.drop_accepted_chains(&mut stat.findings);
             stat.score = crate::analyzer::score_for(path, &stat.findings);
             if let Some(ml) = ml {
                 self.ml.refuse(path, ml, stat);
@@ -529,14 +553,21 @@ impl<'a> Engine<'a> {
         removed
     }
 
+    /// The hash a pin on the file at `path` compares, worked out from what is on disk now: the
+    /// file with what it imports or runs. None when it isn't rated as an agent file.
+    pub fn effective_hash(&self, path: &Path) -> Result<Option<String>> {
+        let ReadOutcome::Read(fd) = read_for_analysis(path, &self.cfg.scan)? else {
+            return Ok(None);
+        };
+        Ok(self.evaluate_read(fd)?.map(|r| r.effective().to_string()))
+    }
+
     /// Is the file as it was when another scanner rated it? Its own content and every file
     /// that scanner read with it are hashed again; files only the new one reads don't count.
     fn untouched(&self, row: &store::FileRow, fd: &FileData) -> Result<bool> {
         let mut known = self.store.references(&fd.path)?;
         for t in &mut known {
-            t.sha256 = (!scanner::links_to_network(&t.path))
-                .then(|| scanner::sha256_file(&t.path, &self.cfg.scan).ok())
-                .flatten();
+            t.sha256 = (!scanner::links_to_network(&t.path)).then(|| t.rehash(&self.cfg.scan)).flatten();
         }
         Ok(effective_of(fd, &known) == row.effective_sha256)
     }
@@ -1095,6 +1126,7 @@ impl<'a> Engine<'a> {
         let t = &self.cfg.policy.thresholds;
         let ts = store::now();
         let mut webhook = Vec::new();
+        let mut notices = policy::Notices::new(self.cfg, self.monitor);
         for (a, p) in analyzed.into_iter().zip(pre) {
             let content = a.stat.score;
             let final_score = self.rules.combine(content, p.prov.score, p.shadow.score);
@@ -1142,7 +1174,7 @@ impl<'a> Engine<'a> {
             };
             if self.opts.apply_actions {
                 // Notifications and hooks fire once per new/changed content; quarantine applies whenever due.
-                report.actions = policy::apply(&mut report, self.cfg, self.store, fresh);
+                report.actions = policy::apply(&mut report, self.cfg, self.store, fresh, &mut notices);
             }
             if self.record {
                 self.store.record_rating(&report, &a.fd.file_id, a.fd.mtime, p.untouched)?;
@@ -1169,13 +1201,14 @@ impl<'a> Engine<'a> {
                 "DoubleAgent was updated: {} file(s) that haven't changed now rate higher and need your review. Nothing was moved.",
                 out.review
             );
-            if self.opts.apply_actions && self.cfg.policy.notify_at.is_some() {
+            if self.opts.apply_actions && notices.on() {
                 if let Err(e) = policy::notify(&msg) {
                     out.notes.push(format!("notify failed: {e}"));
                 }
             }
             out.notes.push(msg);
         }
+        notices.finish();
 
         if let Some(j) = self.cfg.output.jsonl_path.as_ref().filter(|_| self.outputs) {
             if !out.reports.is_empty() {
@@ -1413,12 +1446,14 @@ mod tests {
                 git_remote: Some("github.com/acme/app".into()),
                 git_tracked: Some(true),
                 git_dirty: Some(false),
+                repo_trusted: true,
                 ..Context::default()
             };
             edit(&mut ctx);
             allow.allowed_by(Path::new("/w/app/AGENTS.md"), &ctx).is_some()
         };
         assert!(covered(&|_| {}), "committed and unchanged in a clone of a trusted remote");
+        assert!(!covered(&|c| c.repo_trusted = false), "any folder can claim this remote");
         assert!(!covered(&|c| c.git_tracked = Some(false)), "untracked");
         assert!(!covered(&|c| c.git_dirty = Some(true)), "edited since the commit");
         assert!(!covered(&|c| c.git_tracked = None), "no git answer");

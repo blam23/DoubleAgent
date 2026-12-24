@@ -53,6 +53,8 @@ impl Draft {
     /// show (custom scoring rules, hook command, ...) are carried through untouched.
     pub fn to_config(&self) -> Config {
         let mut cfg = self.cfg.clone();
+        // A copy the readers use (see `ScanConfig::use_git`).
+        cfg.scan.use_git = cfg.provenance.use_git;
         cfg.scan.roots = split(&self.roots).into_iter().map(PathBuf::from).collect();
         cfg.scan.exclude_dirs = split(&self.exclude_dirs);
         cfg.analyzer.trusted_domains = split(&self.trusted_domains);
@@ -78,9 +80,11 @@ mod tests {
         );
         draft.roots = " C:\\code \n\n D:\\work ".into();
         draft.webhook_url = "  ".into();
+        draft.cfg.provenance.use_git = false;
         let cfg = draft.to_config();
         assert_eq!(cfg.scan.roots, [PathBuf::from("C:\\code"), PathBuf::from("D:\\work")]);
         assert_eq!(cfg.output.webhook_url, None);
+        assert!(!cfg.scan.use_git, "reads follow the setting too");
         assert!(cfg.validate().is_ok());
     }
 }

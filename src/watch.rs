@@ -122,9 +122,9 @@ impl Batcher {
             }
             let set = if matcher.is_candidate(p) {
                 &mut self.batch.files
-            } else if appeared && p.is_dir() {
+            } else if appeared && !scanner::links_to_network(p) && p.is_dir() {
                 &mut self.batch.dirs
-            } else if vanished && !p.exists() {
+            } else if vanished && !scanner::here(p) {
                 &mut self.batch.gone
             } else {
                 // A non-agent file changing, or a directory's own "modified" event:
@@ -205,7 +205,9 @@ fn run_inner(
     }
     if native.is_none() {
         mode = "polling";
-        let pcfg = notify::Config::default().with_poll_interval(Duration::from_secs(cfg.watch.poll_interval_secs.max(2)));
+        let pcfg = notify::Config::default()
+            .with_poll_interval(Duration::from_secs(cfg.watch.poll_interval_secs.max(2)))
+            .with_follow_symlinks(cfg.scan.follow_symlinks);
         let mut w = notify::PollWatcher::new(tx.clone(), pcfg)?;
         for r in roots {
             w.watch(r, RecursiveMode::Recursive)?;
@@ -371,7 +373,8 @@ impl Live<'_> {
 fn apply(engine: &Engine, batch: Batch, on_outcome: &mut impl FnMut(&Outcome, &str), quietly: bool) -> Result<()> {
     let mut candidates = HashSet::new();
     for p in batch.files {
-        if p.exists() {
+        // Links are read (or skipped) like in a scan, not followed here.
+        if scanner::here(&p) {
             candidates.insert(p);
         } else if engine.store.get_file(&p)?.is_some() {
             removed(engine, &p.to_string_lossy())?;
@@ -380,7 +383,7 @@ fn apply(engine: &Engine, batch: Batch, on_outcome: &mut impl FnMut(&Outcome, &s
     if !batch.gone.is_empty() {
         let gone: Vec<PathBuf> = batch.gone.into_iter().collect();
         for p in engine.store.present_files_under(&gone)? {
-            if !Path::new(&p).exists() {
+            if !scanner::here(Path::new(&p)) {
                 removed(engine, &p)?;
             }
         }

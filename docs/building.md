@@ -4,7 +4,7 @@ DoubleAgent is written in Rust and builds three separate executables from one sh
 
 - `doubleagent` — CLI, live watcher, headless daemon, and terminal UI
 - `doubleagent-lsp` — stdio Language Server Protocol server (also bundled in the VS Code extension)
-- `doubleagent-gui` — native desktop monitor with system tray icon (experimental, Windows-only for now)
+- `doubleagent-gui` — native desktop monitor with system tray icon (experimental)
 
 The CLI and desktop app share one SQLite state database.
 

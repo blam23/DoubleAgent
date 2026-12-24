@@ -1,0 +1,10 @@
+# What train.py, train_onnx.py, train_tier2_grad.py and scripts/export-grad-onnx.py import, at
+# the versions they are run with. PyTorch here is the CPU build; for CUDA, install the same
+# version from https://download.pytorch.org/whl/ first.
+numpy==2.5.5
+onnx==1.23.2
+onnxruntime==1.32.0
+onnxscript==0.7.2
+peft==0.22.0
+torch==2.14.1
+transformers==5.27.1

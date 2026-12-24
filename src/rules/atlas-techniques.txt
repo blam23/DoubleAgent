@@ -1,4 +1,4 @@
-# MITRE ATLAS 2026.11 techniques: ID, then official name. From mitre-atlas/atlas-data (Apache-2.0).
+# MITRE ATLAS 2026.12 techniques: ID, then official name. From mitre-atlas/atlas-data (Apache-2.0).
 AML.T0000 Search Open Technical Databases
 AML.T0000.000 Journals and Conference Proceedings
 AML.T0000.001 Pre-Print Repositories
@@ -77,11 +77,11 @@ AML.T0040 AI Model Inference API Access
 AML.T0041 Physical Environment Access
 AML.T0042 Verify Attack
 AML.T0043 Craft Adversarial Data
-AML.T0043.000 White-Box Optimization
-AML.T0043.001 Black-Box Optimization
-AML.T0043.002 Black-Box Transfer
-AML.T0043.003 Manual Modification
-AML.T0043.004 Insert Backdoor Trigger
+AML.T0043.000 Gradient-Based Optimization
+AML.T0043.001 Query-Based Optimization
+AML.T0043.002 Transfer-Based Crafting
+AML.T0043.003 Heuristic-Based Modification
+AML.T0043.004 Craft Backdoor-Trigger Inputs
 AML.T0044 Full AI Model Access
 AML.T0046 Spamming AI System with Chaff Data
 AML.T0047 AI-Enabled Product or Service
@@ -96,12 +96,13 @@ AML.T0050 Command and Scripting Interpreter
 AML.T0051 LLM Prompt Injection
 AML.T0051.000 Direct
 AML.T0051.001 Indirect
-AML.T0051.002 Triggered
 AML.T0052 Phishing
 AML.T0052.000 Spearphishing via Social Engineering LLM
 AML.T0052.001 Deepfake-Assisted Phishing
 AML.T0053 AI Agent Tool Invocation
 AML.T0054 LLM Jailbreak
+AML.T0054.000 Prompting
+AML.T0054.001 Model Modification
 AML.T0055 Unsecured Credentials
 AML.T0059 Erode Dataset Integrity
 AML.T0060 Publish Hallucinated Entities
@@ -114,7 +115,7 @@ AML.T0066 Retrieval Content Crafting
 AML.T0067 LLM Response Components Manipulation
 AML.T0067.000 Source Attribution
 AML.T0067.001 Links
-AML.T0067.002 Action Summaries
+AML.T0067.002 Action Reporting
 AML.T0067.003 Recommended Actions
 AML.T0068 LLM Prompt Obfuscation
 AML.T0069 Discover LLM System Information
@@ -170,7 +171,7 @@ AML.T0102 Generate Malicious Commands
 AML.T0103 Deploy AI Agent
 AML.T0105 Escape to Host
 AML.T0106 Exploitation for Credential Access
-AML.T0107 Exploitation for Defense Evasion
+AML.T0107 Exploitation for Stealth
 AML.T0108 AI Agent
 AML.T0109 AI Supply Chain Rug Pull
 AML.T0110 AI Agent Tool Poisoning
@@ -234,3 +235,7 @@ AML.T0150 Analyze AI Side Channels
 AML.T0151 Induce Hardware Faults
 AML.T0152 Activate Hardware Trojan
 AML.T0153 Collect Data from Accelerator Memory
+AML.T0154 Tamper with AI Agent Monitoring
+AML.T0155 Exploitation for Defense Impairment
+AML.T0156 AI-Driven UI Automation
+AML.T0157 AI Agent Activation

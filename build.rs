@@ -8,6 +8,7 @@ const ANALYZER: &[&str] = &[
     "src/analyzer",
     "src/rules",
     "src/imports.rs",
+    "src/imports",
     "src/text.rs",
     "src/score.rs",
     "src/expr.rs",

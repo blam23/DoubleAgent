@@ -33,15 +33,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The desktop app ships on Windows only for now; the CLI and language server everywhere.
-          - { os: windows-latest, target: win32-x64, ext: .exe, gui: true, macos_target: "" }
+          - { os: windows-latest, target: win32-x64, ext: .exe, macos_target: "" }
           # Pinned, not ubuntu-latest: the image sets the glibc floor. ONNX Runtime's prebuilt
           # library needs glibc 2.38, and 24.04 has 2.39.
-          - { os: ubuntu-24.04, target: linux-x64, ext: "", gui: false, macos_target: "" }
+          - { os: ubuntu-24.04, target: linux-x64, ext: "", macos_target: "" }
           # ONNX Runtime's prebuilt macOS library is built for macOS 13.4, so the binaries are too
           # (MACOSX_DEPLOYMENT_TARGET). Pinned like Linux; macos-latest runners were often not
           # acquired at all ("capacity constraints").
-          - { os: macos-15, target: darwin-arm64, ext: "", gui: false, macos_target: "13.4" }
+          - { os: macos-15, target: darwin-arm64, ext: "", macos_target: "13.4" }
           # No Intel macOS: ort has no prebuilt ONNX Runtime for it (docs/ci-release-unification.md).
     runs-on: ${{ matrix.os }}
     outputs:
@@ -96,6 +95,7 @@ jobs:
         components: clippy, rustfmt
     - name: Install Linux system dependencies
       # Every dependency is compiled for each binary, so the GUI's libraries are needed to build.
+      # The last line is what the launch check below runs the desktop app with.
       # A stalled mirror used to hold this step for 10-18 minutes: give up on a slow connection
       # and retry instead. Skip recommended packages and the man-db rebuild.
       if: runner.os == 'Linux'
@@ -105,9 +105,9 @@ jobs:
         apt_opts="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
         sudo apt-get $apt_opts update
         sudo apt-get $apt_opts install -y --no-install-recommends \
-          libglib2.0-dev libwayland-dev wayland-protocols pkg-config build-essential libatk1.0-dev \
-          libpango1.0-dev libcairo2-dev libx11-dev libxrandr-dev libgdk-pixbuf-2.0-dev libgtk-3-dev \
-          libfontconfig1-dev libxdo-dev
+          pkg-config build-essential libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
+          libfontconfig1-dev \
+          xvfb xauth dbus-daemon libegl1 libgl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6
     - name: Cache Cargo registry and target
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
@@ -155,9 +155,7 @@ jobs:
     - name: Release build
       shell: bash
       run: |
-        bins="--bin doubleagent --bin doubleagent-lsp"
-        if [ "${{ matrix.gui }}" = "true" ]; then bins="$bins --bin doubleagent-gui"; fi
-        cargo build --release --locked $bins
+        cargo build --release --locked
     - name: The CLI and language server must not need desktop libraries
       if: runner.os == 'Linux'
       run: |
@@ -170,7 +168,7 @@ jobs:
     - name: glibc floor
       if: runner.os == 'Linux'
       run: |
-        need=$(objdump -T target/release/doubleagent target/release/doubleagent-lsp | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
+        need=$(objdump -T target/release/doubleagent target/release/doubleagent-lsp target/release/doubleagent-gui | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
         echo "The binaries need glibc $need; the floor is $GLIBC_FLOOR."
         if [ "$(printf '%s\n%s\n' "$need" "$GLIBC_FLOOR" | sort -V | tail -n 1)" != "$GLIBC_FLOOR" ]; then
           echo "::error::The Linux binaries need glibc $need, above the documented floor $GLIBC_FLOOR. Raise GLIBC_FLOOR in build.yml (and the docs) only if that is intended."
@@ -182,12 +180,38 @@ jobs:
         target/release/doubleagent${{ matrix.ext }} --version
         target/release/doubleagent${{ matrix.ext }} scan . --config examples/config.toml --db "$RUNNER_TEMP/smoke.db" --min-severity critical > /dev/null
 
+    # The GUI tests open no window, so start the release build for real. Not on Windows: its
+    # runners have no OpenGL driver that can draw the app.
+    - name: The desktop app starts
+      if: runner.os != 'Windows'
+      timeout-minutes: 5
+      shell: bash
+      run: |
+        dir="$RUNNER_TEMP/gui"
+        mkdir -p "$dir/root"
+        echo '# App' > "$dir/root/AGENTS.md"
+        printf '[policy]\nnotify = false\n' > "$dir/config.toml"
+        app=(target/release/doubleagent-gui --config "$dir/config.toml" --db "$dir/state.db" --self-test "$dir/window.png" "$dir/root")
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" "${app[@]}"
+        else
+          "${app[@]}"
+        fi
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: ${{ !cancelled() && runner.os != 'Windows' }}
+      with:
+        # Not `release-*`: those are published.
+        name: window-${{ matrix.target }}
+        path: ${{ runner.temp }}/gui/window.png
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ignore
+
     - name: Package the CLI archive
       shell: bash
       run: |
         mkdir -p "dist/$NAME/models"
-        cp target/release/doubleagent${{ matrix.ext }} target/release/doubleagent-lsp${{ matrix.ext }} "dist/$NAME/"
-        if [ "${{ matrix.gui }}" = "true" ]; then cp target/release/doubleagent-gui.exe "dist/$NAME/"; fi
+        cp target/release/doubleagent${{ matrix.ext }} target/release/doubleagent-lsp${{ matrix.ext }} \
+          target/release/doubleagent-gui${{ matrix.ext }} "dist/$NAME/"
         cp target/release/*onnxruntime* "dist/$NAME/" 2>/dev/null || true
         # Verified against the pinned hash whether it came from the cache or the network.
         # Hugging Face can be briefly unavailable: retry before failing.

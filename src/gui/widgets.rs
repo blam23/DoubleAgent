@@ -78,6 +78,7 @@ fn button_impl(ui: &mut Ui, icon: Option<Icon>, text: &str, accent: bool, enable
     );
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
     if ui.is_rect_visible(rect) {
         let pressed = response.is_pointer_button_down_on();
         let hovered = response.hovered() && enabled;
@@ -136,8 +137,9 @@ pub fn accent_button(ui: &mut Ui, enabled: bool, icon: Option<Icon>, text: &str)
     button_impl(ui, icon, text, true, enabled)
 }
 
-/// Fluent ToggleSwitch: 40×20 track, with "On"/"Off" beside it like WinUI.
-pub fn toggle(ui: &mut Ui, enabled: bool, on: &mut bool) -> Response {
+/// Fluent ToggleSwitch: 40×20 track, with "On"/"Off" beside it like WinUI. `name` is what a
+/// screen reader calls it.
+pub fn toggle(ui: &mut Ui, name: &str, enabled: bool, on: &mut bool) -> Response {
     let p = palette(ui);
     let label_width = 28.0;
     let (rect, mut response) = ui.allocate_exact_size(
@@ -148,7 +150,7 @@ pub fn toggle(ui: &mut Ui, enabled: bool, on: &mut bool) -> Response {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, if *on { "On" } else { "Off" }));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, name));
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool_responsive(response.id, *on);
         let track = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.center().y - 10.0), egui::vec2(40.0, 20.0));
@@ -195,10 +197,13 @@ pub fn toggle(ui: &mut Ui, enabled: bool, on: &mut bool) -> Response {
     }
 }
 
-/// A NavigationView item: icon, label, optional count badge and the accent selection pill.
-pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool, badge: Option<(usize, Color32)>) -> Response {
+/// A NavigationView item: icon, label (hidden when `compact`), optional count badge and the
+/// accent selection pill.
+pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, compact: bool, selected: bool, badge: Option<(usize, Color32)>) -> Response {
     let p = palette(ui);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    let label = if compact { "" } else { label };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let fill = if response.is_pointer_button_down_on() {
@@ -256,7 +261,8 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), FontId::new(12.0, FontFamily::Name(SEMIBOLD.into())), color);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
     if ui.is_rect_visible(rect) {
         ui.painter()
             .rect_filled(rect, 4, color.gamma_multiply(if p.dark { 0.18 } else { 0.12 }));
@@ -345,6 +351,9 @@ pub enum Note {
     Error,
 }
 
+/// The close button's icon where there is no Fluent icon font.
+pub const CLOSE_GLYPH: &str = "✖";
+
 /// Fluent InfoBar: a tinted strip with a status icon and message.
 pub fn info_bar(ui: &mut Ui, severity: Note, message: &str) -> bool {
     let p = palette(ui);
@@ -359,22 +368,38 @@ pub fn info_bar(ui: &mut Ui, severity: Note, message: &str) -> bool {
         .corner_radius(4)
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(icon_text(ui, icon, 16.0).color(color));
-                ui.add_space(4.0);
-                let width = ui.available_width() - 40.0;
-                ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-                    ui.add(egui::Label::new(RichText::new(message).color(p.text)).wrap());
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let glyph = if fluent_icons(ui) { "\u{E711}" } else { "✕" };
-                    let close_button = egui::Button::new(RichText::new(glyph).font(FontId::new(12.0, FontFamily::Name(ICONS.into()))))
-                        .frame(false)
-                        .min_size(Vec2::splat(28.0));
-                    close = ui.add(close_button).on_hover_text("Dismiss").clicked();
-                });
-            });
+            // The text is laid out first, as the row is as high as it needs: egui can't centre
+            // text that wraps in a row whose height isn't known yet.
+            const ICON: f32 = 28.0;
+            const CLOSE: f32 = 32.0;
+            let width = ui.available_width();
+            let font = FontId::proportional(14.0);
+            let galley = ui
+                .painter()
+                .layout(message.to_owned(), font.clone(), p.text, width - ICON - CLOSE - 8.0);
+            let (row, _) = ui.allocate_exact_size(egui::vec2(width, galley.size().y.max(CLOSE)), Sense::hover());
+            let glyph = icon.glyph(fluent_icons(ui));
+            let icon_font = FontId::new(16.0, FontFamily::Name(ICONS.into()));
+            ui.painter()
+                .text(egui::pos2(row.left(), row.center().y), Align2::LEFT_CENTER, glyph, icon_font, color);
+            // One line is centred on its capitals, like a button's; more lines as a block.
+            let top = if galley.rows.len() == 1 {
+                text_top(ui.painter(), font, row.center().y)
+            } else {
+                row.center().y - galley.size().y / 2.0
+            };
+            let text = egui::Rect::from_min_size(egui::pos2(row.left() + ICON, top), galley.size());
+            ui.allocate_rect(text, Sense::hover())
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, message));
+            ui.painter().galley(text.min, galley, p.text);
+            let glyph = if fluent_icons(ui) { "\u{E711}" } else { CLOSE_GLYPH };
+            let close_button = egui::Button::new(RichText::new(glyph).font(FontId::new(12.0, FontFamily::Name(ICONS.into())))).frame(false);
+            let at = egui::Rect::from_center_size(egui::pos2(row.right() - CLOSE / 2.0, row.center().y), Vec2::splat(CLOSE));
+            close = ui
+                .put(at, close_button)
+                .accessible_name("Dismiss")
+                .on_hover_text("Dismiss")
+                .clicked();
         });
     close
 }

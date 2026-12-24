@@ -3,7 +3,7 @@
 Hugging Face model and export a single-forward-pass ONNX graph for DoubleAgent Tier 2.
 
 Requirements:
-    pip install torch transformers peft onnx onnxruntime
+    pip install -r ml-training/requirements.txt
 
 Examples:
     # From a `grad` PEFT adapter directory:

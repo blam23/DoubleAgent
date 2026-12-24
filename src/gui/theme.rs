@@ -465,7 +465,8 @@ fn install_fonts(ctx: &egui::Context) -> bool {
     has_icons
 }
 
-/// Icons as (Segoe Fluent Icons code point, fallback for systems without it).
+/// Icons as (Segoe Fluent Icons code point, fallback for systems without it). The fallbacks are
+/// in the fonts bundled outside Windows, as system fonts differ in what they have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Shield,
@@ -493,6 +494,32 @@ pub enum Icon {
 }
 
 impl Icon {
+    #[cfg(test)]
+    const ALL: [Icon; 22] = [
+        Icon::Shield,
+        Icon::Package,
+        Icon::Settings,
+        Icon::Refresh,
+        Icon::Pause,
+        Icon::Play,
+        Icon::Power,
+        Icon::Folder,
+        Icon::OpenFolder,
+        Icon::Document,
+        Icon::Warning,
+        Icon::Error,
+        Icon::Info,
+        Icon::Success,
+        Icon::Save,
+        Icon::Undo,
+        Icon::Download,
+        Icon::Upload,
+        Icon::Reset,
+        Icon::Ringer,
+        Icon::Lock,
+        Icon::Unlock,
+    ];
+
     pub fn glyph(self, fluent: bool) -> &'static str {
         let (segoe, fallback) = match self {
             Icon::Shield => ("\u{EA18}", "🛡"),
@@ -501,7 +528,7 @@ impl Icon {
             Icon::Refresh => ("\u{E72C}", "🔄"),
             Icon::Pause => ("\u{E769}", "⏸"),
             Icon::Play => ("\u{E768}", "▶"),
-            Icon::Power => ("\u{E7E8}", "⏻"),
+            Icon::Power => ("\u{E7E8}", "✖"),
             Icon::Folder => ("\u{E8B7}", "🗀"),
             Icon::OpenFolder => ("\u{ED25}", "🗁"),
             Icon::Document => ("\u{E8A5}", "🗋"),
@@ -546,3 +573,23 @@ pub fn apply_backdrop<W: raw_window_handle::HasWindowHandle>(window: &W, dark: b
 
 /// The OS can draw a backdrop material behind a transparent window here.
 pub const BACKDROP_PLATFORM: bool = cfg!(any(windows, target_os = "macos"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_fonts_have_every_fallback_icon() {
+        // Without eframe there are no system fonts to fall back on.
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        let font = egui::FontId::proportional(16.0);
+        let missing: Vec<_> = Icon::ALL
+            .iter()
+            .map(|icon| (*icon, icon.glyph(false)))
+            .chain([(Icon::Error, super::super::widgets::CLOSE_GLYPH)])
+            .filter(|(_, glyph)| !ctx.fonts_mut(|f| f.has_glyphs(&font, glyph)))
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+}
