@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 
 /// Tasks one task may pull in through its prerequisites.
 const MAX_STEPS: usize = 1000;
+/// Pattern rules kept per file.
+const MAX_PATTERNS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Runner {
@@ -21,6 +23,19 @@ impl Runner {
             Runner::Make => "make",
             Runner::Just => "just",
             Runner::Npm => "npm",
+        }
+    }
+
+    /// The runner whose file `path` is, by its name.
+    pub(crate) fn of(path: &std::path::Path) -> Option<Runner> {
+        let name = path.file_name()?.to_string_lossy().to_lowercase();
+        match name.as_str() {
+            "makefile" | "gnumakefile" => Some(Runner::Make),
+            "justfile" | ".justfile" => Some(Runner::Just),
+            "package.json" => Some(Runner::Npm),
+            n if n.ends_with(".mk") => Some(Runner::Make),
+            n if n.ends_with(".just") => Some(Runner::Just),
+            _ => None,
         }
     }
 
@@ -64,7 +79,7 @@ pub(crate) fn in_line(line: &str) -> Vec<(bool, String)> {
     // Other options whose value would pass for a task.
     static VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s-(?:[IoW]\s+\S+|[jl]\s+[0-9.]+)").unwrap());
     static MAKE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\S+(?:\s+(?:--?[A-Za-z]\S*|\w+=\S*))*((?:\s+[A-Za-z0-9_][\w./-]*){1,4})").unwrap());
+        LazyLock::new(|| Regex::new(r"^\S+(?:\s+(?:--?[A-Za-z]\S*|\w+=\S*))*((?:\s+[A-Za-z0-9_][\w./-]*)+)").unwrap());
     static NPM: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^(?:(?:npm|pnpm|yarn|bun)\s+(?:-\S+\s+)*(?:run|run-script)\s+(?:-\S+\s+)*([\w:.@/-]+)|(?:npm|pnpm|yarn)\s+(?:-\S+\s+)*(test|start|stop|restart)\b|(?:pnpm|yarn|bun)\s+(?:-\S+\s+)*([a-z][\w:.-]*))",
@@ -72,9 +87,13 @@ pub(crate) fn in_line(line: &str) -> Vec<(bool, String)> {
         .unwrap()
     });
     let mut out = Vec::new();
-    for c in HEAD.captures_iter(line) {
-        let Some(head) = c.get(1) else { continue };
-        let rest = &line[head.start()..];
+    let heads: Vec<regex::Match> = HEAD.captures_iter(line).filter_map(|c| c.get(1)).collect();
+    for (i, head) in heads.iter().enumerate() {
+        // Up to and with the next one ("npm run make"), so a line of many is read once.
+        let stop = heads.get(i + 1).map_or(line.len(), |n| n.end());
+        let rest = &line[head.start()..stop];
+        // Bounded both ways: a line can be megabytes of "make make make".
+        let rest = &rest[..floor(rest, MAX_COMMAND)];
         let end = rest.find([';', '&', '|', '`']).unwrap_or(rest.len());
         let (whole, before) = (&rest[..end], &line[..head.start()]);
         let npm = !matches!(head.as_str(), "make" | "gmake" | "just");
@@ -131,7 +150,23 @@ fn like_command(before: &str) -> bool {
     static START: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)(?:^\s*(?:[-*+]\s+|\d+[.)]\s+)?\$?|[`'"(;&|@]|\b(?:run|execute|invoke|using|via|then))\s*$"#).unwrap()
     });
-    START.is_match(before)
+    // Only what is just before counts; `.` keeps `^` from matching where the text was cut.
+    match before.len() {
+        0..=64 => START.is_match(before),
+        n => START.is_match(&format!(".{}", &before[floor(before, n - 64)..])),
+    }
+}
+
+/// Longest command looked at for its tasks.
+const MAX_COMMAND: usize = 1024;
+
+/// `at`, or the end of `s`, moved back to the start of a character.
+fn floor(s: &str, at: usize) -> usize {
+    let mut at = at.min(s.len());
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 /// The tasks a Makefile, justfile or package.json defines, read once however many are looked up.
@@ -150,6 +185,8 @@ pub(crate) struct Tasks {
     always: Option<usize>,
     /// Files a Makefile includes, as written.
     pub(crate) includes: Vec<String>,
+    /// More patterns or prerequisites than are followed.
+    cut: std::cell::Cell<bool>,
 }
 
 /// Lines with a trailing `\\` joined to the next as make does it: in a recipe the shell sees one
@@ -240,8 +277,22 @@ impl Vars {
     fn get(&self, name: &str, pick: usize) -> Option<&str> {
         let own = self.values.get(name).and_then(|v| v.get(pick.min(v.len().saturating_sub(1))));
         own.map(String::as_str).or(match name {
+            // Set by make itself; ordinary C Makefiles rely on them.
             "MAKE" => Some("make"),
             "RM" => Some("rm -f"),
+            "CC" => Some("cc"),
+            "CXX" => Some("c++"),
+            "CPP" => Some("cc -E"),
+            "AR" => Some("ar"),
+            "AS" => Some("as"),
+            "LD" => Some("ld"),
+            "FC" | "F77" => Some("f77"),
+            "LEX" => Some("lex"),
+            "YACC" => Some("yacc"),
+            "MAKEINFO" => Some("makeinfo"),
+            "TEX" => Some("tex"),
+            "INSTALL" => Some("install"),
+            n if n.starts_with("COMPILE.") || n.starts_with("LINK.") => Some("cc"),
             "SHELL" => Some("/bin/sh"),
             "CURDIR" => Some("."),
             _ => None,
@@ -251,15 +302,16 @@ impl Vars {
     /// `line` with every combination worth trying of the variables in it, as make expands them.
     fn expand_all(&self, line: &str, work: &mut Work) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        // Without variables there is nothing to fill in, and nothing to run out of.
+        if !line.contains('$') {
+            return vec![line.to_string()];
+        }
         for pick in 0..MAX_VALUES {
             let text = work.spend(line, |left| self.expand(line, pick, 0, left));
             if out.contains(&text) {
                 break;
             }
             out.push(text);
-            if !line.contains('$') {
-                break;
-            }
         }
         out
     }
@@ -286,7 +338,14 @@ impl Vars {
                 out.push('$');
                 return out;
             };
-            let Some((inner, len)) = group(tail) else {
+            let found = group(tail);
+            if matches!(open, '(' | '{') {
+                *left = left.saturating_sub(found.map_or(tail.len(), |(_, len)| len));
+                if *left == 0 {
+                    return out;
+                }
+            }
+            let Some((inner, len)) = found else {
                 // `$$` is the shell's `$`; `$X` a one-letter variable; `$@` and the like stay.
                 let one = self.get(&open.to_string(), pick).filter(|_| open.is_ascii_alphabetic());
                 match (open, one) {
@@ -319,12 +378,42 @@ impl Vars {
                     let args: Vec<&str> = args.split(',').collect();
                     let mut body = self.get(args[0].trim(), pick).unwrap_or("").to_string();
                     for (i, a) in args.iter().enumerate().skip(1).take(9) {
-                        body = body.replace(&format!("$({i})"), a).replace(&format!("${{{i}}}"), a);
-                        if body.len() > MAX_EXPANDED {
-                            return out;
+                        for place in [format!("$({i})"), format!("${{{i}}}")] {
+                            // Counted first: the result can be the product of the two sizes.
+                            let size = body.len() + body.matches(&place).count() * a.len();
+                            *left = left.saturating_sub(size);
+                            if *left == 0 {
+                                return out;
+                            }
+                            body = body.replace(&place, a);
                         }
                     }
                     out.push_str(&self.expand(&body, pick, depth + 1, left));
+                }
+                Some(("strip", args)) => out.push_str(self.expand(args, pick, depth + 1, left).trim()),
+                Some(("subst", args)) if args.split(',').count() >= 3 => {
+                    let args = self.expand(args, pick, depth + 1, left);
+                    let mut parts = args.splitn(3, ',');
+                    let (from, to, text) = (
+                        parts.next().unwrap_or(""),
+                        parts.next().unwrap_or(""),
+                        parts.next().unwrap_or("").trim_start(),
+                    );
+                    let size = text.len()
+                        + if from.is_empty() {
+                            0
+                        } else {
+                            text.matches(from).count() * to.len()
+                        };
+                    *left = left.saturating_sub(size);
+                    if *left == 0 {
+                        return out;
+                    }
+                    out.push_str(&if from.is_empty() {
+                        text.to_string()
+                    } else {
+                        text.replace(from, to)
+                    });
                 }
                 Some((function, args)) => {
                     let args = self.expand(args, pick, depth + 1, left);
@@ -339,29 +428,64 @@ impl Vars {
         out
     }
 
-    /// What the command of `line` depends on without the file saying it.
-    fn unknown(&self, line: &str, pick: usize, depth: u32) -> Option<String> {
-        const RUNS: &[&str] = &["shell", "eval", "file", "value", "foreach", "if", "or", "and", "guile"];
-        let tail = line.trim_start().strip_prefix('$')?;
-        let (inner, _) = group(tail)?;
-        if depth > MAX_NESTING {
-            return Some(inner.to_string());
-        }
-        match inner.split_once([' ', '\t']) {
-            None => match self.get(inner.split(':').next().unwrap_or(""), pick) {
-                Some(v) => self.unknown(v, pick, depth + 1),
-                None => Some(format!("$({inner})")),
-            },
-            Some(("call", args)) => {
-                let name = args.split(',').next().unwrap_or("").trim();
-                match self.get(name, pick) {
-                    Some(v) => self.unknown(v, pick, depth + 1),
-                    None => Some(format!("$(call {name})")),
-                }
+    /// What the command of `line` (its first word) depends on without the file saying it.
+    fn unknown(&self, line: &str, pick: usize, depth: u32, left: &mut usize) -> Option<String> {
+        const KNOWN: &[&str] = &["strip", "subst"];
+        let mut rest = line.trim_start();
+        loop {
+            *left = left.saturating_sub(STEP_COST);
+            // A plain part of the word, up to its end or the next variable.
+            let at = rest.find(|c: char| c == '$' || c.is_whitespace())?;
+            let tail = rest[at..].strip_prefix('$')?;
+            if tail.starts_with('$') {
+                // `$$(...)` is the shell's own business.
+                return None;
             }
-            Some((function, _)) => RUNS.contains(&function).then(|| format!("$({function} ...)")),
+            let found = group(tail);
+            *left = left.saturating_sub(found.map_or(tail.len(), |(_, len)| len));
+            if *left == 0 || depth > MAX_NESTING {
+                return Some("variables too large to fill in".to_string());
+            }
+            let (inner, len) = found?;
+            let inside = match inner.split_once([' ', '\t']) {
+                None => match self.get(inner.split(':').next().unwrap_or(""), pick) {
+                    Some(v) => self.unknown(v, pick, depth + 1, left),
+                    None => Some(format!("$({})", &inner[..floor(inner, 80)])),
+                },
+                Some(("call", args)) => {
+                    let name = args.split(',').next().unwrap_or("").trim();
+                    match self.get(name, pick) {
+                        Some(v) => self.unknown(v, pick, depth + 1, left),
+                        None => Some(format!("$(call {})", &name[..floor(name, 80)])),
+                    }
+                }
+                Some((function, _)) => (!KNOWN.contains(&function)).then(|| format!("$({} ...)", &function[..floor(function, 80)])),
+            };
+            if inside.is_some() {
+                return inside;
+            }
+            rest = &tail[len..];
         }
     }
+}
+
+/// Where commands start in a recipe line: at its beginning, after `;`, `&&` or `|`, and in what
+/// `sh -c`, `env`, `eval` and the like run. Only those that have a variable in their first word.
+fn command_starts(line: &str) -> Vec<&str> {
+    static START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"[;&|]\s*|\b(?:sh|bash|zsh|dash|ksh)\s+(?:-\w+\s+)*-\w*c\s+|\b(?:env|eval|exec|sudo|time|nohup|command|xargs)\s+(?:-\S+\s+|\w+=\S+\s+)*"#,
+        )
+        .unwrap()
+    });
+    if !line.contains('$') {
+        return vec![];
+    }
+    std::iter::once(0)
+        .chain(START.find_iter(line).map(|m| m.end()))
+        .map(|at| line[at..].trim_start_matches(['"', '\'', ' ', '@', '-', '+']))
+        .filter(|l| l.split_whitespace().next().is_some_and(|w| w.contains('$')))
+        .collect()
 }
 
 /// The inside of the `(...)` or `{...}` that starts `s`, and the length with its brackets.
@@ -443,7 +567,8 @@ impl Tasks {
         static MAKE_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_%./$-][^:=#]*?)\s*&?::?(?:([^=].*)|$)").unwrap());
         // One name, then its parameters, which may have defaults.
         static JUST_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@?([A-Za-z_][\w-]*)(?:\s[^:]*)?:(?:([^=].*)|$)").unwrap());
-        static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:-?include|sinclude)\s+(.+)$").unwrap());
+        static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:-?include|sinclude)\s+(.+)$").unwrap());
+        static JUST_IMPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^import\??\s+['"]([^'"]+)['"]"#).unwrap());
         static CONDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:ifeq|ifneq|ifdef|ifndef|else|endif)\b").unwrap());
         static GOAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\.DEFAULT_GOAL\s*[:?]?=\s*(\S+)").unwrap());
         static ALIAS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^alias\s+([\w-]+)\s*:=\s*([\w-]+)").unwrap());
@@ -464,6 +589,8 @@ impl Tasks {
         let mut raw: Vec<(String, String, Vec<String>)> = Vec::new();
         let (mut inside, mut aliases, mut always) = (false, Vec::new(), Vec::new());
         let mut define: Option<(String, Vec<String>)> = None;
+        // What starts a recipe line; `.RECIPEPREFIX` changes it.
+        let mut prefix = '\t';
         for l in &joined(text) {
             if let Some((name, mut lines)) = define.take() {
                 if l.trim() == "endef" {
@@ -474,7 +601,7 @@ impl Tasks {
                 }
                 continue;
             }
-            let recipe = l.starts_with('\t') || (!make && l.starts_with(' '));
+            let recipe = l.starts_with(['\t', prefix]) || (!make && l.starts_with(' '));
             if make && !recipe {
                 // Both branches count: which one runs depends on the machine.
                 if CONDITION.is_match(l) {
@@ -502,29 +629,46 @@ impl Tasks {
                 if op == "!" || l.contains("$(shell") || l.contains("${shell") || l.contains("$(eval") {
                     always.push(l.clone());
                 }
+                if let Some(c) = assigned.as_ref().filter(|c| &c[1] == ".RECIPEPREFIX") {
+                    prefix = c[3].trim().chars().next().unwrap_or('\t');
+                }
                 if let Some(c) = &assigned {
                     vars.set(&c[1], op, COMMENT.replace(&c[3], "").trim());
                     inside = false;
                     continue;
                 }
             } else if !make {
+                if let Some(c) = JUST_IMPORT.captures(l) {
+                    out.includes.push(c[1].to_string());
+                    inside = false;
+                    continue;
+                }
                 if let Some(c) = ALIAS.captures(l) {
                     aliases.push((c[1].to_string(), c[2].to_string()));
                     inside = false;
                     continue;
                 }
                 if let Some(c) = JUST_ASSIGN.captures(l) {
+                    // just runs a value in backticks before any recipe.
+                    if c[2].contains('`') {
+                        always.push(c[2].trim().trim_matches('`').to_string());
+                    }
                     vars.set(&c[1], "", c[2].trim().trim_matches(['"', '\'']));
                     inside = false;
                     continue;
                 }
             }
-            if l.starts_with(['\t', ' ']) {
+            if recipe || l.starts_with(' ') {
                 if let Some(r) = raw.last_mut().filter(|_| inside && !l.trim().is_empty()) {
-                    r.2.push(l.trim().trim_start_matches(['@', '-', '+']).to_string());
+                    let line = l.strip_prefix(prefix).unwrap_or(l).trim();
+                    r.2.push(line.trim_start_matches(['@', '-', '+']).to_string());
                 }
-                continue;
+                // To make, a line indented with spaces is no recipe: it can start a rule.
+                if recipe || !rule.is_match(l.trim_start()) {
+                    continue;
+                }
             }
+            let l = l.trim_start();
             if l.trim().is_empty() || l.starts_with('#') {
                 continue;
             }
@@ -542,7 +686,8 @@ impl Tasks {
         }
         let fill = |line: &str, work: &mut Work| match runner {
             Runner::Make => vars.expand_all(line, work),
-            _ => vec![work.spend(line, |left| fill_just(line, &vars, 0, left))],
+            _ if line.contains("{{") => vec![work.spend(line, |left| fill_just(line, &vars, 0, left))],
+            _ => vec![line.to_string()],
         };
         // For the whole file: many rules may use one long variable.
         let mut work = Work {
@@ -554,7 +699,11 @@ impl Tasks {
             work.ran_out = false;
             for name in fill(&targets, &mut work).iter().flat_map(|t| t.split_whitespace()) {
                 if name.contains('%') {
-                    out.patterns.push((name.to_string(), r));
+                    if out.patterns.len() < MAX_PATTERNS {
+                        out.patterns.push((name.to_string(), r));
+                    } else {
+                        out.cut.set(true);
+                    }
                 } else {
                     out.names.entry(name.to_string()).or_default().push(r);
                     if !name.starts_with('.') {
@@ -570,7 +719,16 @@ impl Tasks {
                 .map(|w| w.trim_matches(['(', ')', ':']).to_string())
                 .collect();
             needs.dedup();
-            let unknown = (0..MAX_VALUES).find_map(|pick| lines.iter().filter(|_| make).find_map(|l| vars.unknown(l, pick, 0)));
+            let starts = lines.iter().filter(|_| make).flat_map(|l| command_starts(l));
+            let unknown = starts.into_iter().find_map(|l| {
+                (0..MAX_VALUES).find_map(|pick| {
+                    let mut left = work.left.min(MAX_EXPANDED);
+                    let given = left;
+                    let found = vars.unknown(l, pick, 0, &mut left);
+                    work.left -= given - left;
+                    found
+                })
+            });
             let unknown = unknown.or_else(|| work.ran_out.then(|| "variables too large to fill in".to_string()));
             out.rules.push(Rule { body, needs, unknown });
         }
@@ -600,6 +758,14 @@ impl Tasks {
         own.chain(fitting).collect()
     }
 
+    /// Is there a rule for `task`? Cheaper than `rules`, which follows them all.
+    pub(crate) fn defines(&self, task: &str) -> bool {
+        if task.is_empty() {
+            return self.default.is_some() || self.first.is_some();
+        }
+        self.names.contains_key(task) || !self.of(task).is_empty()
+    }
+
     /// The rules `task` runs, with those of the tasks it depends on. None when it isn't defined.
     pub(crate) fn rules(&self, task: &str) -> Option<Vec<usize>> {
         let default = self.default.as_deref().map(|d| self.of(d)).filter(|r| !r.is_empty());
@@ -621,14 +787,30 @@ impl Tasks {
                 }
                 for need in &self.rules[r].needs {
                     let need = need.replace('%', &stem);
-                    if seen.len() < MAX_STEPS && seen.insert(need.clone()) {
-                        queue.push(self.of(&need));
+                    if seen.contains(&need) {
+                        continue;
                     }
+                    if seen.len() >= MAX_STEPS {
+                        self.cut.set(true);
+                        break;
+                    }
+                    queue.push(self.of(&need));
+                    seen.insert(need);
                 }
             }
         }
         out.extend(self.always);
         Some(out)
+    }
+
+    /// Was something left out because there was too much of it?
+    pub(crate) fn cut(&self) -> bool {
+        self.cut.get()
+    }
+
+    /// Everything the file can run, whatever the task.
+    pub(crate) fn all(&self) -> String {
+        (0..self.rules.len()).map(|r| self.body(r)).collect::<Vec<_>>().join("\n")
     }
 
     /// See `Rule::unknown`.
@@ -734,6 +916,32 @@ mod tests {
         assert_eq!(unknown("x:\n\t$(CMD) a\n").as_deref(), Some("$(CMD)"));
         assert_eq!(unknown("CMD = $(shell cat x)\nx:\n\t$(CMD) a\n").as_deref(), Some("$(shell ...)"));
         assert_eq!(unknown("GO ?= go\nx:\n\t$(GO) build $(FLAGS)\n\t$(MAKE) y\n"), None);
+        assert_eq!(unknown("x:\n\t$(CC) $(CFLAGS) -c a.c\n\t$$(which strip) a\n"), None);
+        assert_eq!(unknown("x:\n\tcu$(X)rl a\n").as_deref(), Some("$(X)"));
+        assert_eq!(unknown("x:\n\tsh -c \"$(CMD)\"\n").as_deref(), Some("$(CMD)"));
+        assert_eq!(unknown("x:\n\ttrue && $(shell cat y)\n").as_deref(), Some("$(shell ...)"));
+        assert_eq!(unknown("x:\n\tgo build $(FLAGS) -o a && ./a $(ARGS)\n"), None);
+        let tick = commands(Runner::Just, "v := `curl one`\nx:\n    echo ok\n", "x").unwrap();
+        assert!(tick.contains("curl one"), "{tick}");
+        // Forms.
+        let real = "curl one";
+        assert_eq!(mk(&format!(" x:\n\t{real}\n"), "x"), real);
+        assert_eq!(mk(&format!(".RECIPEPREFIX = >\nx:\n>@{real}\n"), "x"), real);
+        assert_eq!(mk("x:\n\t$(subst X,l,curX one)\n", "x"), real);
+        assert_eq!(Tasks::read(Runner::Make, "ifndef Y\n  include m.mk\nendif\n").includes, ["m.mk"]);
+        assert_eq!(Tasks::read(Runner::Just, "import 'm.just'\n").includes, ["m.just"]);
+        assert_eq!(in_line("Run `make a b c d e f`.")[0].1, "make:a b c d e f");
+        // Large inputs end, use little memory, and say what was left out.
+        let start = std::time::Instant::now();
+        let big = format!("V = {}\nx:\n\t$(call V,{})\n", "$(1)".repeat(50_000), "a".repeat(1_000_000));
+        assert_eq!(unknown(&big).as_deref(), Some("variables too large to fill in"));
+        assert!(unknown(&format!("x:\n\t{}\n", "$(".repeat(200_000))).is_some());
+        assert!(unknown(&format!("V = $({}\nx:\n{}", "a".repeat(200_000), "\t$(V)\n".repeat(20_000))).is_some());
+        let many: String = (0..5000).map(|i| format!("q{i}-%:\n\techo\n")).collect();
+        let t = Tasks::read(Runner::Make, &format!("all: a b\n{many}"));
+        assert!(t.rules("all").is_some() && t.cut());
+        assert!(in_line(&"make ".repeat(100_000)).len() > 1);
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
         // Variables that refer to themselves or multiply end.
         let laughs: String = (1..40).map(|i| format!("V{i} = $(V{0})$(V{0})$(V{0})\n", i - 1)).collect();
         let start = std::time::Instant::now();

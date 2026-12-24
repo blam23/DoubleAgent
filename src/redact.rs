@@ -40,6 +40,13 @@ impl Redactor {
                 r("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
                 r("url-credentials", r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/:@]+:[^\s/@]+@"),
                 r("bearer", r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+                r("basic-auth", r"(?i)\b(authorization\s*:\s*basic\s+)[A-Za-z0-9+/=!-]{8,}"),
+                r("sendgrid-key", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+                // The host stays: it says what the line does. Not detected here: EX004 is about these.
+                r(
+                    "webhook-path",
+                    r"(?i)(hooks\.slack\.com/services/|discord(?:app)?\.com/api/webhooks/)[A-Za-z0-9/_-]{8,}",
+                ),
                 // The name may have more around it: `DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`.
                 r(
                     "assignment",
@@ -54,7 +61,9 @@ impl Redactor {
         for (kind, re) in &self.rules {
             out = match *kind {
                 "url-credentials" => re.replace_all(&out, format!("${{1}}[REDACTED:{kind}]@")).into_owned(),
-                "assignment" | "bearer" => re.replace_all(&out, "${1}[REDACTED:secret]".to_string()).into_owned(),
+                "assignment" | "bearer" | "basic-auth" | "webhook-path" => {
+                    re.replace_all(&out, "${1}[REDACTED:secret]".to_string()).into_owned()
+                }
                 _ => re.replace_all(&out, format!("[REDACTED:{kind}]")).into_owned(),
             };
         }
@@ -76,12 +85,12 @@ impl Redactor {
                 .replace_all(&out, |c: &regex::Captures| {
                     let all = &c[0];
                     let keep = match *kind {
-                        "assignment" | "bearer" | "url-credentials" => c.get(1).map_or("", |g| g.as_str()),
+                        "assignment" | "bearer" | "basic-auth" | "webhook-path" | "url-credentials" => c.get(1).map_or("", |g| g.as_str()),
                         _ => "",
                     };
                     let value = &all[keep.len()..];
                     let real = match *kind {
-                        "assignment" | "bearer" => looks_real(value, true),
+                        "assignment" | "bearer" | "basic-auth" => may_be_real(value),
                         "url-credentials" => !value.contains(['$', '{', '<']),
                         _ => true,
                     };
@@ -101,13 +110,13 @@ impl Redactor {
     pub fn find_secret(&self, line: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
         static ESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new("%[0-9A-Fa-f]{2}").unwrap());
         for (kind, re) in &self.rules {
-            if *kind == "jwt" || *kind == "private-key-part" {
+            if matches!(*kind, "jwt" | "private-key-part" | "webhook-path") {
                 continue;
             }
             for c in re.captures_iter(line) {
                 let m = c.get(0).unwrap();
                 let value = match *kind {
-                    "assignment" | "bearer" | "url-credentials" => &line[c.get(1).map_or(m.start(), |g| g.end())..m.end()],
+                    "assignment" | "bearer" | "basic-auth" | "url-credentials" => &line[c.get(1).map_or(m.start(), |g| g.end())..m.end()],
                     _ => m.as_str(),
                 };
                 let value = value.trim_end_matches('@');
@@ -118,13 +127,40 @@ impl Redactor {
                 // `p%40ss` is a real password with an escaped `@`; `%PASS%` is a variable.
                 let unescaped = ESCAPE.replace_all(value, "-");
                 let value = if *kind == "url-credentials" { &*unescaped } else { value };
-                if *kind == "private-key" || looks_real(value, matches!(*kind, "assignment" | "bearer" | "url-credentials")) {
+                if *kind == "private-key" || looks_real(value, matches!(*kind, "assignment" | "bearer" | "basic-auth" | "url-credentials"))
+                {
                     return Some((kind, m.range()));
                 }
             }
         }
         None
     }
+}
+
+/// Could `v`, assigned to a name like `password`, be a secret? In doubt it is hidden: only
+/// placeholders, variables, commands, addresses and plain numbers stay readable.
+fn may_be_real(v: &str) -> bool {
+    const SHOWN: &[&str] = &[
+        "your",
+        "example",
+        "xxxx",
+        "placeholder",
+        "redacted",
+        "changeme",
+        "dummy",
+        "...",
+        "***",
+        "<",
+        ">",
+        "{",
+        "}",
+        "$",
+        "(",
+        "://",
+    ];
+    let lower = v.to_ascii_lowercase();
+    let variable = v.starts_with('%') && v.trim_end_matches(['"', '\'', ';', ',']).ends_with('%');
+    !variable && !SHOWN.iter().any(|s| lower.contains(s)) && !v.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')
 }
 
 fn looks_real(v: &str, free_form: bool) -> bool {
@@ -204,6 +240,15 @@ mod tests {
             assert!(!r.redact(line).contains(secret), "{line}");
             assert!(!r.mask(line).contains(secret), "{line}");
             assert!(r.find_secret(line).is_some(), "{line}");
+        }
+        for (line, secret) in [
+            ("DB_PASSWORD=\"MySuperSecretPassword!\"", "MySuper"),
+            ("password=correcthorsebatterystaple", "correcthorse"),
+            ("Authorization: Basic dXNlcjpTeXAdminPass99!", "dXNlcjp"),
+            ("https://hooks.slack.com/services/T000/B000/abcdefgh", "abcdefgh"),
+        ] {
+            assert!(!r.mask(line).contains(secret), "{}", r.mask(line));
+            assert!(!r.redact(line).contains(secret), "{}", r.redact(line));
         }
         // What has to be judged stays readable in a report.
         for line in [

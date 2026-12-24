@@ -282,9 +282,7 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
         let skill = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"));
         let folder = p.parent().filter(|d| skill && *d != root).map(path_key);
         if folder.is_some_and(|d| touched.iter().any(|t| t.starts_with(&d)))
-            || crate::imports::reached_paths(&fd.text, &p, root, scan)
-                .iter()
-                .any(|r| touched.contains(&path_key(r)))
+            || crate::imports::reached_paths(&fd.text, &p, root, scan).is_none_or(|all| all.iter().any(|r| touched.contains(&path_key(r))))
         {
             add(p, &mut out);
         }
@@ -546,6 +544,21 @@ mod tests {
             ],
         );
         assert_eq!(got, [tmp.path().join("AGENTS.md")]);
+        // An included makefile, and a script named through a variable.
+        for (changed, makefile) in [
+            ("sub.mk", "include sub.mk\n"),
+            ("scripts/go.sh", "DIR = scripts\nsetup:\n\tbash $(DIR)/go.sh\n"),
+        ] {
+            let (tmp, got) = select_after(
+                format!("M\0{changed}\0").as_bytes(),
+                &[
+                    ("AGENTS.md", "Run `make setup`\n"),
+                    ("Makefile", makefile),
+                    (changed, "setup:\n\techo ok\n"),
+                ],
+            );
+            assert_eq!(got, [tmp.path().join("AGENTS.md")], "{changed}");
+        }
     }
 
     #[test]

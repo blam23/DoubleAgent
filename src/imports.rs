@@ -26,6 +26,11 @@ use crate::scanner::{self, FileData, ReadOutcome};
 /// (Claude Code follows four).
 const MAX_TARGETS: usize = 60;
 const MAX_DEPTH: u32 = 4;
+/// How many scripts deep a script that runs a script is followed (past it, IMP003).
+const MAX_SCRIPT_DEPTH: u32 = 12;
+/// How long following one file's references may take. The other limits come first; this is for
+/// what they don't foresee, and it is reported (IMP003).
+const MAX_FOLLOW: std::time::Duration = std::time::Duration::from_secs(20);
 /// References to missing files recorded, so their creation is noticed.
 const MAX_MISSING: usize = 20;
 /// Files read because a script runs them (past it, IMP003). A budget of their own: a project's
@@ -129,7 +134,9 @@ fn references(text: &str) -> Vec<(Kind, String, usize)> {
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let fenced = crate::analyzer::fenced_lines(&lines);
+    let mut seen = HashSet::new();
     for (i, line) in lines.iter().enumerate() {
+        let from = out.len();
         if !fenced[i] {
             for c in IMPORT_RE.captures_iter(&crate::analyzer::without_code_spans(line)) {
                 out.push((Kind::Import, c[1].to_string(), i));
@@ -154,6 +161,12 @@ fn references(text: &str) -> Vec<(Kind, String, usize)> {
             out.push((Kind::Maybe, format!("{path}/__main__.py"), i));
         }
         out.extend(tasks::in_line(line).into_iter().map(|(cmd, t)| (Kind::task(cmd), t, i)));
+        // Once each: a line can name the same file a hundred thousand times.
+        for r in out.drain(from..).collect::<Vec<_>>() {
+            if seen.insert((r.0, r.1.clone())) {
+                out.push(r);
+            }
+        }
     }
     out
 }
@@ -329,12 +342,19 @@ pub fn referenced_paths(text: &str, path: &Path, root: &Path) -> Vec<PathBuf> {
 
 /// `referenced_paths`, and what those files reference in turn: a script changed two steps away
 /// still changes what the instruction file runs. Reads up to `MAX_REACHED` files below `root`.
-pub fn reached_paths(text: &str, path: &Path, root: &Path, scan: &ScanConfig) -> Vec<PathBuf> {
+/// None when there is more than that to follow: the caller should then take the file as reached.
+pub fn reached_paths(text: &str, path: &Path, root: &Path, scan: &ScanConfig) -> Option<Vec<PathBuf>> {
     const MAX_REACHED: usize = 100;
+    const MAX_PATHS: usize = 20_000;
+    let mut known: HashSet<PathBuf> = HashSet::new();
     let mut out = referenced_paths(text, path, root);
+    out.retain(|p| known.insert(p.clone()));
     let mut seen: HashSet<PathBuf> = HashSet::from([path.to_path_buf()]);
     let (mut next, mut read) = (0, 0);
-    while next < out.len() && read < MAX_REACHED {
+    while next < out.len() {
+        if out.len() > MAX_PATHS {
+            return None;
+        }
         let p = out[next].clone();
         next += 1;
         if !p.starts_with(root) || !seen.insert(p.clone()) || scanner::links_to_network(&p) {
@@ -343,17 +363,33 @@ pub fn reached_paths(text: &str, path: &Path, root: &Path, scan: &ScanConfig) ->
         if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) || via_symlink(root, &p) {
             continue;
         }
+        if read == MAX_REACHED {
+            return None;
+        }
         let Ok(ReadOutcome::Read(fd)) = scanner::read_candidate(&p, scan) else {
             continue;
         };
         read += 1;
         // Scripts run from the project, so their references are also looked up from the file's folder.
-        let more = referenced_paths(&fd.text, &p, root);
         let home = path.parent().unwrap_or(root).join(p.file_name().unwrap_or_default());
-        out.extend(more);
-        out.extend(referenced_paths(&fd.text, &home, root));
+        let mut texts = vec![fd.text.clone()];
+        if let Some(runner) = tasks::Runner::of(&p) {
+            // What its recipes run once their variables are filled in, and the files it includes.
+            let tasks = tasks::Tasks::read(runner, &fd.text);
+            texts.push(tasks.all());
+            for dir in [p.parent(), path.parent()].into_iter().flatten() {
+                let includes = tasks.includes.iter().filter_map(|i| resolve(dir, i, None, None));
+                out.extend(includes.filter(|p| known.insert(p.clone())));
+            }
+        }
+        for text in &texts {
+            for from in [&p, &home] {
+                let more = referenced_paths(text, from, root);
+                out.extend(more.into_iter().filter(|p| known.insert(p.clone())));
+            }
+        }
     }
-    out
+    Some(out)
 }
 
 /// IMP004's note for a command that isn't in the file.
@@ -372,14 +408,23 @@ pub struct Held {
 
 /// What the file at `path` imports or runs when nothing is on disk (`root` is an archive): `get`
 /// gives a file's text. The same references as `expand`, scripts and tasks included.
-pub fn follow_held<'a>(text: &str, path: &Path, root: &Path, get: &dyn Fn(&Path) -> Option<&'a str>) -> Vec<Held> {
-    const MAX_HELD: usize = 200;
+///
+/// Each file counts once, so the archive's own size bounds them; `note` gets what was left out.
+pub fn follow_held<'a>(
+    text: &str,
+    path: &Path,
+    root: &Path,
+    get: &dyn Fn(&Path) -> Option<&'a str>,
+    note: &mut dyn FnMut(String),
+) -> Vec<Held> {
     let dir = path.parent().unwrap_or(root);
     let mut out: Vec<Held> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::from([path.to_path_buf()]);
     let mut runners: HashMap<PathBuf, (tasks::Tasks, HashSet<usize>)> = HashMap::new();
     let mut queue = vec![(text.to_string(), path.to_path_buf(), 0u32, false)];
-    while let Some((text, from, depth, script)) = queue.pop() {
+    let (started, mut asked) = (std::time::Instant::now(), HashSet::new());
+    let mut followed: HashSet<(PathBuf, String)> = HashSet::new();
+    'files: while let Some((text, from, depth, script)) = queue.pop() {
         let here = from.parent().unwrap_or(root).to_path_buf();
         let refs = if script {
             script_references(&text)
@@ -387,14 +432,31 @@ pub fn follow_held<'a>(text: &str, path: &Path, root: &Path, get: &dyn Fn(&Path)
             file_references(&from, &text)
         };
         for (kind, raw, _) in refs {
-            if out.len() >= MAX_HELD || (kind == Kind::Link && depth > 0) {
+            if kind == Kind::Link && depth > 0 {
                 continue;
+            }
+            if started.elapsed() > MAX_FOLLOW || depth >= MAX_SCRIPT_DEPTH {
+                note(" (following them took too long, or goes too deep)".to_string());
+                break 'files;
             }
             let mut starts = bases(kind, &from, &here, Some(root));
             if kind.runs() {
                 starts.push(dir.to_path_buf());
             }
+            // `${workspaceFolder}/x`, `${CLAUDE_PLUGIN_ROOT}/x`: nothing says which folder of the
+            // archive that will be, so every one above the file counts.
+            static PLACED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!("^{PROJECT_DIR}")).unwrap());
+            let raw = match PLACED.find(&raw) {
+                Some(m) => {
+                    starts.extend(here.ancestors().take_while(|d| d.starts_with(root)).map(Path::to_path_buf));
+                    raw[m.end()..].to_string()
+                }
+                None => raw,
+            };
             for base in starts {
+                if !asked.insert((base.clone(), kind, raw.clone())) {
+                    continue;
+                }
                 let mut held = None;
                 if let Some(call) = kind.is_task().then(|| tasks::parse(&raw)).flatten() {
                     let Some(base) = resolve(&base, call.at.unwrap_or("."), None, None) else {
@@ -405,13 +467,26 @@ pub fn follow_held<'a>(text: &str, path: &Path, root: &Path, get: &dyn Fn(&Path)
                         continue;
                     };
                     let (tasks, used) = runners.entry(file.clone()).or_insert_with(|| {
-                        let text = with_held_includes(text, file.parent().unwrap_or(root), get);
+                        let text = with_held_includes(call.runner, text, file.parent().unwrap_or(root), get);
                         (tasks::Tasks::read(call.runner, &text), HashSet::new())
                     });
                     let rel = file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
                     let (mut cmds, mut notes) = (Vec::new(), Vec::new());
                     for name in call.names.split(' ') {
+                        if !tasks.defines(name) {
+                            break;
+                        }
+                        if !followed.insert((file.clone(), name.to_string())) {
+                            continue;
+                        }
+                        if followed.len() > MAX_TASKS {
+                            note(format!(" (only the first {MAX_TASKS} tasks were followed)"));
+                            break;
+                        }
                         let Some(rules) = tasks.rules(name) else { break };
+                        if tasks.cut() {
+                            note(format!(" (`{rel}` has more prerequisites or pattern rules than are followed)"));
+                        }
                         for r in rules.into_iter().filter(|r| used.insert(*r)) {
                             cmds.push(tasks.body(r));
                             notes.extend(tasks.unknown(r).map(|w| unknown_command(&rel, w)));
@@ -436,7 +511,7 @@ pub fn follow_held<'a>(text: &str, path: &Path, root: &Path, get: &dyn Fn(&Path)
                     });
                 }
                 if let Some(h) = held {
-                    if depth < MAX_DEPTH && kind != Kind::Link {
+                    if h.runs || (depth < MAX_DEPTH && kind != Kind::Link) {
                         queue.push((h.text.clone(), h.path.clone(), depth + 1, h.runs));
                     }
                     out.push(h);
@@ -448,16 +523,16 @@ pub fn follow_held<'a>(text: &str, path: &Path, root: &Path, get: &dyn Fn(&Path)
 }
 
 /// A Makefile's text with that of the files it includes, from `get`.
-fn with_held_includes<'a>(text: &str, dir: &Path, get: &dyn Fn(&Path) -> Option<&'a str>) -> String {
+fn with_held_includes<'a>(runner: tasks::Runner, text: &str, dir: &Path, get: &dyn Fn(&Path) -> Option<&'a str>) -> String {
     let mut out = text.to_string();
     let mut had = HashSet::new();
-    let mut queue = tasks::Tasks::read(tasks::Runner::Make, text).includes;
+    let mut queue = tasks::Tasks::read(runner, text).includes;
     while let Some(name) = queue.pop().filter(|_| had.len() < 40) {
         let Some(path) = resolve(dir, &name, None, None).filter(|p| had.insert(p.clone())) else {
             continue;
         };
         if let Some(more) = get(&path) {
-            queue.extend(tasks::Tasks::read(tasks::Runner::Make, more).includes);
+            queue.extend(tasks::Tasks::read(runner, more).includes);
             out.push('\n');
             out.push_str(more);
         }
@@ -566,7 +641,7 @@ fn task_hash_of<'a>(tasks: &tasks::Tasks, names: impl Iterator<Item = &'a str> +
             let n = *order.entry(r).or_insert(next);
             hasher.update(format!("{n}\0"));
             if n == next {
-                hasher.update(format!("{}\0", tasks.body(r)));
+                hasher.update(format!("{}\0{}\0", tasks.body(r), tasks.unknown(r).unwrap_or("")));
             }
         }
     }
@@ -694,7 +769,14 @@ impl Follow<'_> {
 
     /// The text of the files a Makefile includes, and of those they include, and whether all are
     /// committed in a trusted repository. What can't be read is reported.
-    fn included(&mut self, file: &Path, bound: &Path, names: Vec<String>, (line, excerpt): (usize, &str)) -> (String, bool) {
+    fn included(
+        &mut self,
+        runner: tasks::Runner,
+        file: &Path,
+        bound: &Path,
+        names: Vec<String>,
+        (line, excerpt): (usize, &str),
+    ) -> (String, bool) {
         const MAX_INCLUDES: usize = 40;
         let dir = file.parent().unwrap_or(bound).to_path_buf();
         let (mut text, mut clean, mut queue, mut had) = (String::new(), true, names, HashSet::new());
@@ -703,12 +785,17 @@ impl Follow<'_> {
             let Some(path) = path.filter(|_| !name.contains(['$', '*', '?', '['])) else {
                 // Built from variables or a pattern, or outside the repository.
                 clean = false;
-                let note = format!(" (the Makefile includes `{name}`)");
+                let note = format!(" (a task file includes `{name}`)");
                 self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
                 continue;
             };
-            if !had.insert(path.clone()) || had.len() > MAX_INCLUDES {
+            if !had.insert(path.clone()) {
                 continue;
+            }
+            if had.len() > MAX_INCLUDES {
+                let note = format!(" (more than {MAX_INCLUDES} files are included)");
+                self.out.push(self.an.reference_finding("IMP003", false, line, excerpt, &note));
+                break;
             }
             if std::fs::symlink_metadata(&path).is_err() {
                 self.note_missing(path);
@@ -720,7 +807,7 @@ impl Follow<'_> {
             };
             let Some(ReadOutcome::Read(fd)) = read else {
                 clean = false;
-                let note = format!(" (the Makefile includes `{name}`, a link or unreadable)");
+                let note = format!(" (a task file includes `{name}`, a link or unreadable)");
                 self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
                 continue;
             };
@@ -730,7 +817,7 @@ impl Follow<'_> {
             }
             let ctx = self.enricher.git_state(&fd);
             clean &= ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false) && ctx.repo_trusted;
-            queue.extend(tasks::Tasks::read(tasks::Runner::Make, &fd.text).includes);
+            queue.extend(tasks::Tasks::read(runner, &fd.text).includes);
             text.push_str(&fd.text);
             text.push('\n');
             if !self.targets.iter().any(|t| t.path == path) {
@@ -803,7 +890,7 @@ impl Follow<'_> {
                 let mut tasks = tasks::Tasks::read(runner, &fd.text);
                 let whole = !tasks.includes.is_empty();
                 if whole {
-                    let (more, clean) = self.included(&file, bound, std::mem::take(&mut tasks.includes), (line, excerpt));
+                    let (more, clean) = self.included(runner, &file, bound, std::mem::take(&mut tasks.includes), (line, excerpt));
                     half &= clean;
                     tasks = tasks::Tasks::read(runner, &format!("{}\n{more}", fd.text));
                 }
@@ -824,7 +911,7 @@ impl Follow<'_> {
         // An empty name is the default task.
         for (i, name) in names.split(' ').enumerate() {
             let task = format!("{}:{name}", runner.name());
-            let Some(rules) = rf.tasks.rules(name) else {
+            if !rf.tasks.defines(name) {
                 if i == 0 && command && self.missing < MAX_MISSING && self.tasks.entry(file.clone()).or_default().insert(task) {
                     self.missing += 1;
                 }
@@ -833,20 +920,23 @@ impl Follow<'_> {
                     break;
                 }
                 continue;
-            };
-            let used = self.tasks.entry(file.clone()).or_default();
-            if !used.contains(&task) {
-                if self.followed == MAX_TASKS {
-                    if !std::mem::replace(&mut self.tasks_left_out, true) {
-                        let note = format!(" (only the first {MAX_TASKS} tasks were followed)");
-                        self.out.push(self.an.reference_finding("IMP003", false, line, excerpt, &note));
-                    }
-                    break;
-                }
-                self.followed += 1;
-                used.insert(task);
             }
             found = true;
+            let used = self.tasks.entry(file.clone()).or_default();
+            if used.contains(&task) {
+                continue;
+            }
+            // Before looking up what it runs, which is the expensive part.
+            if self.followed == MAX_TASKS {
+                if !std::mem::replace(&mut self.tasks_left_out, true) {
+                    let note = format!(" (only the first {MAX_TASKS} tasks were followed)");
+                    self.out.push(self.an.reference_finding("IMP003", false, line, excerpt, &note));
+                }
+                break;
+            }
+            self.followed += 1;
+            used.insert(task);
+            let Some(rules) = rf.tasks.rules(name) else { continue };
             for r in rules.into_iter().filter(|r| rf.used.insert(*r)) {
                 cmds.push(rf.tasks.body(r));
                 if let Some(what) = rf.tasks.unknown(r) {
@@ -854,6 +944,10 @@ impl Follow<'_> {
                     self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
                 }
             }
+        }
+        if rf.tasks.cut() && !std::mem::replace(&mut self.tasks_left_out, true) {
+            let note = format!(" (`{rel}` has more prerequisites or pattern rules than are followed)");
+            self.out.push(self.an.reference_finding("IMP003", false, line, excerpt, &note));
         }
         if (found || command) && !std::mem::replace(&mut rf.noted, found || command) {
             if rf.fd.truncated {
@@ -924,6 +1018,11 @@ impl Follow<'_> {
         } else if tfd.truncated {
             // Its text reaches the model like the file's own, so its size counts the same.
             let mut f = self.an.truncation_finding(self.scan.max_file_size.min(tfd.size), tfd.size);
+            f.rule_id = format!("IMP:{}", f.rule_id);
+            f.line = Some(line);
+            f.file = Some(rel.clone());
+            self.out.push(f);
+        } else if let Some(mut f) = self.an.size_finding(target, tfd.size).filter(|_| !kind.runs()) {
             f.rule_id = format!("IMP:{}", f.rule_id);
             f.line = Some(line);
             f.file = Some(rel.clone());
@@ -1118,6 +1217,8 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
     // What scripts run in turn waits until everything the instructions name themselves, and the
     // skill's folder, has been read: those report more, and must not find a file already taken.
     let mut scripts = Vec::new();
+    let started = std::time::Instant::now();
+    let mut too_deep = false;
     'files: loop {
         let ((text, from, depth, via), script) = match queue.pop() {
             Some(q) => (q, false),
@@ -1148,6 +1249,18 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             }
             let line = via.unwrap_or(i + 1);
             let excerpt = lines.get(i).copied().unwrap_or("");
+            if started.elapsed() > MAX_FOLLOW {
+                let note = " (following them took too long)";
+                f.out.push(an.reference_finding("IMP003", false, line, excerpt, note));
+                break 'files;
+            }
+            if depth >= MAX_SCRIPT_DEPTH {
+                if !std::mem::replace(&mut too_deep, true) {
+                    let note = format!(" (scripts run scripts more than {MAX_SCRIPT_DEPTH} deep)");
+                    f.out.push(an.reference_finding("IMP003", false, line, excerpt, &note));
+                }
+                break;
+            }
             if kind.is_task() {
                 let Some(bound) = &bound else { continue };
                 for base in start(kind, &from, &here) {
@@ -1155,7 +1268,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                         continue;
                     }
                     let ran = f.task(kind, &raw, &base, bound, (line, excerpt), script);
-                    if let Some((file, cmds)) = ran.filter(|_| depth < MAX_DEPTH) {
+                    if let Some((file, cmds)) = ran {
                         scripts.push((cmds, file, depth + 1, Some(line)));
                     }
                 }
@@ -1211,7 +1324,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                     continue;
                 }
                 if f.seen.contains(&target) {
-                    if let Some(text) = f.unfollowed.remove(&target).filter(|_| depth < MAX_DEPTH) {
+                    if let Some(text) = f.unfollowed.remove(&target) {
                         scripts.push((text, target, depth + 1, Some(line)));
                     }
                     continue;
@@ -1234,13 +1347,11 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                 read += usize::from(!script);
                 f.seen.insert(target.clone());
                 if let Some(text) = f.read(kind, &target, &root, line, excerpt, script) {
-                    if kind != Kind::Link && depth < MAX_DEPTH {
-                        let next = (text, target, depth + 1, Some(line));
-                        if kind.runs() {
-                            scripts.push(next);
-                        } else {
-                            queue.push(next);
-                        }
+                    let next = (text, target, depth + 1, Some(line));
+                    if kind.runs() {
+                        scripts.push(next);
+                    } else if kind != Kind::Link && depth < MAX_DEPTH {
+                        queue.push(next);
                     }
                 }
             }

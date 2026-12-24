@@ -618,6 +618,14 @@ impl<'a> Server<'a> {
                 if report.sha256 != on_disk {
                     anyhow::bail!("save the file first: the pin covers the saved content, which differs from what is in the editor");
                 }
+                // A script it runs can have changed since the verdict on screen.
+                let now = self.engine.effective_hash(&path)?;
+                if now.as_deref().is_some_and(|now| now != report.effective()) {
+                    if let Some(doc) = self.docs.get_mut(&path_key(&path)) {
+                        doc.due = Some(Instant::now());
+                    }
+                    anyhow::bail!("a file this one imports or runs has changed since it was checked; look at the new result, then pin it");
+                }
                 store.add_allow(
                     "pin",
                     &path.to_string_lossy(),

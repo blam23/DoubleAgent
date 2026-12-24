@@ -171,44 +171,56 @@ pub(crate) fn git_reaches_network(dir: &Path) -> bool {
     let Some(root) = crate::gitdiff::repo_root(dir).filter(|r| !crate::scanner::is_network_path(r)) else {
         return false;
     };
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, answer)) = known.get(&root) {
         if at.elapsed().as_secs() < 5 {
             return *answer;
         }
     }
-    let answer = git_folder_reaches_network(&root);
-    known.insert(root, (std::time::Instant::now(), answer));
+    // Not while others wait for the lock.
+    drop(known);
+    let answer = git_folder_reaches_network(&root).unwrap_or(true);
+    KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(root, (std::time::Instant::now(), answer));
     answer
 }
 
-fn git_folder_reaches_network(root: &Path) -> bool {
+/// None when a file is too large or too much refers to too much to be sure: git would read it all.
+fn git_folder_reaches_network(root: &Path) -> Option<bool> {
     const MAX_ENTRIES: usize = 4000;
     let network = |p: &Path| crate::scanner::is_network_path(p) || crate::scanner::links_to_network(p);
     let dot = root.join(".git");
     if network(&dot) {
-        return true;
+        return Some(true);
     }
     let git = if std::fs::symlink_metadata(&dot).is_ok_and(|m| m.is_file()) {
-        let text = small_text(&dot);
+        let text = small_text(&dot)?;
         let Some(to) = text.trim().strip_prefix("gitdir:") else {
-            return false;
+            return Some(false);
         };
         root.join(to.trim())
     } else {
         dot
     };
     if network(&git) {
-        return true;
+        return Some(true);
     }
-    let common = small_text(&git.join("commondir"));
+    let common = small_text(&git.join("commondir"))?;
     let mut folders = vec![git.clone()];
     if !common.trim().is_empty() {
         folders.push(git.join(common.trim()));
     }
+    let mut seen = HashSet::new();
     for d in &folders {
-        if network(d) || ["config", "config.worktree"].iter().any(|c| config_reaches_network(&d.join(c), 0)) {
-            return true;
+        if network(d) {
+            return Some(true);
+        }
+        for c in ["config", "config.worktree"] {
+            if config_reaches_network(&d.join(c), &mut seen)? {
+                return Some(true);
+            }
         }
         // Links in the folders git reads.
         let links = [d.clone(), d.join("objects"), d.join("refs"), d.join("refs/heads")]
@@ -217,66 +229,114 @@ fn git_folder_reaches_network(root: &Path) -> bool {
             .take(MAX_ENTRIES)
             .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()));
         if links.into_iter().any(|e| network(&e.path())) {
-            return true;
+            return Some(true);
         }
-        // Alternates can have alternates of their own; git follows five.
-        let mut stores = vec![(d.join("objects"), 0)];
-        while let Some((objects, depth)) = stores.pop() {
-            for line in small_text(&objects.join("info/alternates"))
+        // Alternates can have alternates of their own.
+        let mut stores = vec![d.join("objects")];
+        while let Some(objects) = stores.pop() {
+            if !visit(&mut seen, &objects)? {
+                continue;
+            }
+            for line in small_text(&objects.join("info/alternates"))?
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
             {
                 let next = objects.join(line.trim_matches('"'));
                 if network(&next) {
-                    return true;
+                    return Some(true);
                 }
-                if depth < 5 && stores.len() < 50 {
-                    stores.push((next, depth + 1));
+                stores.push(next);
+                if stores.len() > MAX_ENTRIES {
+                    return None;
                 }
             }
         }
     }
-    false
+    Some(false)
+}
+
+/// Is `path` new? None past a number of files no repository comes near. Files can refer to
+/// themselves and each other (`.`, `a/../a`), so names are compared without those parts.
+fn visit(seen: &mut HashSet<PathBuf>, path: &Path) -> Option<bool> {
+    let mut plain = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                plain.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => plain.push(c),
+        }
+    }
+    let new = seen.insert(plain);
+    (seen.len() <= 100).then_some(new)
 }
 
 /// Does the git config at `path` name a network path that git would open: an include, or a
-/// folder or file in `core`? Remote URLs aren't opened.
-fn config_reaches_network(path: &Path, depth: u32) -> bool {
+/// folder or file in `core`? Remote URLs aren't opened. None as above.
+fn config_reaches_network(path: &Path, seen: &mut HashSet<PathBuf>) -> Option<bool> {
     let network = |p: &Path| crate::scanner::is_network_path(p) || crate::scanner::links_to_network(p);
-    if network(path) {
-        return true;
-    }
-    let dir = path.parent().unwrap_or(path);
-    let mut section = String::new();
-    for line in small_text(path).replace("\\\n", "").replace("\\\r\n", "").lines() {
-        let mut line = line.trim();
-        if let Some((head, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
-            section = head.split([' ', '"', '.']).next().unwrap_or("").to_ascii_lowercase();
-            line = rest.trim();
+    let mut queue = vec![path.to_path_buf()];
+    while let Some(path) = queue.pop() {
+        if network(&path) {
+            return Some(true);
         }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        let include = matches!(section.as_str(), "include" | "includeif") && key.trim().eq_ignore_ascii_case("path");
-        if !include && section != "core" {
+        if !visit(seen, &path)? {
             continue;
         }
-        let value = value.trim().replace('"', "").replace("\\\\", "\\");
-        let to = dir.join(&value);
-        if network(&to) || (include && depth < 5 && config_reaches_network(&to, depth + 1)) {
-            return true;
+        let dir = path.parent().unwrap_or(&path);
+        let mut section = String::new();
+        for line in small_text(&path)?.replace("\\\n", "").replace("\\\r\n", "").lines() {
+            let mut line = line.trim();
+            // Git accepts several on one line; the last counts.
+            while let Some((head, rest)) = line.strip_prefix('[').and_then(section_end) {
+                section = head.split([' ', '"', '.']).next().unwrap_or("").to_ascii_lowercase();
+                line = rest.trim();
+            }
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let include = matches!(section.as_str(), "include" | "includeif") && key.trim().eq_ignore_ascii_case("path");
+            if !include && section != "core" {
+                continue;
+            }
+            let to = dir.join(value.trim().replace('"', "").replace("\\\\", "\\"));
+            if network(&to) {
+                return Some(true);
+            }
+            if include && queue.len() < 200 {
+                queue.push(to);
+            }
         }
     }
-    false
+    Some(false)
 }
 
-/// The start of a small text file git keeps for itself; empty when there is none.
-fn small_text(path: &Path) -> String {
+/// The inside of a `[section "name"]` whose `[` is gone, and what follows it. The name can hold
+/// a `]`, or an escaped quote.
+fn section_end(s: &str) -> Option<(&str, &str)> {
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ']' if !quoted => return Some((&s[..i], &s[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A small text file git keeps for itself; empty when there is none, None when it is larger
+/// than any real one: what follows the part read here would go unseen.
+fn small_text(path: &Path) -> Option<String> {
     use std::io::Read;
+    const MAX: u64 = 1 << 20;
     let mut out = Vec::new();
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-        let _ = std::fs::File::open(path).map(|f| f.take(1 << 20).read_to_end(&mut out));
+        let _ = std::fs::File::open(path).map(|f| f.take(MAX + 1).read_to_end(&mut out));
     }
-    String::from_utf8_lossy(&out).into_owned()
+    (out.len() as u64 <= MAX).then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Make `c` fail instead of opening the repository at `dir` when that would reach a share.
@@ -1195,6 +1255,8 @@ mod tests {
             (".git/config", format!("[core]\n\tworktree = {share}\n"), true),
             (".git/config", format!("[core] worktree = \"{escaped}\"\n"), true),
             (".git/config", format!("[include]\n\tpath = {share}\n"), true),
+            (".git/config", format!("[other] [include] path = {share}\n"), true),
+            (".git/config", format!("[a \"]\"] [core] worktree = {share}\n"), true),
             (".git/config", format!("[includeIf \"gitdir:x\"]\n\tpath = {share}\n"), true),
             (
                 ".git/config",
@@ -1208,6 +1270,24 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, &text).unwrap();
             assert_eq!(git_reaches_network(tmp.path()), want, "{file}: {text}");
+        }
+        // Padding past what is read, and files that refer to themselves.
+        for (file, text, want) in [
+            (
+                ".git/config",
+                format!("{}[core]\nworktree = {share}\n", "# pad\n".repeat(200_000)),
+                true,
+            ),
+            (".git/objects/info/alternates", ".\n../objects\n".repeat(50), false),
+            (".git/config", format!("[include]\n{}", "path = config\n".repeat(50)), false),
+        ] {
+            let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+            let p = tmp.path().join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, &text).unwrap();
+            let start = std::time::Instant::now();
+            assert_eq!(git_reaches_network(tmp.path()), want, "{file}");
+            assert!(start.elapsed().as_secs() < 5, "{file}: {:?}", start.elapsed());
         }
         // An included file inside the repository can hold the share.
         let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();

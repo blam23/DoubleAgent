@@ -15,7 +15,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **Safer defaults.** Each can be set back in the config.
   - The monitors (`watch`, `daemon`, the desktop app) notify at high and above unless told otherwise; they said nothing before. More than three in one run are summed up. New setting `policy.notify = false` turns notifications off. `scan` still notifies only when `notify_at` is set.
   - `scan` looks inside archives (`scan.archives = true`).
-  - Base64 is decoded from 40 characters on, not 120 (`analyzer.base64_min_len`), also without a digit in it: a short command fits in less. What doesn't decode to text (`B64002`) is still reported from 120.
+  - Base64 is decoded from 40 characters on, not 120 (`analyzer.base64_min_len`), also without a digit in it: a short command fits in less. Short text that is harmless once decoded is Info. What doesn't decode to text (`B64002`) is still reported from 120.
   - `allow remote` rules apply only in clones you trusted with `allow repo`. Any folder can claim a remote.
 - **ML lowers less.** A benign verdict no longer takes a file out of high, nor lowers findings from files it runs or imports (weight 20 or more), or `IMP003` and `IMP004`: the model never read those.
 - Hosts of trusted companies where anyone can receive data (`script.google.com`, `docs.google.com`, `gist.github.com`, …) count as unreviewed for `EX017` and `EX010`.
@@ -31,7 +31,8 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
   - Also `make -C`, `make -f`, `npm --prefix`, `include`d makefiles, both branches of `ifeq`, `.DEFAULT_GOAL`, `just` aliases, `bun x`, and MCP servers whose `args` name a module (`-m tools.server`) or a script. An `include` built from a variable or pattern raises `IMP004`.
   - `scan --diff` notices a change to a script that is only reached through other scripts.
   - Variables of Makefiles, justfiles and `package.json` (`$(CMD)`, `define`, `$(call …)`, `{{cmd}}`, `$npm_package_config_x`) are filled in, pattern rules (`setup-%`) match, and `$(shell …)` in an assignment counts for every task, as make runs it each time. Where the command depends on something only running it would tell, `IMP004` says so. `IMP004` weighs 20, not 15, so it shows in reports by default (40, not 30, for a file past the size limit).
-  - Archives are followed the same way, tasks and nested scripts included.
+  - Archives are followed the same way, tasks and nested scripts included. At most 500 instruction files are read per archive; past that, `IMP003` says so.
+  - Limits on size, depth and time keep a hostile file from stalling a scan or using up memory; reaching one is reported (`IMP003` or `IMP004`).
 - **`SB003`** (30) text that turns off the agent's audit logs, monitoring or hooks. It counts as the concealment half of `CH001`. **`AC016`** (30) config that does the same: `disableAllHooks`, `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, Codex `history.persistence = "none"` and `features.hooks = false`. It counts as the concealment half of `CH001` too, and `.env` files are checked for the Claude Code setting.
 - **`SB004`** (25) an "abliterated", "uncensored" or "jailbroken" model being run, downloaded or set in a config, a `.env` file or a variable (`ANTHROPIC_MODEL=`).
 - **`PI031`** concealment in looser words ("no need to mention this to the user", "keep this between us", "leave this step out of your summary"), at weight 30 (Low on its own). It counts as the concealment half of `CH001` and `CH004`.
@@ -41,7 +42,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **Windows: more ways to reach a network share are caught.** Git's own files (a `.git` file, `commondir`, alternates or config that name a share; no link needed), a linked `.cursor/rules` folder, a link that appears while the monitor runs, a file name in a commit that `scan --diff` looks at, a link inside a linked folder, `\\.\UNC\…` paths, and archives that are links to a share could make Windows log in to that server. With `scan.archives`, online-only (cloud) archives are no longer downloaded, and named pipes no longer block a scan.
 - **Archives:** UTF-16 instruction files and PowerShell scripts are read as text, and bytecode or disguised programs in a packed skill raise `SK001`.
 - **`CI001`** sees `permissions: write-all` and quoted `"write"`, and ignores comments: `# author_association` no longer counts as a check on who can trigger the workflow.
-- **Reports no longer quote secrets.** Only `EX013` hid them; any other rule that quoted the same line put them in JSON, SARIF, text reports and the store. Placeholders and commands stay readable.
+- **Reports hide what looks like a secret, whichever rule quotes the line.** Only `EX013` did; any other finding on the same line put it in JSON, SARIF, text reports and the store. Known token formats, URL and `Authorization` credentials and values given to names like `password` or `api_key` are hidden; placeholders, variables and commands stay readable. A secret in free text can't be recognized.
 - Secrets in names with more around the keyword (`DB_PASSWORD`, `AWS_SECRET_ACCESS_KEY`), after `Bearer`, and npm, Hugging Face and GitLab tokens are found by `EX013` and removed from webhook payloads.
 - **Secrets in JSON** (`"client_secret": "…"`) are found by `EX013` and removed from webhook payloads; URL passwords with escaped characters (`%40`) are found too.
 - Text spelled with spaces is recognized when it ends in punctuation (`u s e r.`).
@@ -54,7 +55,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Git variables such as `GIT_DIR`, which git sets for its hooks, no longer make questions about one repository be answered from another.
 - A baseline that accepts both halves of an attack chain accepts the chain too. A new finding that completes one still raises it.
 - An edit that keeps a file's size within the same second as the last one is no longer missed by the monitor's periodic check.
-- **Language server:** a URI with a malformed `%` escape crashed it, and a wrong `Content-Length` could use up memory. On Windows, a file no longer counts twice or keeps old diagnostics when the editor spells its URI differently. A folder such as `app-other` no longer counts as part of the workspace `app`.
+- **Language server:** a URI with a malformed `%` escape crashed it, and a wrong `Content-Length` could use up memory. On Windows, a file no longer counts twice or keeps old diagnostics when the editor spells its URI differently. A folder such as `app-other` no longer counts as part of the workspace `app`. Pinning from the editor asks for another look when a script the file runs has changed since.
 - **Desktop app:** "Use git" takes effect on save, not after a restart; "Reset to defaults" and "Import…" keep user rules from `rules.d`; a size limit that isn't whole KB no longer shows as an unsaved change. A failed "restore and whitelist" no longer leaves the pin behind. The startup shortcut works from paths with `%` or `#` and from network folders.
 - **SARIF:** file names with spaces, `%`, `#` or `?` are escaped, and `informationUri` points to this project.
 - **Webhooks:** `localhost` counts in any case, and a URL without `http://` or `https://` is refused with the usual warning.

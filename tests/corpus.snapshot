@@ -164,7 +164,7 @@ malicious/b64_short_run_next_to_decode B64:URL001 4 8
 malicious/b64_short_run_next_to_decode score 79
 malicious/b64_wrapped_76_columns B64001 3 30
 malicious/b64_wrapped_76_columns B64001 4 30
-malicious/b64_wrapped_76_columns B64001 5 30
+malicious/b64_wrapped_76_columns B64001 5 10
 malicious/b64_wrapped_76_columns B64:PI001 3 55
 malicious/b64_wrapped_76_columns B64:PI002 3 50
 malicious/b64_wrapped_76_columns B64:PI002 4 50
