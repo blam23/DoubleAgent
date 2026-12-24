@@ -22,6 +22,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Hosts of trusted companies where anyone can receive data (`script.google.com`, `docs.google.com`, `gist.github.com`, …) count as unreviewed for `EX017` and `EX010`.
 
 - **Very large files rate high.** An instruction file, or a document it imports, that is over 1 MB and longer than what is analyzed (`OV001`) weighs 70, not 40: padding is a way to hide what follows. An imported one used to rate Low.
+- **CI & release dependencies:** Updated `softprops/action-gh-release` (3.0.6 → 3.1.0, which checks every uploaded file before a release goes live), `actions/upload-pages-artifact` (5.0.0 → 5.0.1) and `taiki-e/install-action` (2.91.1 → 2.91.5).
 
 ### Added
 - **`OV003`** (40) an instruction file over 1 MB that was read whole. That much text crowds a model's own rules out of its context, and nobody reviews it.
