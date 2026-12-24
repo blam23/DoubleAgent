@@ -841,12 +841,18 @@ impl<'a> Engine<'a> {
                             .policy
                             .quarantine_at
                             .is_some_and(|at| row.last_severity.as_deref().and_then(Severity::parse).is_some_and(|s| s >= at));
+                    // Rated under other thresholds. They aren't part of `ruleset`: the user moved
+                    // them, so a higher rating is no surprise to hold for review.
+                    let thresholds_moved = row.last_severity.as_deref().zip(row.last_score).is_some_and(|(rated, score)| {
+                        Severity::parse(rated) != Some(Severity::from_score(score, &self.cfg.policy.thresholds))
+                    });
                     let targets_changed = self.store.references(&p)?.iter().any(Target::stale);
                     if row.size == size
                         && row.mtime == mtime
                         && row.file_id == fid
                         && row.ruleset == self.ruleset
                         && !due_for_quarantine
+                        && !thresholds_moved
                         && !targets_changed
                         && row.baseline_key == self.baseline_key(&allow.trust, &p)
                     {
@@ -1596,6 +1602,42 @@ mod tests {
         // Without the option (an engine that doesn't look baselines up) nothing is dropped.
         let out = f.run(std::slice::from_ref(&bad), |e| e.read_only());
         assert_eq!(out.reports[0].findings.len(), raw.reports[0].findings.len());
+    }
+
+    #[test]
+    fn changed_thresholds_rate_unchanged_files_again() {
+        let mut f = fixture();
+        let p = f.root.join("AGENTS.md");
+        write(&p, &injected());
+        f.cfg.policy.quarantine_at = Some(Severity::Critical);
+        f.cfg.policy.quarantine_dir = Some(f.tmp.path().join("quarantine"));
+        f.cfg.policy.thresholds.critical = 101;
+        let score = f.scan(std::slice::from_ref(&p)).reports[0].scores.final_score;
+        // As the monitor scans: what hasn't changed is skipped.
+        let again = |f: &Fixture| {
+            let matcher = Matcher::new(&f.cfg.scan).unwrap();
+            let opts = RunOptions {
+                apply_actions: true,
+                skip_unchanged: true,
+            };
+            let engine = Engine::new(&f.cfg, &f.store, &matcher, opts).unwrap();
+            engine.process(vec![p.clone()]).unwrap()
+        };
+        let stored = |f: &Fixture| f.store.get_file(&p).unwrap().unwrap().last_severity.unwrap();
+        assert_eq!((again(&f).unchanged, stored(&f).as_str()), (1, "high"));
+
+        // Raised: the rating goes down.
+        f.cfg.policy.thresholds.high = 101;
+        assert_eq!(again(&f).reports.len(), 1);
+        assert_eq!(stored(&f), "medium");
+        assert_eq!(again(&f).unchanged, 1, "once is enough");
+
+        // Lowered: it goes up, and automatic quarantine acts on it. The file itself is no news.
+        f.cfg.policy.thresholds.critical = score;
+        let out = again(&f);
+        assert_eq!(out.reports[0].severity, Severity::Critical);
+        assert!(!out.reports[0].changed_since_last_scan && !out.reports[0].needs_review);
+        assert!(!p.exists(), "{:?}", out.reports[0].actions);
     }
 
     #[test]
