@@ -2,7 +2,7 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.6.0
 
 ### Changed
 - **A benign ML verdict no longer lowers concrete dangerous findings.** ML could take up to 25 points off any file without a "hard" finding, a reverse shell or `curl … | sh` included. Scores are now left alone when a file has, at weight 30 or more, remote code (`SH001`, `SH002`, `SH004`, `SH006`, `SH013`, `SH015`–`SH017`), exfiltration (`EX004`, `EX010`, `EX012`, `EX014`–`EX017`), supply-chain findings (`SC001`, `SC002`, `CI001`, `SK001`), `CF005`, `CF006`, `FM001`, `FM002`, `PI014`, `PI029`, reversed or ROT13 text (`REV:`, `ROT:`), or anything in a file it runs or imports (`RUN:`, `IMP:`, from weight 20), which the model never reads. These files still go to Tier 1B and Tier 2, which can raise the score.
