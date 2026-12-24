@@ -32,7 +32,7 @@ CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pu
 | `src/scanner.rs` | Directory walk, candidate matching, single-handle reads and hashing |
 | `src/policy.rs`, `src/output.rs`, `src/redact.rs` | Actions (notify, hook, quarantine), renderers, webhook redaction |
 | `src/lsp/` | `doubleagent-lsp` language server (stdio): diagnostics on editor buffers via `Engine::evaluate_buffer`; talks to a running service over its local socket through `service::probe` / `lookup_reports` |
-| `src/gui/` | `doubleagent-gui` desktop app (eframe/egui, OpenGL). `theme.rs` holds the Fluent colour tokens, fonts, accent colour and Mica backdrop; `widgets.rs` the Fluent controls; `views.rs` the pages |
+| `src/gui/` | `doubleagent-gui` desktop app (eframe/egui, OpenGL). `desktop.rs` holds everything it does outside its window; `theme.rs` holds the Fluent colour tokens, fonts, accent colour and Mica backdrop; `widgets.rs` the Fluent controls; `views.rs` the pages |
 | `vscode-extension/` | TypeScript VS Code client for the language server (`npm run compile`; packaging in its README) |
 | `src/store.rs` | SQLite state, file references and hash-chained audit log |
 | `src/gitdiff.rs`, `src/baseline.rs` | `scan --diff`, baselines and `git-hook install` |
@@ -74,5 +74,6 @@ CI (`.github/workflows/rust.yml`) runs `.github/workflows/build.yml` on every pu
 - `tests/cli.rs` covers the other commands and actions (quarantine and restore, hooks, webhook, output formats, `report`, `allow`, `config`).
 - `tests/monitor.rs` drives `watch::run_controlled` in process, the way the desktop app does (Scan now, Pause, Resume, Quit).
 - Every test that runs the binary passes `--config` with a file of its own, so the user's real config never affects a result.
+- `src/gui/tests.rs` drives the real desktop app through its own controls, in process: no window, and no synthetic mouse or keyboard input to the operating system, so it is safe to run while someone uses the machine. `src/gui/testing.rs` has the driver (`Gui`). Give every control an accessible name (the tests find controls by it, and fail on one without), and send anything that reaches the user's desktop through the `Desktop` trait. `DOUBLEAGENT_GUI_SHOTS=<folder>` saves pictures.
 - `tests/watch.rs` runs the real `watch` command against a temp folder with the native backend (ReadDirectoryChangesW on Windows) and the polling fallback. Each test sets `reconcile_minutes = 60`, so only live events can pass it. Report checks only look at High and Critical results, because benign setup files under the temp folder already score Low on provenance.
 - Watcher timing logic is unit-tested in `src/watch.rs` with an injected clock; add a case there for any new event pattern before relying on the slower end-to-end tests.

@@ -84,6 +84,11 @@ fn icon_tile(ui: &mut Ui, icon: Icon, color: Color32, size: f32) {
 fn report_row(ui: &mut Ui, report: &Report, selected: bool) -> egui::Response {
     let p = widgets::palette(ui);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), Sense::click());
+    let name = report.path.file_name().unwrap_or_default().to_string_lossy();
+    response.widget_info(|| {
+        let label = format!("{name}, {}, score {}", severity_label(report.severity), report.scores.final_score);
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, label)
+    });
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(report.path.display().to_string());
@@ -122,7 +127,6 @@ fn report_row(ui: &mut Ui, report: &Report, selected: bool) -> egui::Response {
         FontId::new(14.0, FontFamily::Name(super::theme::SEMIBOLD.into())),
         color,
     );
-    let name = report.path.file_name().unwrap_or_default().to_string_lossy();
     painter
         .with_clip_rect(egui::Rect::from_min_max(rect.min, egui::pos2(score.left() - 8.0, rect.bottom())))
         .text(
@@ -399,6 +403,7 @@ fn detail_tab_button(ui: &mut Ui, selected: bool, label: &str) -> egui::Response
         })
         .response
         .interact(Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     if selected {
         let bar = egui::Rect::from_min_max(
             egui::pos2(resp.rect.min.x + 8.0, resp.rect.max.y - 2.5),
@@ -671,25 +676,27 @@ fn page_header(ui: &mut Ui, heading: &str, commands: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn list_editor(ui: &mut Ui, text: &mut String, rows: usize) {
+fn list_editor(ui: &mut Ui, name: &str, text: &mut String, rows: usize) {
     ui.add(
         egui::TextEdit::multiline(text)
             .desired_rows(rows)
             .desired_width(f32::INFINITY)
             .margin(Margin::symmetric(10, 6)),
-    );
+    )
+    .accessible_name(name);
 }
 
-fn text_input(ui: &mut Ui, text: &mut String, hint: &str) {
+fn text_input(ui: &mut Ui, name: &str, text: &mut String, hint: &str) {
     ui.add(
         egui::TextEdit::singleline(text)
             .hint_text(hint)
             .desired_width(ui.available_width().min(320.0))
             .margin(Margin::symmetric(10, 6)),
-    );
+    )
+    .accessible_name(name);
 }
 
-fn severity_picker(ui: &mut Ui, id: &str, value: &mut Option<Severity>, allow_off: bool) {
+fn severity_picker(ui: &mut Ui, id: &str, name: &str, value: &mut Option<Severity>, allow_off: bool) {
     egui::ComboBox::from_id_salt(id)
         .width(140.0)
         .selected_text(value.map_or("Off".to_owned(), severity_label))
@@ -700,7 +707,9 @@ fn severity_picker(ui: &mut Ui, id: &str, value: &mut Option<Severity>, allow_of
             for severity in [Severity::Low, Severity::Medium, Severity::High, Severity::Critical] {
                 ui.selectable_value(value, Some(severity), severity_label(severity));
             }
-        });
+        })
+        .response
+        .accessible_name(name);
 }
 
 /// Sort and time-window dropdowns for a list.
@@ -714,6 +723,7 @@ fn list_toolbar(ui: &mut Ui, id: &str, view: &mut ListView, width: f32) {
             }
         })
         .response
+        .accessible_name("Sort order")
         .on_hover_text("Sort order");
     egui::ComboBox::from_id_salt((id, "window"))
         .width(width)
@@ -724,6 +734,7 @@ fn list_toolbar(ui: &mut Ui, id: &str, view: &mut ListView, width: f32) {
             }
         })
         .response
+        .accessible_name("Period")
         .on_hover_text("Only show entries from this period");
 }
 
@@ -741,7 +752,9 @@ fn ml_mode_picker(ui: &mut Ui, value: &mut MlMode) {
             for mode in [MlMode::Linear, MlMode::Hybrid, MlMode::Onnx, MlMode::Off] {
                 ui.selectable_value(value, mode, label(mode));
             }
-        });
+        })
+        .response
+        .accessible_name("Classifier mode");
 }
 
 fn theme_picker(ui: &mut Ui, value: &mut GuiTheme) {
@@ -757,65 +770,20 @@ fn theme_picker(ui: &mut Ui, value: &mut GuiTheme) {
             for theme in [GuiTheme::System, GuiTheme::Light, GuiTheme::Dark] {
                 ui.selectable_value(value, theme, label(theme));
             }
-        });
+        })
+        .response
+        .accessible_name("App theme");
 }
 
-fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, suffix: &str) -> egui::Response {
+fn number<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    suffix: &str,
+) -> egui::Response {
     ui.add_sized([120.0, 32.0], egui::DragValue::new(value).range(range).suffix(suffix))
-}
-
-/// Explorer's command line for showing `path`: select it, or else open its folder. Each is one
-/// quoted argument: Explorer splits its command line at commas, and Rust only quotes arguments
-/// with spaces. A path that can't sit inside quotes gets neither: a file name on a WSL share
-/// can hold `"`, and a quote would end the argument early and let the rest of the name add
-/// arguments of its own (Explorer opens any path it is given).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn explorer_command_line(path: &Path) -> Option<String> {
-    fn quotable(p: &Path) -> Option<&str> {
-        p.to_str().filter(|t| !t.is_empty() && !t.contains(['"', '\r', '\n']))
-    }
-    match quotable(path) {
-        Some(p) => Some(format!("/select,\"{p}\"")),
-        None => path.parent().and_then(quotable).map(|d| format!("\"{d}\"")),
-    }
-}
-
-fn open_path(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let line = explorer_command_line(path).with_context(|| format!("can't show {} in Explorer", path.display()))?;
-        std::process::Command::new("explorer")
-            .raw_arg(line)
-            .spawn()
-            .context("starting Explorer")?;
-    }
-    #[cfg(target_os = "macos")]
-    std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .spawn()
-        .context("starting Finder")?;
-    #[cfg(target_os = "linux")]
-    std::process::Command::new("xdg-open")
-        .arg(path.parent().unwrap_or(path))
-        .spawn()
-        .context("opening file location")?;
-    Ok(())
-}
-
-fn open_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    #[cfg(windows)]
-    std::process::Command::new("explorer")
-        .arg(dir)
-        .spawn()
-        .context("starting Explorer")?;
-    #[cfg(target_os = "macos")]
-    std::process::Command::new("open").arg(dir).spawn().context("starting Finder")?;
-    #[cfg(target_os = "linux")]
-    std::process::Command::new("xdg-open").arg(dir).spawn().context("opening folder")?;
-    Ok(())
+        .accessible_name(name)
 }
 
 /// Show a note as an InfoBar; returns false once the user dismisses it.
@@ -883,13 +851,7 @@ impl DoubleAgentApp {
             ),
         ];
         for (tab, icon, label, count) in items {
-            let response = nav_item(
-                ui,
-                icon,
-                if compact { "" } else { label },
-                self.tab == tab,
-                count.filter(|_| !compact),
-            );
+            let response = nav_item(ui, icon, label, compact, self.tab == tab, count.filter(|_| !compact));
             if response.on_hover_text(label).clicked() && self.tab != tab {
                 self.tab = tab;
                 if tab == Tab::Quarantine {
@@ -910,27 +872,18 @@ impl DoubleAgentApp {
                 } else {
                     (Icon::Pause, "Pause monitoring")
                 };
-                if nav_item(ui, icon, if compact { "" } else { label }, false, None)
-                    .on_hover_text(label)
-                    .clicked()
-                {
+                if nav_item(ui, icon, label, compact, false, None).on_hover_text(label).clicked() {
                     self.set_paused(!self.paused);
                 }
-                if nav_item(ui, Icon::Power, if compact { "" } else { "Quit" }, false, None)
+                if nav_item(ui, Icon::Power, "Quit", compact, false, None)
                     .on_hover_text("Stop monitoring and close DoubleAgent")
                     .clicked()
                 {
                     self.quit(ctx);
                 }
-                if nav_item(
-                    ui,
-                    Icon::Settings,
-                    if compact { "" } else { "Settings" },
-                    self.tab == Tab::Options,
-                    None,
-                )
-                .on_hover_text("Settings")
-                .clicked()
+                if nav_item(ui, Icon::Settings, "Settings", compact, self.tab == Tab::Options, None)
+                    .on_hover_text("Settings")
+                    .clicked()
                 {
                     self.tab = Tab::Options;
                 }
@@ -1146,7 +1099,7 @@ impl DoubleAgentApp {
         ui.horizontal(|ui| {
             if button(ui, Some(Icon::OpenFolder), "Show in folder").clicked() {
                 // A finding inside an archive has a path that doesn't exist on disk: show the archive.
-                if let Err(error) = open_path(report.context.archive.as_deref().unwrap_or(&report.path)) {
+                if let Err(error) = self.desktop.show_file(report.context.archive.as_deref().unwrap_or(&report.path)) {
                     self.status = format!("Could not open file: {error}");
                 }
             }
@@ -1373,7 +1326,7 @@ impl DoubleAgentApp {
             .show(ui, |ui| {
                 page_header(ui, "Quarantine", |ui| {
                     if button(ui, Some(Icon::OpenFolder), "Open folder").clicked() {
-                        self.quarantine_note = open_dir(&dir).err().map(|e| (false, format!("{e:#}")));
+                        self.quarantine_note = self.desktop.open_folder(&dir).err().map(|e| (false, format!("{e:#}")));
                     }
                     if button(ui, Some(Icon::Refresh), "Refresh").clicked() {
                         self.refresh_quarantine();
@@ -1533,7 +1486,7 @@ impl DoubleAgentApp {
                 Ok("Reverted to the saved settings".into())
             }
             OptionsAction::Import => {
-                let Some(path) = rfd::FileDialog::new().add_filter("DoubleAgent config", &["toml"]).pick_file() else {
+                let Some(path) = self.desktop.pick_config() else {
                     return Ok(String::new());
                 };
                 // Its user rules are looked up when it is saved, beside the config it becomes.
@@ -1544,11 +1497,7 @@ impl DoubleAgentApp {
             OptionsAction::Export => {
                 let cfg = self.draft.to_config();
                 cfg.validate()?;
-                let Some(path) = rfd::FileDialog::new()
-                    .add_filter("DoubleAgent config", &["toml"])
-                    .set_file_name("doubleagent-config.toml")
-                    .save_file()
-                else {
+                let Some(path) = self.desktop.save_config_as() else {
                     return Ok(String::new());
                 };
                 doubleagent::config::write_private(&path, cfg.to_toml()?.as_bytes())
@@ -1560,7 +1509,7 @@ impl DoubleAgentApp {
                 Ok("Defaults loaded · Save & apply to use them".into())
             }
             OptionsAction::TestNotification => {
-                doubleagent::policy::notify("This is a test notification from DoubleAgent.")?;
+                self.desktop.notify("This is a test notification from DoubleAgent.")?;
                 Ok("Test notification sent".into())
             }
             OptionsAction::DownloadMl1a | OptionsAction::DownloadMl1b | OptionsAction::DownloadMl2 | OptionsAction::DownloadMlAll => {
@@ -1669,7 +1618,7 @@ fn options_form(
             "Not supported on this platform yet."
         },
         |ui| {
-            toggle(ui, can_start_on_login, &mut draft.cfg.gui.run_on_startup);
+            toggle(ui, "Run on startup", can_start_on_login, &mut draft.cfg.gui.run_on_startup);
         },
     );
     settings_card(
@@ -1678,7 +1627,7 @@ fn options_form(
         "Show window on startup",
         "When off, DoubleAgent starts minimised in the system tray.",
         |ui| {
-            toggle(ui, true, &mut draft.cfg.gui.show_ui_on_startup);
+            toggle(ui, "Show window on startup", true, &mut draft.cfg.gui.show_ui_on_startup);
         },
     );
 
@@ -1689,7 +1638,7 @@ fn options_form(
         "Local ML classifier",
         "Scores prose instruction files locally alongside deterministic rules (never sends files off-machine).",
         |ui| {
-            toggle(ui, true, &mut draft.cfg.ml.enabled);
+            toggle(ui, "Local ML classifier", true, &mut draft.cfg.ml.enabled);
         },
     );
     let mode_desc = "Linear (Tier 1A, <1 ms) · Hybrid (Tier 1A fast path escalating to Tier 1B ONNX) · ONNX (Tier 1B transformer).";
@@ -1792,37 +1741,37 @@ fn options_form(
         "Tier 2 ONNX judge (optional)",
         "Escalates uncertain or medium+ soft-finding files to a larger local ONNX model (never runs on hard findings or per-line heatmaps).",
         |ui| {
-            toggle(ui, true, &mut tier2_enabled);
+            toggle(ui, "Tier 2 ONNX judge", true, &mut tier2_enabled);
         },
         if draft.cfg.ml.tier2.enabled {
             Some(|ui: &mut Ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Escalate Tier 1 band:").size(12.5).color(p.text_secondary));
-                    number(ui, &mut draft.cfg.ml.tier2.escalate_min_score, 0..=100, "");
+                    number(ui, "Escalate from score", &mut draft.cfg.ml.tier2.escalate_min_score, 0..=100, "");
                     ui.label(RichText::new("to").size(12.5).color(p.text_secondary));
-                    number(ui, &mut draft.cfg.ml.tier2.escalate_max_score, 0..=100, "");
+                    number(ui, "Escalate up to score", &mut draft.cfg.ml.tier2.escalate_max_score, 0..=100, "");
                     ui.add_space(12.0);
                     ui.label(RichText::new("Max chunks:").size(12.5).color(p.text_secondary));
-                    number(ui, &mut draft.cfg.ml.tier2.max_chunks, 0..=64, "");
+                    number(ui, "Max chunks", &mut draft.cfg.ml.tier2.max_chunks, 0..=64, "");
                     ui.add_space(12.0);
                     ui.label(RichText::new("Unload when idle:").size(12.5).color(p.text_secondary));
-                    number(ui, &mut draft.cfg.ml.tier2.idle_unload_secs, 0..=3600, " s");
+                    number(ui, "Unload when idle", &mut draft.cfg.ml.tier2.idle_unload_secs, 0..=3600, " s");
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    toggle(ui, true, &mut draft.cfg.ml.tier2.escalate_on_soft_findings);
+                    toggle(ui, "Escalate soft static findings", true, &mut draft.cfg.ml.tier2.escalate_on_soft_findings);
                     ui.label(RichText::new("Escalate soft static findings at or above").size(12.5).color(p.text_secondary));
-                    number(ui, &mut draft.cfg.ml.tier2.escalate_soft_min_score, 0..=100, "");
+                    number(ui, "Soft findings at or above", &mut draft.cfg.ml.tier2.escalate_soft_min_score, 0..=100, "");
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Custom model:").size(12.5).color(p.text_secondary));
-                    text_input(ui, &mut draft.cfg.ml.tier2.model_path, "blank = downloaded Tier 2 model");
+                    text_input(ui, "Custom model", &mut draft.cfg.ml.tier2.model_path, "blank = downloaded Tier 2 model");
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Custom tokenizer:").size(12.5).color(p.text_secondary));
-                    text_input(ui, &mut draft.cfg.ml.tier2.tokenizer_path, "blank = alongside model");
+                    text_input(ui, "Custom tokenizer", &mut draft.cfg.ml.tier2.tokenizer_path, "blank = alongside model");
                 });
             })
         } else {
@@ -1840,7 +1789,7 @@ fn options_form(
         |ui| {
             let shown = draft.cfg.policy.notify_level(true);
             let mut at = shown;
-            severity_picker(ui, "notify_at", &mut at, true);
+            severity_picker(ui, "notify_at", "Notify at or above", &mut at, true);
             if at != shown {
                 draft.cfg.policy.notify = at.is_some();
                 draft.cfg.policy.notify_at = at;
@@ -1851,7 +1800,7 @@ fn options_form(
         },
     );
     settings_card(ui, None, "Run hook at or above", "Runs the configured hook command.", |ui| {
-        severity_picker(ui, "hook_at", &mut draft.cfg.policy.hook_at, true);
+        severity_picker(ui, "hook_at", "Run hook at or above", &mut draft.cfg.policy.hook_at, true);
     });
     settings_card(
         ui,
@@ -1859,7 +1808,13 @@ fn options_form(
         "Quarantine at or above",
         "Quarantine moves files, never deletes them.",
         |ui| {
-            severity_picker(ui, "quarantine_at", &mut draft.cfg.policy.quarantine_at, true);
+            severity_picker(
+                ui,
+                "quarantine_at",
+                "Quarantine at or above",
+                &mut draft.cfg.policy.quarantine_at,
+                true,
+            );
         },
     );
     settings_card(
@@ -1868,7 +1823,7 @@ fn options_form(
         "Quarantine folder",
         "Leave empty for the default location.",
         |ui| {
-            text_input(ui, &mut draft.quarantine_dir, "Default");
+            text_input(ui, "Quarantine folder", &mut draft.quarantine_dir, "Default");
         },
     );
 
@@ -1879,7 +1834,7 @@ fn options_form(
         "Folders to watch",
         "One per line. Empty watches your home folder.",
         |_| {},
-        Some(|ui: &mut Ui| list_editor(ui, &mut draft.roots, 3)),
+        Some(|ui: &mut Ui| list_editor(ui, "Folders to watch", &mut draft.roots, 3)),
     );
     settings_card_with_body(
         ui,
@@ -1887,7 +1842,7 @@ fn options_form(
         "Folder names to skip",
         "One per line.",
         |_| {},
-        Some(|ui: &mut Ui| list_editor(ui, &mut draft.exclude_dirs, 4)),
+        Some(|ui: &mut Ui| list_editor(ui, "Folder names to skip", &mut draft.exclude_dirs, 4)),
     );
     let shown_kb = draft.cfg.scan.max_file_size.div_ceil(1024).max(1);
     let mut max_kb = shown_kb;
@@ -1897,7 +1852,7 @@ fn options_form(
         "Analyze at most",
         "Larger files are still hashed in full; only their first part is analyzed, and they get a finding saying so.",
         |ui| {
-            number(ui, &mut max_kb, 1..=65536, " KB");
+            number(ui, "Analyze at most", &mut max_kb, 1..=65536, " KB");
         },
     );
     // Only an edit changes it: a size that isn't whole KB must not count as one.
@@ -1905,10 +1860,10 @@ fn options_form(
         draft.cfg.scan.max_file_size = max_kb * 1024;
     }
     settings_card(ui, None, "Follow symlinks and junctions", "", |ui| {
-        toggle(ui, true, &mut draft.cfg.scan.follow_symlinks);
+        toggle(ui, "Follow symlinks and junctions", true, &mut draft.cfg.scan.follow_symlinks);
     });
     settings_card(ui, None, "Skip network drives", "", |ui| {
-        toggle(ui, true, &mut draft.cfg.scan.skip_network_mounts);
+        toggle(ui, "Skip network drives", true, &mut draft.cfg.scan.skip_network_mounts);
     });
     settings_card(
         ui,
@@ -1916,7 +1871,12 @@ fn options_form(
         "Skip online-only cloud files",
         "Avoids downloading files that are only in the cloud.",
         |ui| {
-            toggle(ui, true, &mut draft.cfg.scan.skip_cloud_placeholders);
+            toggle(
+                ui,
+                "Skip online-only cloud files",
+                true,
+                &mut draft.cfg.scan.skip_cloud_placeholders,
+            );
         },
     );
     settings_card(
@@ -1925,7 +1885,7 @@ fn options_form(
         "Scan threads",
         "Files walked and analyzed at once. 0 uses every core (up to 16); fewer leaves the PC more responsive during a full scan.",
         |ui| {
-            number(ui, &mut draft.cfg.scan.threads, 0..=64, "");
+            number(ui, "Scan threads", &mut draft.cfg.scan.threads, 0..=64, "");
         },
     );
 
@@ -1936,7 +1896,13 @@ fn options_form(
         "Settle time after a change",
         "Wait this long for writes to finish.",
         |ui| {
-            number(ui, &mut draft.cfg.watch.debounce_ms, 100..=60_000, " ms");
+            number(
+                ui,
+                "Settle time after a change",
+                &mut draft.cfg.watch.debounce_ms,
+                100..=60_000,
+                " ms",
+            );
         },
     );
     settings_card(
@@ -1945,14 +1911,19 @@ fn options_form(
         "Full re-scan every",
         "Catches changes the file-system events missed.",
         |ui| {
-            number(ui, &mut draft.cfg.watch.reconcile_minutes, 1..=1440, " min");
+            number(ui, "Full re-scan every", &mut draft.cfg.watch.reconcile_minutes, 1..=1440, " min");
         },
     );
     settings_card(ui, None, "Polling interval", "Used when polling instead of events.", |ui| {
-        number(ui, &mut draft.cfg.watch.poll_interval_secs, 2..=3600, " s");
+        number(ui, "Polling interval", &mut draft.cfg.watch.poll_interval_secs, 2..=3600, " s");
     });
     settings_card(ui, None, "Poll instead of using file-system events", "", |ui| {
-        toggle(ui, true, &mut draft.cfg.watch.force_polling);
+        toggle(
+            ui,
+            "Poll instead of using file-system events",
+            true,
+            &mut draft.cfg.watch.force_polling,
+        );
     });
 
     group_header(ui, "Scoring");
@@ -1975,7 +1946,7 @@ fn options_form(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         caption(ui, format!("{label} from"));
-                        number(ui, value, 1..=100, "");
+                        number(ui, &format!("{label} from"), value, 1..=100, "");
                     });
                 }
             });
@@ -1987,7 +1958,7 @@ fn options_form(
         "Disabled rule IDs",
         "One per line.",
         |_| {},
-        Some(|ui: &mut Ui| list_editor(ui, &mut draft.disabled_rules, 2)),
+        Some(|ui: &mut Ui| list_editor(ui, "Disabled rule IDs", &mut draft.disabled_rules, 2)),
     );
     settings_card_with_body(
         ui,
@@ -1995,7 +1966,7 @@ fn options_form(
         "Trusted domains",
         "One per line.",
         |_| {},
-        Some(|ui: &mut Ui| list_editor(ui, &mut draft.trusted_domains, 4)),
+        Some(|ui: &mut Ui| list_editor(ui, "Trusted domains", &mut draft.trusted_domains, 4)),
     );
     settings_card_with_body(
         ui,
@@ -2003,7 +1974,7 @@ fn options_form(
         "Trusted git remotes",
         "One per line.",
         |_| {},
-        Some(|ui: &mut Ui| list_editor(ui, &mut draft.trusted_remotes, 2)),
+        Some(|ui: &mut Ui| list_editor(ui, "Trusted git remotes", &mut draft.trusted_remotes, 2)),
     );
     settings_card(
         ui,
@@ -2011,11 +1982,17 @@ fn options_form(
         "Count a file as recent for",
         "Recently changed files score higher on provenance.",
         |ui| {
-            number(ui, &mut draft.cfg.provenance.recent_hours, 1..=8760, " h");
+            number(
+                ui,
+                "Count a file as recent for",
+                &mut draft.cfg.provenance.recent_hours,
+                1..=8760,
+                " h",
+            );
         },
     );
     settings_card(ui, None, "Use git", "Tracked / commit information feeds provenance.", |ui| {
-        toggle(ui, true, &mut draft.cfg.provenance.use_git);
+        toggle(ui, "Use git", true, &mut draft.cfg.provenance.use_git);
     });
 
     group_header(ui, "Output");
@@ -2025,7 +2002,7 @@ fn options_form(
         "JSON Lines log",
         "Appends every verdict to this file.",
         |ui| {
-            text_input(ui, &mut draft.jsonl_path, "Off");
+            text_input(ui, "JSON Lines log", &mut draft.jsonl_path, "Off");
         },
     );
     settings_card(
@@ -2034,12 +2011,12 @@ fn options_form(
         "Webhook URL",
         "Posts verdicts at or above the threshold below.",
         |ui| {
-            text_input(ui, &mut draft.webhook_url, "Off");
+            text_input(ui, "Webhook URL", &mut draft.webhook_url, "Off");
         },
     );
     settings_card(ui, None, "Webhook at or above", "", |ui| {
         let mut severity = Some(draft.cfg.output.webhook_min_severity);
-        severity_picker(ui, "webhook_min", &mut severity, false);
+        severity_picker(ui, "webhook_min", "Webhook at or above", &mut severity, false);
         if let Some(severity) = severity {
             draft.cfg.output.webhook_min_severity = severity;
         }
@@ -2058,27 +2035,4 @@ fn options_form(
             }
         },
     );
-}
-
-// Windows path rules (elsewhere `\` isn't a separator), and only Windows uses Explorer.
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explorer_gets_one_quoted_argument_or_nothing_it_could_misread() {
-        assert_eq!(
-            explorer_command_line(Path::new(r"C:\code\a,b\AGENTS.md")).as_deref(),
-            Some(r#"/select,"C:\code\a,b\AGENTS.md""#)
-        );
-        // A quote in the file's name (a WSL share, an archive entry): its folder instead.
-        assert_eq!(
-            explorer_command_line(Path::new(r#"C:\code\AGENTS".md"#)).as_deref(),
-            Some(r#""C:\code""#)
-        );
-        // A quote in the folder's name too: nothing.
-        assert_eq!(explorer_command_line(Path::new(r#"C:\x" C:\evil.exe "\AGENTS.md"#)), None);
-        // A line break would end the command line's argument too.
-        assert_eq!(explorer_command_line(Path::new("C:\\code\\a\nb\\AGENTS.md")), None);
-    }
 }

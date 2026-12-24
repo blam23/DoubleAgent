@@ -1,20 +1,25 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod desktop;
 mod icon;
 mod listing;
 mod options;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod views;
 mod widgets;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
+use desktop::Desktop;
 use doubleagent::config::{Config, GuiTheme};
 use doubleagent::engine::{Engine, RunOptions, ScanProgress};
 use doubleagent::ml::MlEngine;
 use doubleagent::model::{Report, Severity};
 use doubleagent::scanner::Matcher;
-use doubleagent::startup;
 use doubleagent::store::Store;
 use doubleagent::watch::{self, WatchCommand};
 use eframe::egui;
@@ -67,10 +72,15 @@ enum Tab {
     Options,
 }
 
+/// IDs of the tray menu's items.
+const MENU_SHOW: &str = "show";
+const MENU_SCAN: &str = "scan";
+const MENU_PAUSE: &str = "pause";
+const MENU_QUIT: &str = "quit";
+
 struct TrayHandle {
     icon: TrayIcon,
     pause_item: MenuItem,
-    ids: [MenuId; 4],
     shown: Option<Status>,
 }
 
@@ -89,26 +99,11 @@ pub(crate) type MlStates = (
     doubleagent::ml::ModelState,
 );
 
-/// States without hashing the 346 MB Tier 2 model on the UI thread: it counts as installed when
-/// its files exist, and `spawn_ml_states_check` replaces that with the verified state.
-fn quick_ml_states() -> MlStates {
-    use doubleagent::ml::ModelState;
-    let tier2 = if doubleagent::ml::resolve_default_tier2_paths().is_some() {
-        ModelState::UpToDate
-    } else {
-        ModelState::Missing
-    };
-    (doubleagent::ml::tier1a_state(), doubleagent::ml::tier1b_state(), tier2)
-}
-
-fn spawn_ml_states_check() -> Receiver<MlStates> {
+fn spawn_ml_states_check(desktop: &Arc<dyn Desktop>) -> Receiver<MlStates> {
     let (tx, rx) = mpsc::channel();
+    let desktop = Arc::clone(desktop);
     thread::spawn(move || {
-        let _ = tx.send((
-            doubleagent::ml::tier1a_state(),
-            doubleagent::ml::tier1b_state(),
-            doubleagent::ml::tier2_state(),
-        ));
+        let _ = tx.send(desktop.ml_states());
     });
     rx
 }
@@ -155,6 +150,9 @@ struct DoubleAgentApp {
     allow_exit: bool,
     monitor: Monitor,
     tray: Option<TrayHandle>,
+    /// Closing the window hides it, as the tray icon can bring it back.
+    close_to_tray: bool,
+    desktop: Arc<dyn Desktop>,
     tray_events: Receiver<TrayEvent>,
     config_path: PathBuf,
     /// `config_path` is the per-user default, so `rules.d` beside it counts.
@@ -191,7 +189,90 @@ struct DoubleAgentApp {
     preview_ml: Arc<Mutex<Option<Arc<MlEngine>>>>,
 }
 
+/// Everything the app starts from, with its monitor already running.
+struct Launch {
+    cfg: Config,
+    config_path: PathBuf,
+    default_config: bool,
+    db_path: PathBuf,
+    cli_paths: Vec<PathBuf>,
+    reports: Vec<Report>,
+    monitor: Monitor,
+}
+
+impl Launch {
+    fn new(cfg: Config, config_path: PathBuf, default_config: bool, db_path: PathBuf, cli_paths: Vec<PathBuf>) -> Result<Self> {
+        let reports = Store::open(&db_path)?.latest_reports(Severity::Info)?;
+        let monitor = spawn_monitor(&cfg, &db_path, roots(&cli_paths, &cfg)?)?;
+        Ok(Self {
+            cfg,
+            config_path,
+            default_config,
+            db_path,
+            cli_paths,
+            reports,
+            monitor,
+        })
+    }
+}
+
+/// Fonts, icons and both themes.
+fn install_look(ctx: &egui::Context, theme: GuiTheme) {
+    let icons = theme::install(ctx, theme);
+    widgets::set_fluent_icons(ctx, icons);
+}
+
 impl DoubleAgentApp {
+    /// The app without a tray icon or a backdrop, which need a real window.
+    fn new(launch: Launch, desktop: Arc<dyn Desktop>, tray_events: Receiver<TrayEvent>, status: String) -> Self {
+        let show_on_start = launch.cfg.gui.show_ui_on_startup;
+        let mut app = Self {
+            reports: launch.reports,
+            selected: None,
+            verdict_view: listing::ListView::default(),
+            quarantine_view: listing::ListView::default(),
+            review_only: false,
+            tab: Tab::Verdicts,
+            status,
+            scanning: true,
+            scan_progress: None,
+            full_scan: false,
+            paused: false,
+            monitor_alive: true,
+            unread: false,
+            visible: show_on_start,
+            offscreen: !show_on_start,
+            allow_exit: false,
+            monitor: launch.monitor,
+            tray: None,
+            close_to_tray: false,
+            tray_events,
+            config_path: launch.config_path,
+            default_config: launch.default_config,
+            db_path: launch.db_path,
+            cli_paths: launch.cli_paths,
+            draft: options::Draft::new(&launch.cfg),
+            applied_theme: launch.cfg.gui.theme,
+            cfg: launch.cfg,
+            options_note: None,
+            quarantine: Vec::new(),
+            confirm_restore: None,
+            quarantine_note: None,
+            backdrop: false,
+            ml_download: None,
+            ml_states: desktop.quick_ml_states(),
+            ml_states_rx: Some(spawn_ml_states_check(&desktop)),
+            desktop,
+            detail_tab: DetailTab::Overview,
+            file_only_flagged: false,
+            file_preview: None,
+            preview_pending: None,
+            preview_ml: Arc::new(Mutex::new(None)),
+        };
+        app.refresh_quarantine();
+        app
+    }
+
     fn status(&self) -> Status {
         if !self.monitor_alive || self.paused {
             Status::Stopped
@@ -256,7 +337,7 @@ impl DoubleAgentApp {
         if let Some(rx) = &self.ml_download {
             if let Ok(result) = rx.try_recv() {
                 self.ml_download = None;
-                self.ml_states_rx = Some(spawn_ml_states_check());
+                self.ml_states_rx = Some(spawn_ml_states_check(&self.desktop));
                 match result {
                     Ok(msg) => {
                         self.reset_previews();
@@ -284,17 +365,12 @@ impl DoubleAgentApp {
     }
 
     fn menu_action(&mut self, id: &MenuId, ctx: &egui::Context) {
-        let Some(ids) = self.tray.as_ref().map(|t| t.ids.clone()) else {
-            return;
-        };
-        if *id == ids[0] {
-            self.show_window(ctx);
-        } else if *id == ids[1] {
-            self.scan_now();
-        } else if *id == ids[2] {
-            self.set_paused(!self.paused);
-        } else if *id == ids[3] {
-            self.quit(ctx);
+        match id.0.as_str() {
+            MENU_SHOW => self.show_window(ctx),
+            MENU_SCAN => self.scan_now(),
+            MENU_PAUSE => self.set_paused(!self.paused),
+            MENU_QUIT => self.quit(ctx),
+            _ => {}
         }
     }
 
@@ -427,44 +503,9 @@ impl DoubleAgentApp {
         let (tx, rx) = mpsc::channel();
         self.ml_download = Some(rx);
         self.options_note = Some((true, "Downloading & verifying ML model(s) from Hugging Face…".into()));
+        let desktop = Arc::clone(&self.desktop);
         thread::spawn(move || {
-            let res: Result<String> = (|| match tier {
-                MlDownloadTier::Tier1a => {
-                    let (path, model, downloaded) = doubleagent::ml::download_default_model(None, true)?;
-                    Ok(format!(
-                        "Tier 1A {} ({}) ready at {}",
-                        if downloaded { "updated" } else { "verified" },
-                        model.model_id,
-                        path.display()
-                    ))
-                }
-                MlDownloadTier::Tier1b => {
-                    let (mp, _, downloaded) = doubleagent::ml::download_onnx_model(None, true)?;
-                    Ok(format!(
-                        "Tier 1B ONNX model {} at {}",
-                        if downloaded { "updated" } else { "verified" },
-                        mp.display()
-                    ))
-                }
-                MlDownloadTier::Tier2 => {
-                    let (mp, _, downloaded) = doubleagent::ml::download_tier2_model(None, true)?;
-                    Ok(format!(
-                        "Tier 2 ONNX model {} at {}",
-                        if downloaded { "updated" } else { "verified" },
-                        mp.display()
-                    ))
-                }
-                MlDownloadTier::All => {
-                    let (_, m1, _) = doubleagent::ml::download_default_model(None, true)?;
-                    let (mp, _, _) = doubleagent::ml::download_onnx_model(None, true)?;
-                    Ok(format!(
-                        "Tier 1A ({}) and Tier 1B ONNX ({}) downloaded & verified",
-                        m1.model_id,
-                        mp.file_name().unwrap_or_default().to_string_lossy()
-                    ))
-                }
-            })();
-            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(desktop.download_models(tier).map_err(|e| format!("{e:#}")));
             ctx.request_repaint();
         });
     }
@@ -480,7 +521,7 @@ impl DoubleAgentApp {
         }
         doubleagent::config::write_private(&self.config_path, cfg.to_toml()?.as_bytes())
             .with_context(|| format!("writing {}", self.config_path.display()))?;
-        startup::set_enabled(cfg.gui.run_on_startup, &std::env::current_exe()?)?;
+        self.desktop.set_run_on_startup(cfg.gui.run_on_startup)?;
         let roots = roots(&self.cli_paths, &cfg)?;
         let monitor = spawn_monitor(&cfg, &self.db_path, roots)?;
         let _ = std::mem::replace(&mut self.monitor, monitor).commands.send(WatchCommand::Quit);
@@ -518,7 +559,7 @@ impl eframe::App for DoubleAgentApp {
         if cfg!(windows) && self.backdrop {
             self.backdrop = theme::apply_backdrop(&*frame, ctx.theme() == egui::Theme::Dark);
         }
-        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_exit && self.tray.is_some() {
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_exit && self.close_to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.visible = false;
@@ -541,10 +582,10 @@ fn tray_icon_for(status: Status) -> Result<Icon> {
 
 fn make_tray(events: Sender<TrayEvent>, ctx: egui::Context) -> Result<TrayHandle> {
     let menu = Menu::new();
-    let show = MenuItem::with_id("show", "Show UI", true, None);
-    let scan = MenuItem::with_id("scan", "Scan now", true, None);
-    let pause = MenuItem::with_id("pause", "Pause monitoring", true, None);
-    let quit = MenuItem::with_id("quit", "Quit", true, None);
+    let show = MenuItem::with_id(MENU_SHOW, "Show UI", true, None);
+    let scan = MenuItem::with_id(MENU_SCAN, "Scan now", true, None);
+    let pause = MenuItem::with_id(MENU_PAUSE, "Pause monitoring", true, None);
+    let quit = MenuItem::with_id(MENU_QUIT, "Quit", true, None);
     menu.append_items(&[&show, &scan, &pause, &quit])?;
 
     // Only a completed left click opens the window; hover, move and button-down events are ignored.
@@ -578,11 +619,9 @@ fn make_tray(events: Sender<TrayEvent>, ctx: egui::Context) -> Result<TrayHandle
         .with_tooltip("DoubleAgent · monitoring")
         .with_icon(tray_icon_for(Status::Running)?)
         .build()?;
-    let ids = [show.id().clone(), scan.id().clone(), pause.id().clone(), quit.id().clone()];
     Ok(TrayHandle {
         icon,
         pause_item: pause,
-        ids,
         shown: Some(Status::Running),
     })
 }
@@ -724,18 +763,15 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let (cfg, config_path) = Config::load(args.config.as_deref())?;
     let db_path = args.db.unwrap_or_else(doubleagent::config::default_db_path);
-    let store = Store::open(&db_path)?;
-    let reports = store.latest_reports(Severity::Info)?;
+    let desktop: Arc<dyn Desktop> = Arc::new(desktop::System);
+    let launch = Launch::new(cfg, config_path, args.config.is_none(), db_path, args.paths)?;
     // Let editor integrations see this app's verdicts. If a daemon already owns the port, that is fine.
-    let _ = doubleagent::service::start(db_path.clone());
-    let monitor = spawn_monitor(&cfg, &db_path, roots(&args.paths, &cfg)?)?;
+    let _ = doubleagent::service::start(launch.db_path.clone());
 
     // Keep the startup shortcut in line with the setting (and pointing at this executable).
     // Debug builds leave it alone so a dev build never registers itself.
     if !cfg!(debug_assertions) {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = startup::set_enabled(cfg.gui.run_on_startup, &exe);
-        }
+        let _ = desktop.set_run_on_startup(launch.cfg.gui.run_on_startup);
     }
 
     let options = eframe::NativeOptions {
@@ -744,13 +780,13 @@ fn main() -> Result<()> {
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([820.0, 560.0])
             .with_transparent(theme::BACKDROP_PLATFORM)
-            .with_visible(cfg.gui.show_ui_on_startup),
+            .with_visible(launch.cfg.gui.show_ui_on_startup),
         // The OS backdrop only shows through the OpenGL surface; wgpu's is opaque on Windows.
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     let mut options = options;
-    if !cfg.gui.show_ui_on_startup {
+    if !launch.cfg.gui.show_ui_on_startup {
         // eframe shows the window for its first frame regardless; keep that frame off-screen.
         options.viewport = options.viewport.with_position([-30000.0, -30000.0]);
     }
@@ -761,14 +797,11 @@ fn main() -> Result<()> {
             height: icon.height,
         }));
     }
-    let show_on_start = cfg.gui.show_ui_on_startup;
     eframe::run_native(
         "DoubleAgent",
         options,
         Box::new(move |cc| {
-            let theme_choice = cfg.gui.theme;
-            let icons = theme::install(&cc.egui_ctx, theme_choice);
-            widgets::set_fluent_icons(&cc.egui_ctx, icons);
+            install_look(&cc.egui_ctx, launch.cfg.gui.theme);
             let dark = cc.egui_ctx.theme() == egui::Theme::Dark;
             let backdrop = theme::BACKDROP_PLATFORM && theme::apply_backdrop(cc, dark);
             let (event_tx, tray_events) = mpsc::channel();
@@ -780,49 +813,11 @@ fn main() -> Result<()> {
                     None
                 }
             };
-            let mut app = Box::new(DoubleAgentApp {
-                reports,
-                selected: None,
-                verdict_view: listing::ListView::default(),
-                quarantine_view: listing::ListView::default(),
-                review_only: false,
-                tab: Tab::Verdicts,
-                status,
-                scanning: true,
-                scan_progress: None,
-                full_scan: false,
-                paused: false,
-                monitor_alive: true,
-                unread: false,
-                visible: show_on_start,
-                offscreen: !show_on_start,
-                allow_exit: false,
-                monitor,
-                tray,
-                tray_events,
-                config_path,
-                default_config: args.config.is_none(),
-                db_path,
-                cli_paths: args.paths,
-                draft: options::Draft::new(&cfg),
-                cfg,
-                options_note: None,
-                quarantine: Vec::new(),
-                confirm_restore: None,
-                quarantine_note: None,
-                applied_theme: theme_choice,
-                backdrop,
-                ml_download: None,
-                ml_states: quick_ml_states(),
-                ml_states_rx: Some(spawn_ml_states_check()),
-                detail_tab: DetailTab::Overview,
-                file_only_flagged: false,
-                file_preview: None,
-                preview_pending: None,
-                preview_ml: Arc::new(Mutex::new(None)),
-            });
-            app.refresh_quarantine();
-            Ok(app)
+            let mut app = DoubleAgentApp::new(launch, desktop, tray_events, status);
+            app.close_to_tray = tray.is_some();
+            app.tray = tray;
+            app.backdrop = backdrop;
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;

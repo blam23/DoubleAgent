@@ -62,6 +62,7 @@ uds_windows = "1.2.1"
 winresource = "0.1"
 
 [dev-dependencies]
+egui_kittest = { version = "0.37.0", default-features = false, features = ["eframe", "wgpu"] }
 tempfile = "3"
 
 [profile.release]
