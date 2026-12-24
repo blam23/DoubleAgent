@@ -4,13 +4,13 @@ DoubleAgent offers four ways to monitor and review agent files continuously: the
 
 ## Desktop app (`doubleagent-gui`)
 
-> **Status:** Experimental and **Windows-only** for now. It builds on Linux and macOS but is untested there, so non-Windows release archives omit it. `watch`, `daemon`, and `tui` work on all platforms.
+> **Status:** Experimental, and new on Linux and macOS: it is tested there automatically, but has seen little everyday use. `watch`, `daemon`, and `tui` work on all platforms.
 
 `doubleagent-gui` is a native desktop application built with `eframe`/`egui` (OpenGL) styled after Windows Fluent Design (WinUI 3):
 - On Windows 11 it uses Segoe UI Variable, Segoe Fluent Icons, the system accent color, and the Mica backdrop (solid background on Windows 10).
 - Shares the same scanner library, config file, and SQLite database as the CLI.
 - Displays live verdicts, findings, and quarantine records (sortable and filterable by time period), supports on-demand scans, pause/resume, trusting repositories, and restoring quarantined files.
-- Stays in the **system tray** when closed. The tray icon shows a live status dot: **green** while monitoring, **yellow** for unread alerts, **red** when paused or stopped. Left-click (or right-click → **Show UI**) reopens the window.
+- Stays in the **system tray** when closed. The tray icon shows a live status dot: **green** while monitoring, **yellow** for unread alerts, **red** when paused or stopped. Left-click (or right-click → **Show UI**) reopens the window. On a Linux desktop without a tray (GNOME needs an extension such as AppIndicator), closing the window quits the app instead, and it never starts hidden.
 - Built-in **Settings** page edits, imports, exports, or resets `config.toml` and restarts the watcher automatically, including downloading/verifying Tier 1A, Tier 1B, and optional Tier 2 ONNX models and tuning Tier 2 escalation thresholds.
 
 ### GUI config (`[gui]`)

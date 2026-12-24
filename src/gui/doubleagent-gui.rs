@@ -4,6 +4,7 @@ mod desktop;
 mod icon;
 mod listing;
 mod options;
+mod selftest;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]
@@ -38,6 +39,9 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long)]
     db: Option<PathBuf>,
+    /// Start, save a picture of the window after the first scan, and quit.
+    #[arg(long, value_name = "PNG", hide = true)]
+    self_test: Option<PathBuf>,
     paths: Vec<PathBuf>,
 }
 
@@ -150,8 +154,8 @@ struct DoubleAgentApp {
     allow_exit: bool,
     monitor: Monitor,
     tray: Option<TrayHandle>,
-    /// Closing the window hides it, as the tray icon can bring it back.
-    close_to_tray: bool,
+    /// There is a tray icon, so closing the window only hides it.
+    has_tray: bool,
     desktop: Arc<dyn Desktop>,
     tray_events: Receiver<TrayEvent>,
     config_path: PathBuf,
@@ -245,7 +249,7 @@ impl DoubleAgentApp {
             allow_exit: false,
             monitor: launch.monitor,
             tray: None,
-            close_to_tray: false,
+            has_tray: false,
             tray_events,
             config_path: launch.config_path,
             default_config: launch.default_config,
@@ -559,7 +563,7 @@ impl eframe::App for DoubleAgentApp {
         if cfg!(windows) && self.backdrop {
             self.backdrop = theme::apply_backdrop(&*frame, ctx.theme() == egui::Theme::Dark);
         }
-        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_exit && self.close_to_tray {
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_exit && self.has_tray && self.desktop.shows_tray_icons() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.visible = false;
@@ -770,7 +774,8 @@ fn main() -> Result<()> {
 
     // Keep the startup shortcut in line with the setting (and pointing at this executable).
     // Debug builds leave it alone so a dev build never registers itself.
-    if !cfg!(debug_assertions) {
+    // A self-test leaves it alone too: it has a config of its own.
+    if !cfg!(debug_assertions) && args.self_test.is_none() {
         let _ = desktop.set_run_on_startup(launch.cfg.gui.run_on_startup);
     }
 
@@ -797,6 +802,8 @@ fn main() -> Result<()> {
             height: icon.height,
         }));
     }
+    let outcome = args.self_test.as_ref().map(|_| Arc::new(Mutex::new(selftest::Outcome::default())));
+    let for_app = outcome.clone();
     eframe::run_native(
         "DoubleAgent",
         options,
@@ -814,12 +821,22 @@ fn main() -> Result<()> {
                 }
             };
             let mut app = DoubleAgentApp::new(launch, desktop, tray_events, status);
-            app.close_to_tray = tray.is_some();
+            app.has_tray = tray.is_some();
+            // Started hidden, but nothing could bring the window back.
+            if !app.visible && !(app.has_tray && app.desktop.shows_tray_icons()) {
+                app.show_window(&cc.egui_ctx);
+            }
             app.tray = tray;
             app.backdrop = backdrop;
-            Ok(Box::new(app))
+            Ok(match for_app {
+                Some(outcome) => Box::new(selftest::SelfTest::new(app, outcome)),
+                None => Box::new(app),
+            })
         }),
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
-    Ok(())
+    match (&outcome, &args.self_test) {
+        (Some(outcome), Some(png)) => selftest::finish(outcome, png),
+        _ => Ok(()),
+    }
 }

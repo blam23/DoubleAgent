@@ -264,6 +264,16 @@ fn closing_hides_the_window_and_the_tray_brings_it_back() {
 }
 
 #[test]
+fn closing_the_window_quits_where_there_is_no_tray() {
+    let mut g = Gui::open(&[("CLAUDE.md", BENIGN)]);
+    g.desktop.no_tray.store(true, std::sync::atomic::Ordering::Relaxed);
+    g.take_window_commands();
+    g.close_window();
+    let sent = g.take_window_commands();
+    assert!(!sent.iter().any(|c| matches!(c, ViewportCommand::CancelClose)), "{sent:?}");
+}
+
+#[test]
 fn a_message_is_centred_in_its_bar() {
     let long = "The server could not be reached. ".repeat(12);
     let mut g = Gui::open_with(&[("CLAUDE.md", BENIGN)], SMALLEST, |_| {});

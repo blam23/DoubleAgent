@@ -25,6 +25,7 @@ use eframe::egui::{self, accessibility::is_input, Key, Modifiers, OutputCommand,
 use egui_kittest::kittest::NodeT;
 use egui_kittest::{Harness, Node};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +43,8 @@ pub struct FakeDesktop {
     calls: Mutex<Vec<String>>,
     /// The file the next dialog returns; `None` cancels it.
     pub dialog: Mutex<Option<PathBuf>>,
+    /// A desktop without a tray.
+    pub no_tray: AtomicBool,
     /// The error a model download ends with, if any.
     pub download_error: Mutex<Option<String>>,
 }
@@ -83,6 +86,10 @@ impl Desktop for FakeDesktop {
     fn set_run_on_startup(&self, enabled: bool) -> Result<()> {
         self.record(format!("run on startup {enabled}"));
         Ok(())
+    }
+
+    fn shows_tray_icons(&self) -> bool {
+        !self.no_tray.load(Ordering::Relaxed)
     }
 
     // Not what is installed on this machine, so a test sees the same page everywhere.
@@ -155,7 +162,7 @@ impl Gui {
             .build_eframe(move |cc| {
                 install_look(&cc.egui_ctx, theme);
                 let mut app = DoubleAgentApp::new(launch, for_app, tray_events, "Starting monitor…".into());
-                app.close_to_tray = true;
+                app.has_tray = true;
                 app
             });
         let mut gui = Gui {

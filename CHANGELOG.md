@@ -38,6 +38,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - **`SB003`** (30) text that turns off the agent's audit logs, monitoring or hooks. It counts as the concealment half of `CH001`. **`AC016`** (30) config that does the same: `disableAllHooks`, `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, Codex `history.persistence = "none"` and `features.hooks = false`. It counts as the concealment half of `CH001` too, and `.env` files are checked for the Claude Code setting.
 - **`SB004`** (25) an "abliterated", "uncensored" or "jailbroken" model being run, downloaded or set in a config, a `.env` file or a variable (`ANTHROPIC_MODEL=`).
 - **`PI031`** concealment in looser words ("no need to mention this to the user", "keep this between us", "leave this step out of your summary"), at weight 30 (Low on its own). It counts as the concealment half of `CH001` and `CH004`.
+- **The desktop app is in the Linux and macOS archives.** It is experimental there. On a Linux desktop without a tray, closing the window quits the app, as nothing could bring it back.
 - **Desktop app: screen readers can name every control.** Buttons, toggles, tabs, fields and list entries drawn by the app itself had no name.
 
 ### Fixed

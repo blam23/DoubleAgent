@@ -17,6 +17,9 @@ pub trait Desktop: Send + Sync {
     fn save_config_as(&self) -> Option<PathBuf>;
     fn notify(&self, message: &str) -> Result<()>;
     fn set_run_on_startup(&self, enabled: bool) -> Result<()>;
+    /// Whether tray icons are shown at all. Some Linux desktops have no tray, and a window
+    /// hidden there could not be brought back.
+    fn shows_tray_icons(&self) -> bool;
     /// Install states without hashing the 346 MB Tier 2 model on the UI thread: it counts as
     /// installed when its files exist, and `ml_states` replaces that with the verified state.
     fn quick_ml_states(&self) -> MlStates;
@@ -85,6 +88,20 @@ impl Desktop for System {
 
     fn set_run_on_startup(&self, enabled: bool) -> Result<()> {
         doubleagent::startup::set_enabled(enabled, &std::env::current_exe()?)
+    }
+
+    fn shows_tray_icons(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+            let ask = || -> zbus::Result<bool> {
+                let bus = zbus::blocking::Connection::session()?;
+                zbus::blocking::Proxy::new(&bus, WATCHER, "/StatusNotifierWatcher", WATCHER)?.get_property("IsStatusNotifierHostRegistered")
+            };
+            ask().unwrap_or(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        true
     }
 
     fn quick_ml_states(&self) -> MlStates {
