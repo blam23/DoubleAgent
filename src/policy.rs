@@ -6,6 +6,7 @@ use notify_rust::Notification;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::{app_dir, Config};
 use crate::model::Report;
@@ -36,7 +37,7 @@ pub fn apply(report: &mut Report, cfg: &Config, store: &Store, fresh: bool) -> V
         }
     }
     if fresh && cfg.policy.hook_at.map(|t| sev >= t).unwrap_or(false) && !cfg.policy.hook_command.is_empty() {
-        match run_hook(&cfg.policy.hook_command, report) {
+        match run_hook(&cfg.policy.hook_command, report, HOOK_WAIT) {
             Ok(()) => done.push("hook ran".to_string()),
             Err(e) => done.push(format!("hook failed: {e}")),
         }
@@ -132,7 +133,10 @@ mod toast_app {
     }
 }
 
-fn run_hook(cmd: &[String], report: &Report) -> Result<()> {
+/// How long a scan waits for one hook.
+const HOOK_WAIT: Duration = Duration::from_secs(60);
+
+fn run_hook(cmd: &[String], report: &Report, wait: Duration) -> Result<()> {
     let (prog, args) = cmd.split_first().context("empty hook_command")?;
     let mut child = Command::new(prog)
         .args(args)
@@ -146,9 +150,23 @@ fn run_hook(cmd: &[String], report: &Report) -> Result<()> {
         .spawn()
         .with_context(|| format!("starting {prog}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(serde_json::to_string(report)?.as_bytes());
+        // From a thread: a hook that doesn't read its input would block a large write.
+        let json = serde_json::to_string(report)?;
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(json.as_bytes());
+        });
     }
-    let st = child.wait()?;
+    // The monitor waits for its hooks, but not forever. A slow one keeps running.
+    let until = Instant::now() + wait;
+    let st = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= until {
+            bail!("still running after {} s; not waiting for it", wait.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     if !st.success() {
         bail!("exited with {st}");
     }
@@ -231,6 +249,17 @@ fn reserve(dir: &Path, stem: &str) -> Result<PathBuf> {
     bail!("no free name for {stem} in {}", dir.display())
 }
 
+/// `name` cut so that the stored name, which is longer, still fits a file system's limit (255
+/// bytes or characters): a long name must not keep a file out of quarantine. The full path is
+/// kept in the store.
+fn short_name(name: &str) -> &str {
+    let mut end = name.len().min(120);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, report: &Report, manual: bool) -> Result<(i64, PathBuf)> {
     if let Some(archive) = &report.context.archive {
         bail!("inside archive {}; quarantine or delete the archive itself", archive.display());
@@ -252,7 +281,7 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let stem = format!("{stamp}-{}-{name}", &expected_sha[..12]);
+    let stem = format!("{stamp}-{}-{}", &expected_sha[..12], short_name(&name));
     let dest = reserve(&dir, &stem)?;
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     // A link is moved as a link, which only a rename does: the cross-volume copy would store
@@ -477,6 +506,35 @@ mod tests {
             Some(Severity::High),
             "the reason is kept with the entry"
         );
+    }
+
+    #[test]
+    fn a_long_name_does_not_prevent_quarantine() {
+        assert_eq!(short_name("AGENTS.md"), "AGENTS.md");
+        assert!(short_name(&"\u{e9}".repeat(120)).len() <= 120);
+        let mut f = fixture();
+        let long = PathBuf::from(format!(r"{}{}", if cfg!(windows) { r"\\?\" } else { "" }, f.file.display()))
+            .with_file_name(format!("{}.mdc", "x".repeat(240)));
+        std::fs::rename(&f.file, &long).unwrap();
+        f.file = long;
+        let r = report(&f, Severity::High);
+        let (id, _) = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+        assert!(!f.file.exists());
+        assert_eq!(restore(id, &f.store).unwrap(), f.file);
+    }
+
+    #[test]
+    fn a_hook_that_does_not_finish_is_not_waited_for() {
+        let f = fixture();
+        let r = report(&f, Severity::High);
+        let cmd: Vec<String> = if cfg!(windows) {
+            ["ping", "-n", "6", "127.0.0.1"].map(String::from).to_vec()
+        } else {
+            ["sleep", "5"].map(String::from).to_vec()
+        };
+        let start = Instant::now();
+        let e = run_hook(&cmd, &r, Duration::from_millis(300)).unwrap_err().to_string();
+        assert!(e.contains("still running") && start.elapsed() < Duration::from_secs(4), "{e}");
     }
 
     #[test]

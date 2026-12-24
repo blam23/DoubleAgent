@@ -644,6 +644,7 @@ impl MlEngine {
             ),
             halved_by_section: false,
             omitted: 0,
+            evidence: String::new(),
             file: None,
         }
     }
@@ -764,6 +765,7 @@ mod tests {
             reason: "test".to_string(),
             halved_by_section: false,
             omitted: 0,
+            evidence: String::new(),
             file: None,
         }
     }

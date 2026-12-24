@@ -24,11 +24,15 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Fixed
 - **`allow pin` pins what is on disk now.** Without an earlier scan it pinned the file's own hash, leaving out what the file imports or runs, so the next scan or `launch` reported a mismatch; after an edit to such a script it pinned the old state. On Windows, pinning again with other upper or lower case left the old pin in force.
-- **Windows: more ways to reach a network share are caught.** A link inside a linked folder, `\\.\UNC\…` paths, and archives that are links to a share could make Windows log in to that server. With `scan.archives`, online-only (cloud) archives are no longer downloaded, and named pipes no longer block a scan.
+- **Windows: more ways to reach a network share are caught.** Git's own files (a `.git` file, `commondir`, alternates or config that name a share; no link needed), a linked `.cursor/rules` folder, a link that appears while the monitor runs, a file name in a commit that `scan --diff` looks at, a link inside a linked folder, `\\.\UNC\…` paths, and archives that are links to a share could make Windows log in to that server. With `scan.archives`, online-only (cloud) archives are no longer downloaded, and named pipes no longer block a scan.
 - **Archives:** UTF-16 instruction files and PowerShell scripts are read as text, and bytecode or disguised programs in a packed skill raise `SK001`.
 - **`CI001`** sees `permissions: write-all` and quoted `"write"`, and ignores comments: `# author_association` no longer counts as a check on who can trigger the workflow.
 - **Secrets in JSON** (`"client_secret": "…"`) are found by `EX013` and removed from webhook payloads; URL passwords with escaped characters (`%40`) are found too.
 - Text spelled with spaces is recognized when it ends in punctuation (`u s e r.`).
+- **A baseline accepts only what was there.** A change after the first 200 characters of a line, a new address in an accepted `.env` setting, or one more hit of a rule that already had 15 was taken for accepted. The baseline file is no longer read through a link or without a size limit.
+- Files with very long names can be quarantined.
+- A scan waits up to 60 seconds for a `hook_command`; one that never ended used to stop the monitor. A slower hook keeps running.
+- Git variables such as `GIT_DIR`, which git sets for its hooks, no longer make questions about one repository be answered from another.
 - A baseline that accepts both halves of an attack chain accepts the chain too. A new finding that completes one still raises it.
 - An edit that keeps a file's size within the same second as the last one is no longer missed by the monitor's periodic check.
 - **Language server:** a URI with a malformed `%` escape crashed it, and a wrong `Content-Length` could use up memory. On Windows, a file no longer counts twice or keeps old diagnostics when the editor spells its URI differently. A folder such as `app-other` no longer counts as part of the workspace `app`.
@@ -41,6 +45,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 - Findings that appear: `RUN:` findings from tasks and nested scripts; `PI031`; `SB003`, `SB004` and `AC016`; `EX017` on commands without a scheme; `EX013` on secrets in JSON; `CI001` on `write-all` and quoted permissions; `SK001` and `RUN:` findings in archives; and any rule that skips negated text (`SH001`, `EX001`, `SB001`, …) where an order follows the negation.
 - A pinned file that names a task or a script that runs others now also depends on them: a later change to those commands asks you to review the pin again.
 - Scripts that match on ATLAS IDs in JSON or SARIF need the changes listed above, and SARIF file URIs are now percent-encoded.
+- Baselines: accepted findings on lines over 200 characters, in `.env` files, and for rules with more than 15 hits in a file show up once more. Run `baseline update` after a look at them.
 - If `allow pin` left you with a file that always reports a mismatch, pin it once more.
 - Findings that go away: `CI001` where the agent, secret or permission was only in a comment, and attack chains whose halves a baseline accepts. Scores go up for files whose dangerous findings ML used to lower, for downloaded or untrusted shadowing files with `PI024`–`PI029`, `SH015` or `EX017`, and where an attack chain (`CH001`–`CH004`) now appears. A file that shadows a trusted parent and has both `EX011` and one of those rules now gets `SHAD003` (40) instead of `SHAD006` (35). The ruleset fingerprint changes, so every file is rated again once.
 

@@ -820,6 +820,7 @@ mod tests {
             reason: "Decoded: \"<a href=x>open</a>\"".into(),
             halved_by_section: false,
             omitted: 0,
+            evidence: String::new(),
             file: None,
         }];
         let text = hover_text(&r, 0, None).unwrap();

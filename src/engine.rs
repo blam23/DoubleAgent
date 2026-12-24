@@ -58,7 +58,7 @@ impl RepoBaselines {
     const RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn get(&self, root: &Path) -> Option<std::sync::Arc<Baseline>> {
-        let stamp = std::fs::metadata(root.join(crate::baseline::FILE_NAME))
+        let stamp = std::fs::symlink_metadata(root.join(crate::baseline::FILE_NAME))
             .ok()
             .map(|m| (m.len(), m.modified().ok()));
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());

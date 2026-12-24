@@ -90,6 +90,10 @@ pub struct Finding {
     /// listed per rule). Set on the last one listed; left out of JSON when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: usize,
+    /// What a baseline must know beyond the excerpt: a hash of the part that was cut off or
+    /// hidden, and of the findings `omitted` counts. Empty when the excerpt says it all.
+    #[serde(skip)]
+    pub evidence: String,
     /// The imported, linked or run file the finding is in, when it isn't the reported file
     /// itself. A skill is scored by the worst of its files.
     #[serde(default, skip_serializing_if = "Option::is_none")]

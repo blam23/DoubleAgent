@@ -312,6 +312,8 @@ impl Analyzer {
         excerpt: &str,
         reason: String,
     ) -> Finding {
+        const EXCERPT: usize = 200;
+        let shown = text::escape_invisible(excerpt);
         Finding {
             rule_id: format!("{prefix}{}", rule.id),
             atlas: rule.atlas.clone(),
@@ -321,7 +323,12 @@ impl Analyzer {
             severity: self.sev(weight.min(100)),
             line,
             column: col,
-            excerpt: text::clip(&text::escape_invisible(excerpt), 200),
+            evidence: if shown.chars().count() > EXCERPT {
+                crate::baseline::excerpt_hash(&shown)
+            } else {
+                String::new()
+            },
+            excerpt: text::clip(&shown, EXCERPT),
             reason,
             halved_by_section: false,
             omitted: 0,
@@ -621,6 +628,7 @@ impl Analyzer {
         let rank = |i: usize| (std::cmp::Reverse(out[i].weight), out[i].line, i);
         let mut keep = vec![true; out.len()];
         let mut counts = Vec::new();
+        let mut left_out = Vec::new();
         for idx in by_rule.values().filter(|idx| idx.len() > PER_RULE) {
             let mut chosen: Vec<usize> = idx
                 .iter()
@@ -651,10 +659,18 @@ impl Analyzer {
             for &i in idx {
                 keep[i] = chosen.contains(&i);
             }
+            left_out.push((last, idx.iter().copied().filter(|i| !chosen.contains(i)).collect::<Vec<_>>()));
             counts.extend(chosen.iter().map(|&i| (i, if i == last { omitted } else { 0 })));
         }
         for (i, n) in counts {
             out[i].omitted = n;
+        }
+        // The one that counts the omitted ones also stands for them in a baseline, so another
+        // hit past the limit isn't taken for accepted.
+        for (last, dropped) in left_out {
+            let mut keys: Vec<String> = dropped.iter().map(|&i| crate::baseline::finding_hash(&out[i])).collect();
+            keys.sort();
+            out[last].evidence = crate::baseline::excerpt_hash(&format!("{} {}", out[last].evidence, keys.join(" ")));
         }
         let mut k = keep.into_iter();
         out.retain(|_| k.next().unwrap_or(true));

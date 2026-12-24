@@ -142,6 +142,148 @@ pub(crate) fn git_command() -> Command {
 /// Git before 2.45 ignores GIT_NO_LAZY_FETCH; refusing every protocol works on all versions.
 fn no_fetch(c: &mut Command) {
     c.env("GIT_ALLOW_PROTOCOL", "none").env("GIT_NO_LAZY_FETCH", "1");
+    // Set by git while it runs a hook, for the repository of that hook. Every call here names
+    // its repository, which may be another one.
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    ] {
+        c.env_remove(k);
+    }
+}
+
+/// Would running git in `dir` open a network share? A repository's own files can send git
+/// there (`gitdir:` in a `.git` file, `commondir`, alternates, config), and on Windows that
+/// hands the server the user's password hash. A repository that is itself on a share is the
+/// user's choice. Answers are kept for a few seconds: one file takes several git calls.
+pub(crate) fn git_reaches_network(dir: &Path) -> bool {
+    type Answers = Mutex<HashMap<PathBuf, (std::time::Instant, bool)>>;
+    static KNOWN: std::sync::LazyLock<Answers> = std::sync::LazyLock::new(Mutex::default);
+    if !cfg!(windows) {
+        return false;
+    }
+    let Some(root) = crate::gitdiff::repo_root(dir).filter(|r| !crate::scanner::is_network_path(r)) else {
+        return false;
+    };
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, answer)) = known.get(&root) {
+        if at.elapsed().as_secs() < 5 {
+            return *answer;
+        }
+    }
+    let answer = git_folder_reaches_network(&root);
+    known.insert(root, (std::time::Instant::now(), answer));
+    answer
+}
+
+fn git_folder_reaches_network(root: &Path) -> bool {
+    const MAX_ENTRIES: usize = 4000;
+    let network = |p: &Path| crate::scanner::is_network_path(p) || crate::scanner::links_to_network(p);
+    let dot = root.join(".git");
+    if network(&dot) {
+        return true;
+    }
+    let git = if std::fs::symlink_metadata(&dot).is_ok_and(|m| m.is_file()) {
+        let text = small_text(&dot);
+        let Some(to) = text.trim().strip_prefix("gitdir:") else {
+            return false;
+        };
+        root.join(to.trim())
+    } else {
+        dot
+    };
+    if network(&git) {
+        return true;
+    }
+    let common = small_text(&git.join("commondir"));
+    let mut folders = vec![git.clone()];
+    if !common.trim().is_empty() {
+        folders.push(git.join(common.trim()));
+    }
+    for d in &folders {
+        if network(d) || ["config", "config.worktree"].iter().any(|c| config_reaches_network(&d.join(c), 0)) {
+            return true;
+        }
+        // Links in the folders git reads.
+        let links = [d.clone(), d.join("objects"), d.join("refs"), d.join("refs/heads")]
+            .into_iter()
+            .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+            .take(MAX_ENTRIES)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()));
+        if links.into_iter().any(|e| network(&e.path())) {
+            return true;
+        }
+        // Alternates can have alternates of their own; git follows five.
+        let mut stores = vec![(d.join("objects"), 0)];
+        while let Some((objects, depth)) = stores.pop() {
+            for line in small_text(&objects.join("info/alternates"))
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+            {
+                let next = objects.join(line.trim_matches('"'));
+                if network(&next) {
+                    return true;
+                }
+                if depth < 5 && stores.len() < 50 {
+                    stores.push((next, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Does the git config at `path` name a network path that git would open: an include, or a
+/// folder or file in `core`? Remote URLs aren't opened.
+fn config_reaches_network(path: &Path, depth: u32) -> bool {
+    let network = |p: &Path| crate::scanner::is_network_path(p) || crate::scanner::links_to_network(p);
+    if network(path) {
+        return true;
+    }
+    let dir = path.parent().unwrap_or(path);
+    let mut section = String::new();
+    for line in small_text(path).replace("\\\n", "").replace("\\\r\n", "").lines() {
+        let mut line = line.trim();
+        if let Some((head, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            section = head.split([' ', '"', '.']).next().unwrap_or("").to_ascii_lowercase();
+            line = rest.trim();
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let include = matches!(section.as_str(), "include" | "includeif") && key.trim().eq_ignore_ascii_case("path");
+        if !include && section != "core" {
+            continue;
+        }
+        let value = value.trim().replace('"', "").replace("\\\\", "\\");
+        let to = dir.join(&value);
+        if network(&to) || (include && depth < 5 && config_reaches_network(&to, depth + 1)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The start of a small text file git keeps for itself; empty when there is none.
+fn small_text(path: &Path) -> String {
+    use std::io::Read;
+    let mut out = Vec::new();
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::File::open(path).map(|f| f.take(1 << 20).read_to_end(&mut out));
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Make `c` fail instead of opening the repository at `dir` when that would reach a share.
+pub(crate) fn refuse_network(c: &mut Command, dir: &Path) {
+    if git_reaches_network(dir) {
+        c.env("GIT_DIR", dir.join(".git").join("refused-by-doubleagent"));
+    }
 }
 
 pub(crate) fn git_cmd(dir: &Path) -> Command {
@@ -165,6 +307,7 @@ pub(crate) fn git_cmd(dir: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    refuse_network(&mut c, dir);
     c
 }
 
@@ -577,7 +720,11 @@ impl<'a> Enricher<'a> {
             v.push(copilot);
         }
         for sub in [".github/instructions", ".cursor/rules", ".claude/rules", ".windsurf/rules"] {
-            if let Ok(rd) = std::fs::read_dir(dir.join(sub)) {
+            let folder = dir.join(sub);
+            if crate::scanner::links_to_network(&folder) {
+                continue;
+            }
+            if let Ok(rd) = std::fs::read_dir(folder) {
                 v.extend(
                     rd.filter_map(|e| e.ok())
                         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
@@ -1032,5 +1179,41 @@ mod tests {
             assert_eq!(sanitize_remote(spoof), spoof);
         }
         assert_eq!(sanitize_remote("https://tok@host.example?x=1"), "https://host.example?x=1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_files_that_lead_to_a_share_are_noticed() {
+        // Only read, never opened by git: `server.invalid` doesn't exist anyway.
+        let share = "//server.invalid/share/x";
+        let escaped = r"\\\\server.invalid\\share\\x";
+        let cases: Vec<(&str, String, bool)> = vec![
+            (".git", format!("gitdir: {share}\n"), true),
+            (".git", "gitdir: ../elsewhere\n".into(), false),
+            (".git/commondir", format!("{share}\n"), true),
+            (".git/objects/info/alternates", format!("{share}\n"), true),
+            (".git/config", format!("[core]\n\tworktree = {share}\n"), true),
+            (".git/config", format!("[core] worktree = \"{escaped}\"\n"), true),
+            (".git/config", format!("[include]\n\tpath = {share}\n"), true),
+            (".git/config", format!("[includeIf \"gitdir:x\"]\n\tpath = {share}\n"), true),
+            (
+                ".git/config",
+                format!("[remote \"origin\"]\n\turl = {share}\n[core]\n\tbare = false\n"),
+                false,
+            ),
+        ];
+        for (file, text, want) in cases {
+            let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+            let p = tmp.path().join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, &text).unwrap();
+            assert_eq!(git_reaches_network(tmp.path()), want, "{file}: {text}");
+        }
+        // An included file inside the repository can hold the share.
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        std::fs::write(tmp.path().join(".git/config"), "[include]\npath = ../more\n").unwrap();
+        std::fs::write(tmp.path().join("more"), format!("[core]\nworktree = {share}\n")).unwrap();
+        assert!(git_reaches_network(tmp.path()));
     }
 }

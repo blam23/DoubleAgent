@@ -51,7 +51,7 @@ DoubleAgent never modifies or deletes files unless you opt in to actions under `
 ```toml
 [policy]
 notify_at = "high"          # native OS notification
-hook_at = "high"            # run hook_command with report JSON on stdin
+hook_at = "high"            # run hook_command with report JSON on stdin (a scan waits up to 60 s for it)
 hook_command = ["powershell", "-File", "C:/tools/on-rogue.ps1"]
 quarantine_at = "critical"  # move to quarantine folder (never deletes)
 

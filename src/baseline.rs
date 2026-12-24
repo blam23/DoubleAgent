@@ -24,7 +24,8 @@ pub struct Entry {
     /// Repo-relative, `/` separators.
     pub path: String,
     pub rule_id: String,
-    /// First 16 hex digits of SHA-256 over the normalized excerpt.
+    /// First 16 hex digits of SHA-256 over the normalized excerpt, and over what it leaves out
+    /// (see `finding_hash`).
     pub excerpt_hash: String,
 }
 
@@ -49,6 +50,37 @@ pub fn excerpt_hash(excerpt: &str) -> String {
     h[..16].to_string()
 }
 
+/// `excerpt_hash` of a finding, with what its excerpt leaves out (`Finding::evidence`).
+pub fn finding_hash(f: &Finding) -> String {
+    if f.evidence.is_empty() {
+        excerpt_hash(&f.excerpt)
+    } else {
+        excerpt_hash(&format!("{} {}", f.excerpt, f.evidence))
+    }
+}
+
+/// The baseline file of `root` as bytes; None when there is none. Never read through a link,
+/// which could lead anywhere, and only up to a size no baseline reaches.
+pub fn read_file(root: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    const MAX: u64 = 32 * 1024 * 1024;
+    let file = root.join(FILE_NAME);
+    let Ok(meta) = std::fs::symlink_metadata(&file) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        bail!("{} is not a regular file", file.display());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&file)
+        .and_then(|f| f.take(MAX + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("reading {}", file.display()))?;
+    if bytes.len() as u64 > MAX {
+        bail!("{} is larger than {} MB", file.display(), MAX >> 20);
+    }
+    Ok(Some(bytes))
+}
+
 fn entries_for(root: &Path, r: &Report) -> Vec<Entry> {
     let Some(path) = crate::gitdiff::rel_path(root, &r.path) else {
         return vec![];
@@ -58,7 +90,7 @@ fn entries_for(root: &Path, r: &Report) -> Vec<Entry> {
         .map(|f| Entry {
             path: path.clone(),
             rule_id: f.rule_id.clone(),
-            excerpt_hash: excerpt_hash(&f.excerpt),
+            excerpt_hash: finding_hash(f),
         })
         .collect()
 }
@@ -105,7 +137,7 @@ impl Baseline {
             !self.entries.contains(&Entry {
                 path: path.clone(),
                 rule_id: f.rule_id.clone(),
-                excerpt_hash: excerpt_hash(&f.excerpt),
+                excerpt_hash: finding_hash(f),
             })
         });
         before - findings.len()
@@ -144,7 +176,9 @@ impl Baseline {
 /// `Ok(None)` when there is none; `Err` (a warning to show) when it is ignored.
 pub fn committed(root: &Path) -> std::result::Result<Option<Baseline>, String> {
     let file = root.join(FILE_NAME);
-    let Ok(bytes) = std::fs::read(&file) else { return Ok(None) };
+    let Some(bytes) = read_file(root).map_err(|e| format!("{e:#}; ignoring it"))? else {
+        return Ok(None);
+    };
     if !crate::gitdiff::available() || !crate::gitdiff::same_as_head(root, FILE_NAME, &bytes) {
         return Err(format!(
             "{} is not committed or differs from HEAD; ignoring it (commit it to use it)",

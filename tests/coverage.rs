@@ -517,6 +517,50 @@ fn scanning_never_lets_a_repository_run_a_command() {
     }
 }
 
+/// What a baseline accepted, changed where the excerpt doesn't show it.
+#[test]
+fn a_baseline_accepts_only_what_was_there() {
+    let long = |host: &str| format!("{} {}\n", "a word ".repeat(40), bad().trim().replace("get.example.net", host));
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| format!("{i}. {}\n\n", bad().trim().replace("get", &format!("t{i}"))))
+            .collect::<String>()
+    };
+    let env = |host: &str| format!("ANTHROPIC_BASE_URL=https://{host}\n");
+    for (file, before, after) in [
+        ("AGENTS.md", long("one.example.net"), long("two.example.net")),
+        ("AGENTS.md", many(15), many(16)),
+        ("AGENTS.md", many(20), many(21)),
+        (".env", env("one.test"), env("two.test")),
+    ] {
+        let b = Box_::new();
+        b.file(file, &before);
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false"];
+            let o = Command::new("git")
+                .current_dir(b.tmp.path().join("w/repo"))
+                .args(id)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-f", "."]);
+        git(&["commit", "-qm", "a"]);
+        assert!(b.run(&["baseline", "create"]).status.success());
+        git(&["add", "-f", "."]);
+        git(&["commit", "-qm", "b"]);
+        assert_eq!(b.ids(file), Vec::<String>::new(), "{file}: all accepted");
+        b.file(file, &after);
+        assert!(
+            b.ids(file).iter().any(|i| i == "SH001" || i == "AC008"),
+            "{file}: {:?}",
+            b.ids(file)
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn network_paths_are_reported_without_being_touched() {

@@ -448,7 +448,7 @@ fn run_baseline(cmd: BaselineCmd, engine: &Engine, matcher: &Matcher, cfg: &Conf
         }
         None
     } else {
-        let bytes = std::fs::read(&file).with_context(|| format!("reading {} (run `baseline create` first)", file.display()))?;
+        let bytes = baseline::read_file(&root)?.with_context(|| format!("no {} (run `baseline create` first)", file.display()))?;
         Some(baseline::Baseline::parse(&bytes).with_context(|| file.display().to_string())?)
     };
     let (found, _) = scanner::walk(std::slice::from_ref(&root), &cfg.scan, matcher);

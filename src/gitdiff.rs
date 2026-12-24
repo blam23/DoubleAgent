@@ -41,6 +41,12 @@ fn join_raw(root: &Path, raw: &[u8]) -> PathBuf {
     }
 }
 
+/// Is `raw`, a path from a git tree, one that stays below the repository root? A tree can hold
+/// any name: `..`, and on Windows `\\server\share\x` or `C:x`, which would replace the root.
+fn names_a_file_below(raw: &[u8]) -> bool {
+    !raw.split(|b| *b == b'/').any(|part| part == b"..") && !(cfg!(windows) && raw.iter().any(|b| matches!(b, b'\\' | b':')))
+}
+
 /// A path as `scan --diff` compares it: case folded where the file system usually ignores
 /// case (Windows, macOS), so a reference written `Docs/Setup.sh` matches git's `docs/setup.sh`.
 pub fn path_key(p: &Path) -> PathBuf {
@@ -193,6 +199,7 @@ fn hooks_git(root: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    crate::enrich::refuse_network(&mut c, root);
     c
 }
 
@@ -229,13 +236,14 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |p: PathBuf, out: &mut Vec<PathBuf>| {
-        if p.is_file() && seen.insert(path_key(&p)) {
+        // A link to a share isn't followed: the read says why it is skipped.
+        if (scanner::links_to_network(&p) || p.is_file()) && seen.insert(path_key(&p)) {
             out.push(p);
         }
     };
     let mut touched: HashSet<PathBuf> = HashSet::new();
     let mut gone_dirs: Vec<PathBuf> = Vec::new();
-    for c in changes {
+    for c in changes.iter().filter(|c| names_a_file_below(&c.raw)) {
         let path = join_raw(root, &c.raw);
         touched.insert(path_key(&path));
         if c.status != 'D' && matcher.is_candidate(&path) {
@@ -524,6 +532,14 @@ mod tests {
             ],
         );
         assert_eq!(got, [tmp.path().join("AGENTS.md")]);
+    }
+
+    #[test]
+    fn tree_names_stay_below_the_root() {
+        assert!(names_a_file_below(b"a/b..c/AGENTS.md"));
+        assert!(!names_a_file_below(b"a/../../AGENTS.md"));
+        assert_eq!(names_a_file_below(br"\\server\share\AGENTS.md"), !cfg!(windows));
+        assert_eq!(names_a_file_below(b"C:/x/AGENTS.md"), !cfg!(windows));
     }
 
     #[test]

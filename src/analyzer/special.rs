@@ -369,7 +369,10 @@ impl Analyzer {
     pub(super) fn analyze_env(&self, raw: &str, out: &mut Vec<Finding>) {
         for (line, k, v) in env_lines(raw).into_iter().filter(|(_, k, v)| env_matters(k, v)) {
             let id = if hijack(&k, &v) { "AC010" } else { "AC008" };
-            out.push(self.found("", id, 0, Some(line), None, &format!("{k}=[REDACTED]"), ""));
+            let mut f = self.found("", id, 0, Some(line), None, &format!("{k}=[REDACTED]"), "");
+            // The value isn't shown, but accepting one address doesn't accept another.
+            f.evidence = crate::baseline::excerpt_hash(&super::agentconfig::without_userinfo(&v));
+            out.push(f);
         }
     }
 

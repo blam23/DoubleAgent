@@ -302,7 +302,8 @@ fn loaded_folder(dir: &Path) -> bool {
 /// An existing `target` folder without the marks of a build: no cache tag inside and no
 /// Cargo, Maven, sbt or Leiningen project beside it.
 fn not_build_output(dir: &Path) -> bool {
-    dir.is_dir()
+    // Not through a link, which could lead to a network share.
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
         && !present(&dir.join("CACHEDIR.TAG"))
         && !dir.parent().is_some_and(|p| {
             ["Cargo.toml", "pom.xml", "build.sbt", "project.clj"]
@@ -608,6 +609,11 @@ pub fn links_to_network(path: &Path) -> bool {
 /// Is there something at `path`? Never follows a link there.
 pub fn present(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
+}
+
+/// `present`, also without passing through a linked folder that leads to a network share.
+pub fn here(path: &Path) -> bool {
+    !path.parent().is_some_and(links_to_network) && present(path)
 }
 
 /// Stat without opening, so cloud placeholders are never hydrated.

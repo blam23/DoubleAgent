@@ -626,6 +626,7 @@ mod tests {
             reason: "why".into(),
             halved_by_section: false,
             omitted: 0,
+            evidence: String::new(),
             file: None,
         }
     }

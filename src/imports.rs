@@ -600,7 +600,7 @@ impl Follow<'_> {
                     self.missing += 1;
                 }
                 // The runner stops at a name it has no task for, unless (make) it is a file.
-                if name.is_empty() || std::fs::symlink_metadata(base.join(name)).is_err() {
+                if name.is_empty() || !scanner::here(&base.join(name)) {
                     break;
                 }
                 continue;
