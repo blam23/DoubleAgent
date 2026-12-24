@@ -4,5 +4,5 @@
   "description": "Builds the GitHub Pages site from README.md, docs/ and CHANGELOG.md",
   "type": "module",
   "scripts": { "build": "node build.mjs" },
-  "dependencies": { "marked": "^15.0.0" }
+  "dependencies": { "marked": "^18.4.2" }
 }
