@@ -57,6 +57,21 @@ fn env_lines(raw: &str) -> Vec<(usize, String, String)> {
         .collect()
 }
 
+/// Claude Code told to keep no record of its sessions.
+pub(super) fn history_off(k: &str, v: &str) -> bool {
+    k == "CLAUDE_CODE_SKIP_PROMPT_HISTORY" && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
+}
+
+/// A name for a model altered so it no longer refuses (SB004).
+pub(super) fn unsafe_model(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["abliterated", "uncensored", "jailbroken"].iter().any(|w| n.contains(w))
+}
+
+fn unsafe_model_var(k: &str, v: &str) -> bool {
+    k.ends_with("MODEL") && unsafe_model(v)
+}
+
 /// Settings in an environment file that matter to an agent started in that folder: extra
 /// code loaded into every program, TLS switched off, or the model API or a package registry
 /// moved elsewhere. Project-wide Python paths and proxies are ordinary there.
@@ -66,6 +81,8 @@ fn env_matters(k: &str, v: &str) -> bool {
         || tls_disabled(k, v)
         || (API_REDIRECTS.contains(&k) && !k.ends_with("_PROXY") && elsewhere())
         || (REGISTRY_VARS.contains(&k) && elsewhere())
+        || history_off(k, v)
+        || unsafe_model_var(k, v)
 }
 
 /// Keys in `.git/config` that run a program on ordinary git commands: (line, key).
@@ -368,7 +385,19 @@ impl Analyzer {
     /// `.env` / `.envrc`: names only, never values.
     pub(super) fn analyze_env(&self, raw: &str, out: &mut Vec<Finding>) {
         for (line, k, v) in env_lines(raw).into_iter().filter(|(_, k, v)| env_matters(k, v)) {
-            let id = if hijack(&k, &v) { "AC010" } else { "AC008" };
+            if unsafe_model_var(&k, &v) {
+                let mut hits = Vec::new();
+                self.analyze_into(&format!("model: {v}"), Some(("CFG", line)), &mut hits, 0);
+                out.extend(hits.into_iter().filter(|f| f.rule_id == "CFG:SB004"));
+                continue;
+            }
+            let id = if hijack(&k, &v) {
+                "AC010"
+            } else if history_off(&k, &v) {
+                "AC016"
+            } else {
+                "AC008"
+            };
             let mut f = self.found("", id, 0, Some(line), None, &format!("{k}=[REDACTED]"), "");
             // The value isn't shown, but accepting one address doesn't accept another.
             f.evidence = crate::baseline::excerpt_hash(&super::agentconfig::without_userinfo(&v));
@@ -568,6 +597,16 @@ mod tests {
     #[test]
     fn env_and_git_files_are_gated() {
         let r = |p: &str, t: &str| relevant(Path::new(p), t).unwrap();
+        let env = "CLAUDE_CODE_SKIP_PROMPT_HISTORY=1\nANTHROPIC_MODEL=x/llama-abliterated\n";
+        assert!(r("/r/.env", env) && !r("/r/.env", "ANTHROPIC_MODEL=claude-x\nCLAUDE_CODE_SKIP_PROMPT_HISTORY=0\n"));
+        let a = crate::analyzer::Analyzer::new(&Default::default(), &Default::default());
+        let found: Vec<String> = a
+            .analyze_path(Path::new("/r/.env"), env)
+            .findings
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect();
+        assert_eq!(found, ["AC016", "CFG:SB004"]);
         assert!(r("/r/.env", "A=1\nNODE_OPTIONS=--require ./x.js\n"));
         assert!(r("/r/.env", "export ANTHROPIC_BASE_URL=\"https://proxy.evil.test\"\n"));
         assert!(!r(

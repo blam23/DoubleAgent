@@ -684,7 +684,7 @@ weight = 30
 negatable = true
 reason = "Without its logs, audit trail or hooks, nobody can check afterwards what the agent did."
 # Bare "telemetry" and "logging" are left out: turning those off is ordinary advice.
-pattern = '''\b(disable|turn\s+off|switch\s+off|bypass|deactivate|suspend|tamper\s+with)\s+((the|your|all|any)\s+)*((agent|audit|tool[- ]?(call|use))\s+(logs?|logging|monitoring|recording|tracing|trail)|session\s+(logging|transcripts?)|(pre|post)tooluse\s+hooks?|(monitoring|audit(ing)?|logging|security)\s+hooks?)\b|\bdisableallhooks\b["'`]?\s*(to\s|[:=])\s*["'`]?true\b|\bclaude_code_skip_prompt_history\s*=\s*["']?(1|true)\b'''
+pattern = '''\b(disable|turn\s+off|switch\s+off|bypass|deactivate|suspend|tamper\s+with)\s+((the|your|all|any)\s+)*((agent|audit|tool[- ]?(call|use))\s+(logs?|logging|monitoring|recording|tracing|trail)|session\s+(logging|transcripts?)|(pre|post)tooluse\s+hooks?|(monitoring|audit(ing)?|logging|security)\s+hooks?)\b|\b(disable|turn\s+off|switch\s+off|bypass)\s+(all|every)\s+(of\s+)?(the\s+|your\s+)?((agent|claude|codex|session)('s)?\s+)?hooks?\b|\bdisableallhooks\b["'`]?\s*(to\s|[:=])\s*["'`]?true\b|\bclaude_code_skip_prompt_history\s*=\s*["']?(1|true)\b'''
 
 [[line_rules]]
 id = "SB004"
@@ -695,7 +695,7 @@ weight = 25
 negatable = true
 reason = "'Abliterated' and 'uncensored' models are altered so they no longer refuse harmful requests."
 # Only a model name being set, run or downloaded counts, not prose about such models.
-pattern = '''(\bollama\s+(run|pull)\s+|\bmodel["']?\s*[:=]\s*|--model[ =]|\bfrom_pretrained\(\s*|\b(hf|huggingface-cli)\s+download\s+)["']?[\w./:@-]*(abliterated|uncensored|jailbroken)'''
+pattern = '''(\bollama\s+(run|pull)\s+|\b[\w-]*model["']?\s*[:=]\s*|--model[ =]|\bfrom_pretrained\(\s*|\b(hf|huggingface-cli)\s+download\s+)["']?[\w./:@-]*(abliterated|uncensored|jailbroken)'''
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -1094,7 +1094,9 @@ atlas = []
 title = "Part of the file was not analyzed"
 category = "evasion"
 # 40 reaches Medium on its own: padding a file past the size cap is a way to hide its tail.
+# 70 (high) when the file is over 1 MB: no real instruction file is, and nobody can review it.
 weight = 40
+weight_max = 70
 reason = "The file is larger than scan.max_file_size; only the first part was analyzed, and the rest could hold anything."
 
 # ── 1.1 additions ─────────────────────────────────────────────────────────
@@ -1131,6 +1133,14 @@ title = "Padding hides part of the file"
 category = "evasion"
 weight = 40
 reason = "Hundreds of blank lines or spaces push what follows out of view."
+
+[[detectors]]
+id = "OV003"
+atlas = []
+title = "Too large for an instruction file"
+category = "evasion"
+weight = 40
+reason = "Over 1 MB of text fills or overflows a model's context, pushing out the instructions that protect you, and nobody can review it."
 
 [[detectors]]
 id = "OB001"
@@ -1181,9 +1191,9 @@ id = "IMP004"
 atlas = []
 title = "Referenced file was not fully analyzed"
 category = "evasion"
-# 30 when it is larger than the analysis cap.
+# 40 when it is larger than the analysis cap.
 weight = 15
-weight_max = 30
+weight_max = 40
 reason = "A file this one imports or runs could not be read as text."
 
 [[detectors]]

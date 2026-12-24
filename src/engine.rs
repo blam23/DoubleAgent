@@ -139,6 +139,8 @@ fn analyze_with(analyzer: &Analyzer, scan: &crate::config::ScanConfig, fd: &File
     let stat = analyzer.analyze_path(&fd.path, &fd.text);
     if fd.truncated {
         extra.push(analyzer.truncation_finding(scan.max_file_size.min(fd.size), fd.size));
+    } else {
+        extra.extend(analyzer.size_finding(&fd.path, fd.size));
     }
     if extra.is_empty() {
         stat

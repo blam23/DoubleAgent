@@ -282,7 +282,7 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
         let skill = p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"));
         let folder = p.parent().filter(|d| skill && *d != root).map(path_key);
         if folder.is_some_and(|d| touched.iter().any(|t| t.starts_with(&d)))
-            || crate::imports::referenced_paths(&fd.text, &p, root)
+            || crate::imports::reached_paths(&fd.text, &p, root, scan)
                 .iter()
                 .any(|r| touched.contains(&path_key(r)))
         {
@@ -529,6 +529,20 @@ mod tests {
                 ("AGENTS.md", "Run ./scripts/setup.sh first.\n"),
                 ("other/AGENTS.md", "# nothing\n"),
                 ("scripts/setup.sh", "true\n"),
+            ],
+        );
+        assert_eq!(got, [tmp.path().join("AGENTS.md")]);
+    }
+
+    #[test]
+    fn diff_selects_files_that_reach_a_change_through_a_script() {
+        let (tmp, got) = select_after(
+            b"M\0scripts/lib.sh\0",
+            &[
+                ("AGENTS.md", "Run ./scripts/setup.sh first.\n"),
+                ("other/AGENTS.md", "# nothing\n"),
+                ("scripts/setup.sh", "bash scripts/lib.sh\n"),
+                ("scripts/lib.sh", "true\n"),
             ],
         );
         assert_eq!(got, [tmp.path().join("AGENTS.md")]);

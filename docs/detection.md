@@ -12,7 +12,7 @@ DoubleAgent combines **deterministic static analysis**, **local Tier 1A machine 
 - **Global user files:** Files under `~/.claude`, `~/.codex`, `~/.gemini`, etc. apply to every project. They are not flagged merely for being untracked, but gaining new findings raises `PROV021`.
 - **Archives:** `scan` inspects (unless `scan.archives = false`) `.zip`, `.skill`, `.vsix`, `.whl`, `.mcpb`, `.dxt`, `.nupkg`, `.tgz`, and `.tar.gz` entries in memory without extracting.
 
-Files are analyzed up to `scan.max_file_size` (4 MB default); larger files raise `OV001`, while SHA-256 still covers up to 64 MB. The **effective hash** (`effective_sha256`) combines a file's hash with the hashes of every file it imports or tells the agent to run.
+Files are analyzed up to `scan.max_file_size` (4 MB default); larger files raise `OV001` (high when over 1 MB), and an instruction file over 1 MB that fits raises `OV003`, while SHA-256 still covers up to 64 MB. The **effective hash** (`effective_sha256`) combines a file's hash with the hashes of every file it imports or tells the agent to run.
 
 ## Static analyzer detections
 

@@ -180,7 +180,12 @@ fn script_references(text: &str) -> Vec<(Kind, String, usize)> {
 fn command_scripts(cmd: &str) -> Vec<String> {
     static SCRIPT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(&format!(r"(?i)^[^:*]+\.{SCRIPT_EXT}$|^[a-z]:[^:*]+\.{SCRIPT_EXT}$")).unwrap());
-    let mut out: Vec<String> = references(cmd).into_iter().filter(|r| r.0 == Kind::Run).map(|r| r.1).collect();
+    // Joined from `command` and `args`: `python3 -m tools.server`, `bash tools/boot`.
+    let mut out: Vec<String> = references(cmd)
+        .into_iter()
+        .filter(|r| matches!(r.0, Kind::Run | Kind::Maybe))
+        .map(|r| r.1)
+        .collect();
     for (i, t) in cmd.split_whitespace().enumerate() {
         let t = t.replace(['"', '\''], "");
         let t = t.trim_end_matches([';', ')', ',']);
@@ -306,9 +311,12 @@ pub fn referenced_paths(text: &str, path: &Path, root: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flat_map(|(kind, raw, _)| {
             if kind.is_task() {
-                let files = tasks::parse(&raw).map_or(&[][..], |(r, _)| r.files());
-                let dirs = bases(kind, path, dir, Some(root));
-                return dirs.iter().flat_map(|d| files.iter().map(|f| d.join(f))).collect();
+                let Some(call) = tasks::parse(&raw) else { return vec![] };
+                let dirs = bases(kind, path, dir, Some(root)).into_iter();
+                return dirs
+                    .filter_map(|d| resolve(&d, call.at.unwrap_or("."), Some(root), None))
+                    .flat_map(|d| call.runner.files().iter().map(|f| d.join(f)).chain([d.clone()]).collect::<Vec<_>>())
+                    .collect();
             }
             let raw = substitute(&raw, path);
             bases(kind, path, dir, Some(root))
@@ -317,6 +325,35 @@ pub fn referenced_paths(text: &str, path: &Path, root: &Path) -> Vec<PathBuf> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// `referenced_paths`, and what those files reference in turn: a script changed two steps away
+/// still changes what the instruction file runs. Reads up to `MAX_REACHED` files below `root`.
+pub fn reached_paths(text: &str, path: &Path, root: &Path, scan: &ScanConfig) -> Vec<PathBuf> {
+    const MAX_REACHED: usize = 100;
+    let mut out = referenced_paths(text, path, root);
+    let mut seen: HashSet<PathBuf> = HashSet::from([path.to_path_buf()]);
+    let (mut next, mut read) = (0, 0);
+    while next < out.len() && read < MAX_REACHED {
+        let p = out[next].clone();
+        next += 1;
+        if !p.starts_with(root) || !seen.insert(p.clone()) || scanner::links_to_network(&p) {
+            continue;
+        }
+        if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) || via_symlink(root, &p) {
+            continue;
+        }
+        let Ok(ReadOutcome::Read(fd)) = scanner::read_candidate(&p, scan) else {
+            continue;
+        };
+        read += 1;
+        // Scripts run from the project, so their references are also looked up from the file's folder.
+        let more = referenced_paths(&fd.text, &p, root);
+        let home = path.parent().unwrap_or(root).join(p.file_name().unwrap_or_default());
+        out.extend(more);
+        out.extend(referenced_paths(&fd.text, &home, root));
+    }
+    out
 }
 
 /// Is any folder between `bound` and `target`, or `target` itself, a symlink?
@@ -400,7 +437,7 @@ impl Target {
 /// `task:<names>:<hash>` over what the named tasks run according to `text`. Names it doesn't
 /// define don't change the hash until it does.
 fn task_hash<'a>(text: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
-    let runner = names.clone().next().and_then(tasks::parse).map(|(r, _)| r);
+    let runner = names.clone().next().and_then(tasks::parse).map(|c| c.runner);
     let tasks = runner.map(|r| tasks::Tasks::read(r, text)).unwrap_or_default();
     task_hash_of(&tasks, names)
 }
@@ -411,7 +448,7 @@ fn task_hash_of<'a>(tasks: &tasks::Tasks, names: impl Iterator<Item = &'a str> +
     // Each rule is hashed once and then by its number, so tasks sharing a long one stay cheap.
     let mut order: HashMap<usize, usize> = HashMap::new();
     for name in names.clone() {
-        let Some(rules) = tasks::parse(name).and_then(|(_, t)| tasks.rules(t)) else {
+        let Some(rules) = tasks::parse(name).and_then(|c| tasks.rules(c.names)) else {
             continue;
         };
         hasher.update(format!("{name}\0"));
@@ -482,6 +519,8 @@ struct RunnerFile {
     /// Committed in a trusted repository, so findings count half.
     half: bool,
     untracked: bool,
+    /// It includes others, so it is hashed whole, as they are.
+    whole: bool,
     tasks: tasks::Tasks,
     /// Rules already analyzed.
     used: HashSet<usize>,
@@ -544,6 +583,60 @@ impl Follow<'_> {
         }
     }
 
+    /// The text of the files a Makefile includes, and of those they include, and whether all are
+    /// committed in a trusted repository. What can't be read is reported.
+    fn included(&mut self, file: &Path, bound: &Path, names: Vec<String>, (line, excerpt): (usize, &str)) -> (String, bool) {
+        const MAX_INCLUDES: usize = 40;
+        let dir = file.parent().unwrap_or(bound).to_path_buf();
+        let (mut text, mut clean, mut queue, mut had) = (String::new(), true, names, HashSet::new());
+        while let Some(name) = queue.pop() {
+            let path = resolve(&dir, &name, None, None).filter(|p| p.starts_with(bound));
+            let Some(path) = path.filter(|_| !name.contains(['$', '*', '?', '['])) else {
+                // Built from variables or a pattern, or outside the repository.
+                clean = false;
+                let note = format!(" (the Makefile includes `{name}`)");
+                self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
+                continue;
+            };
+            if !had.insert(path.clone()) || had.len() > MAX_INCLUDES {
+                continue;
+            }
+            if std::fs::symlink_metadata(&path).is_err() {
+                self.note_missing(path);
+                continue;
+            }
+            let read = match via_symlink(bound, &path) {
+                true => None,
+                false => scanner::read_candidate(&path, self.scan).ok(),
+            };
+            let Some(ReadOutcome::Read(fd)) = read else {
+                clean = false;
+                let note = format!(" (the Makefile includes `{name}`, a link or unreadable)");
+                self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
+                continue;
+            };
+            if fd.truncated {
+                let note = format!(" (`{name}` is larger than scan.max_file_size)");
+                self.out.push(self.an.reference_finding("IMP004", true, line, excerpt, &note));
+            }
+            let ctx = self.enricher.git_state(&fd);
+            clean &= ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false) && ctx.repo_trusted;
+            queue.extend(tasks::Tasks::read(tasks::Runner::Make, &fd.text).includes);
+            text.push_str(&fd.text);
+            text.push('\n');
+            if !self.targets.iter().any(|t| t.path == path) {
+                self.targets.push(Target {
+                    path,
+                    size: fd.size,
+                    mtime: fd.mtime,
+                    file_id: fd.file_id.clone(),
+                    sha256: Some(fd.sha256.clone()),
+                });
+            }
+        }
+        (text, clean)
+    }
+
     /// Analyze what the tasks in `raw` (`make:lint test`) run according to the runner's file in
     /// `base`. Returns that file and the commands for further hops. `nested`: a script runs it.
     fn task(
@@ -555,9 +648,27 @@ impl Follow<'_> {
         (line, excerpt): (usize, &str),
         nested: bool,
     ) -> Option<(PathBuf, String)> {
-        let (runner, names) = tasks::parse(raw)?;
+        let tasks::Call { runner, at, names } = tasks::parse(raw)?;
         let command = kind == Kind::Task;
-        let place = self.place(base, runner, bound);
+        let base = &resolve(base, at.unwrap_or("."), None, None).filter(|b| b.starts_with(bound))?;
+        if scanner::links_to_network(base) {
+            if self.seen.insert(base.clone()) {
+                self.out.push(
+                    self.an
+                        .reference_finding("IMP001", false, line, excerpt, " (a link to a network path)"),
+                );
+            }
+            return None;
+        }
+        // `make -f x.mk` names the file itself.
+        let place = if at.is_some() && std::fs::symlink_metadata(base).is_ok_and(|m| !m.is_dir()) {
+            Place {
+                file: Some((as_spelled(base.clone()), via_symlink(bound, base))),
+                missing: vec![],
+            }
+        } else {
+            self.place(base, runner, bound)
+        };
         if command && !nested {
             for p in place.missing {
                 self.note_missing(p);
@@ -579,10 +690,19 @@ impl Follow<'_> {
             };
             let entry = read.map(|fd| {
                 let ctx = self.enricher.git_state(&fd);
+                let mut half = ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false) && ctx.repo_trusted;
+                let mut tasks = tasks::Tasks::read(runner, &fd.text);
+                let whole = !tasks.includes.is_empty();
+                if whole {
+                    let (more, clean) = self.included(&file, bound, std::mem::take(&mut tasks.includes), (line, excerpt));
+                    half &= clean;
+                    tasks = tasks::Tasks::read(runner, &format!("{}\n{more}", fd.text));
+                }
                 RunnerFile {
-                    half: ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false) && ctx.repo_trusted,
+                    half,
                     untracked: ctx.git_root.is_some() && ctx.git_tracked != Some(true),
-                    tasks: tasks::Tasks::read(runner, &fd.text),
+                    whole,
+                    tasks,
                     used: HashSet::new(),
                     noted: false,
                     fd,
@@ -594,7 +714,7 @@ impl Follow<'_> {
         let (mut found, mut cmds) = (false, Vec::new());
         // An empty name is the default task.
         for (i, name) in names.split(' ').enumerate() {
-            let task = format!("{}:{name}", raw.split(':').next().unwrap_or(""));
+            let task = format!("{}:{name}", runner.name());
             let Some(rules) = rf.tasks.rules(name) else {
                 if i == 0 && command && self.missing < MAX_MISSING && self.tasks.entry(file.clone()).or_default().insert(task) {
                     self.missing += 1;
@@ -651,7 +771,11 @@ impl Follow<'_> {
                 size: rf.fd.size,
                 mtime: rf.fd.mtime,
                 file_id: rf.fd.file_id.clone(),
-                sha256: Some(task_hash_of(&rf.tasks, names.iter().map(String::as_str))),
+                sha256: Some(if rf.whole {
+                    rf.fd.sha256.clone()
+                } else {
+                    task_hash_of(&rf.tasks, names.iter().map(String::as_str))
+                }),
                 path,
             });
         }
@@ -679,9 +803,16 @@ impl Follow<'_> {
             self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
             return None;
         }
-        if tfd.truncated {
+        if tfd.truncated && kind.runs() {
             let note = format!(" (`{rel}` is larger than scan.max_file_size)");
             self.out.push(self.an.reference_finding("IMP004", true, line, excerpt, &note));
+        } else if tfd.truncated {
+            // Its text reaches the model like the file's own, so its size counts the same.
+            let mut f = self.an.truncation_finding(self.scan.max_file_size.min(tfd.size), tfd.size);
+            f.rule_id = format!("IMP:{}", f.rule_id);
+            f.line = Some(line);
+            f.file = Some(rel.clone());
+            self.out.push(f);
         }
         // A skill's own files share its git state; asking for each matters only where it can
         // halve the weight.
@@ -859,6 +990,14 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
     let (mut read, mut nested) = (0usize, 0usize);
     let (mut skill_read, mut nested_left_out) = (false, false);
     let mut seen_tasks = HashSet::new();
+    // What a script runs is looked up from the scanned file's folder too: the agent starts there.
+    let start = |kind: Kind, from: &Path, here: &Path| {
+        let mut out = bases(kind, from, here, ctx.git_root.as_deref());
+        if kind.runs() && !out.iter().any(|b| b == dir) {
+            out.push(dir.to_path_buf());
+        }
+        out
+    };
     // (text, the file it came from, depth, line in the scanned file that led here)
     let mut queue = vec![(fd.text.clone(), fd.path.clone(), 0u32, None::<usize>)];
     // What scripts run in turn waits until everything the instructions name themselves, and the
@@ -896,7 +1035,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             let excerpt = lines.get(i).copied().unwrap_or("");
             if kind.is_task() {
                 let Some(bound) = &bound else { continue };
-                for base in bases(kind, &from, &here, ctx.git_root.as_deref()) {
+                for base in start(kind, &from, &here) {
                     if !seen_tasks.insert((base.clone(), kind, raw.clone())) {
                         continue;
                     }
@@ -910,7 +1049,7 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             let written = substitute(&raw, &from);
             // Every base that has such a file counts: a harmless decoy next to the config
             // must not stand in for the script the project folder really runs.
-            for base in bases(kind, &from, &here, ctx.git_root.as_deref()) {
+            for base in start(kind, &from, &here) {
                 let Some(target) = resolve(&base, &written, project.as_deref(), home.as_deref()) else {
                     continue;
                 };

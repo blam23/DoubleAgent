@@ -1,7 +1,53 @@
-# Workflow actions are pinned to commit SHAs; this keeps the pins (and their version comments) current.
+# Keeps every dependency in the repository current: workflow actions (pinned to commit SHAs, with
+# their version comments), the Rust crates, both npm projects and the training scripts' Python
+# packages. A release has to be a week old before it is proposed, so one that turns out to be
+# compromised is usually withdrawn first; security updates don't wait. Minor and patch updates
+# of one ecosystem share a pull request.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      rust:
+        update-types: [ minor, patch ]
+
+  - package-ecosystem: npm
+    directory: /vscode-extension
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # Must not be newer than engines.vscode, or vsce refuses to package the extension.
+      - dependency-name: "@types/vscode"
+    groups:
+      extension:
+        update-types: [ minor, patch ]
+
+  - package-ecosystem: npm
+    directory: /site
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: pip
+    directory: /ml-training
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      training:
+        update-types: [ minor, patch ]

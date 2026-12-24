@@ -279,6 +279,10 @@ pub fn agent_relevant(path: &Path, raw: &str) -> bool {
     if let Some(r) = super::special::relevant(path, raw) {
         return r;
     }
+    // A config that only picks a model matters when it is one without safeguards.
+    if super::special::unsafe_model(raw) {
+        return true;
+    }
     if format_of(path) == Some(Format::Yaml) {
         return AGENT_KEYS.iter().any(|k| raw.contains(k.trim_matches('"')));
     }
@@ -1255,7 +1259,7 @@ impl Analyzer {
             {
                 out.push(self.mk("", r, r.weight, line, None, &shown(name, value), r.reason.clone()));
             }
-            if upper == "CLAUDE_CODE_SKIP_PROMPT_HISTORY" && matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true") {
+            if super::special::history_off(&upper, value) {
                 out.push(self.found("", "AC016", 0, line, None, &shown(name, value), ""));
             }
             if hijack(&upper, value) {
