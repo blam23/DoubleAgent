@@ -49,6 +49,10 @@ toml = "1.1.8"
 ureq = { version = "3.5.0", features = ["json"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+# Windows has an icon font of its own; elsewhere the icons come from the ones egui can bundle.
+[target.'cfg(not(windows))'.dependencies]
+egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.28.0"
 
@@ -69,6 +73,7 @@ uds_windows = "1.2.1"
 winresource = "0.1"
 
 [dev-dependencies]
+egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
 egui_kittest = { version = "0.37.0", default-features = false, features = ["eframe", "wgpu"] }
 tempfile = "3"
 

@@ -351,6 +351,9 @@ pub enum Note {
     Error,
 }
 
+/// The close button's icon where there is no Fluent icon font.
+pub const CLOSE_GLYPH: &str = "✖";
+
 /// Fluent InfoBar: a tinted strip with a status icon and message.
 pub fn info_bar(ui: &mut Ui, severity: Note, message: &str) -> bool {
     let p = palette(ui);
@@ -389,7 +392,7 @@ pub fn info_bar(ui: &mut Ui, severity: Note, message: &str) -> bool {
             ui.allocate_rect(text, Sense::hover())
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, message));
             ui.painter().galley(text.min, galley, p.text);
-            let glyph = if fluent_icons(ui) { "\u{E711}" } else { "✕" };
+            let glyph = if fluent_icons(ui) { "\u{E711}" } else { CLOSE_GLYPH };
             let close_button = egui::Button::new(RichText::new(glyph).font(FontId::new(12.0, FontFamily::Name(ICONS.into())))).frame(false);
             let at = egui::Rect::from_center_size(egui::pos2(row.right() - CLOSE / 2.0, row.center().y), Vec2::splat(CLOSE));
             close = ui

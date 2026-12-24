@@ -1318,6 +1318,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "eframe",
+ "egui",
  "egui_kittest",
  "flate2",
  "globset",

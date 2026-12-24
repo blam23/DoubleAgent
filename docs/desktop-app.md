@@ -11,6 +11,7 @@ DoubleAgent offers four ways to monitor and review agent files continuously: the
 - Shares the same scanner library, config file, and SQLite database as the CLI.
 - Displays live verdicts, findings, and quarantine records (sortable and filterable by time period), supports on-demand scans, pause/resume, trusting repositories, and restoring quarantined files.
 - Stays in the **system tray** when closed. The tray icon shows a live status dot: **green** while monitoring, **yellow** for unread alerts, **red** when paused or stopped. Left-click (or right-click → **Show UI**) reopens the window. On a Linux desktop without a tray (GNOME needs an extension such as AppIndicator), closing the window quits the app instead, and it never starts hidden.
+- On Linux it runs on Wayland and X11. X11 needs `libxkbcommon-x11` (Debian and Ubuntu: `libxkbcommon-x11-0`), which most desktops already have.
 - Built-in **Settings** page edits, imports, exports, or resets `config.toml` and restarts the watcher automatically, including downloading/verifying Tier 1A, Tier 1B, and optional Tier 2 ONNX models and tuning Tier 2 escalation thresholds.
 
 ### GUI config (`[gui]`)
