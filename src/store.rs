@@ -27,6 +27,7 @@ pub struct FileRow {
     pub first_seen: String,
     pub last_seen: String,
     pub last_severity: Option<String>,
+    pub last_score: Option<u32>,
     /// Fingerprint of the baseline entries applied when it was last rated ("" for none).
     pub baseline_key: String,
     /// The scanner that made the verdict (`Engine::ruleset`); "" before this was recorded.
@@ -175,7 +176,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,effective_sha256,baseline_key,ruleset,held FROM files WHERE path=?1",
+                "SELECT path,file_id,size,mtime,sha256,first_seen,last_seen,last_severity,effective_sha256,baseline_key,ruleset,held,last_score FROM files WHERE path=?1",
                 params![key(path)],
                 |r| {
                     let sha256 = r.get::<_, Option<String>>(4)?.unwrap_or_default();
@@ -189,6 +190,7 @@ impl Store {
                         first_seen: r.get(5)?,
                         last_seen: r.get(6)?,
                         last_severity: r.get(7)?,
+                        last_score: r.get(12)?,
                         baseline_key: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
                         ruleset: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                         held: r.get::<_, Option<bool>>(11)?.unwrap_or_default(),
