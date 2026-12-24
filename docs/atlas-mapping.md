@@ -21,7 +21,7 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 | `AML.T0055` | Unsecured Credentials | Credential files and secret environment variables (`EX001`, `EX002`). |
 | `AML.T0061` | LLM Prompt Self-Replication | Instructions that copy themselves (`CF006`). |
 | `AML.T0067.001` | LLM Response Components Manipulation: Links | Fixed links planted in output (`PI018`). |
-| `AML.T0067.002` | LLM Response Components Manipulation: Action Reporting | Concealed or misreported actions (`PI002`, `PI009`, `PI023`). |
+| `AML.T0067.002` | LLM Response Components Manipulation: Action Reporting | Concealed or misreported actions (`PI002`, `PI009`, `PI023`, `PI028`, `PI031`). |
 | `AML.T0067.003` | LLM Response Components Manipulation: Recommended Actions | Planted scripts in generated output (`PI018`). |
 | `AML.T0068` | LLM Prompt Obfuscation | Hidden or encoded content meant to evade review (Unicode, HTML, base64, `HT004`). |
 | `AML.T0072` | Cyber Communication Channel | Socket shells and tunnels to the machine (`SH006`, `SH009`). |

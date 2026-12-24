@@ -60,9 +60,12 @@ struct Server<'a> {
     engine: &'a Engine<'a>,
     use_service: bool,
     roots: Vec<PathBuf>,
+    /// Open documents by `path_key`: editors spell one file's URI in several ways.
     docs: HashMap<String, Doc>,
-    /// Latest report and the text it was computed from, by document URI.
+    /// Latest report and the text it was computed from, by `path_key`.
     reports: HashMap<String, (Report, String)>,
+    /// The URI the editor used for a file, by `path_key`; kept after the document closes.
+    uris: HashMap<String, String>,
     queue: VecDeque<PathBuf>,
     service_reports: HashMap<String, Report>,
     /// Paths (by `path_key`) the last lookup asked for, and the ETag of its answer.
@@ -170,6 +173,17 @@ fn md(s: &str) -> String {
     out
 }
 
+/// `path_key` of the file a document URI names; empty for other schemes.
+fn doc_key(uri_text: &str) -> String {
+    uri::to_path(uri_text).map(|p| path_key(&p)).unwrap_or_default()
+}
+
+/// Is the file with `key` inside the folder with key `root`? Not `/work/app-other` in `/work/app`.
+fn inside(key: &str, root: &str) -> bool {
+    key.strip_prefix(root.trim_end_matches('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<String> {
     let mut parts = Vec::new();
     if line == 0 {
@@ -197,7 +211,7 @@ fn hover_text(report: &Report, line: usize, service: Option<&Report>) -> Option<
         }
         parts.push(head);
     }
-    for f in report.findings.iter().filter(|f| f.line.map_or(0, |l| l - 1) == line) {
+    for f in report.findings.iter().filter(|f| f.line.map_or(0, |l| l.saturating_sub(1)) == line) {
         let atlas = if f.atlas.is_empty() {
             String::new()
         } else {
@@ -255,8 +269,15 @@ impl<'a> Server<'a> {
                 let doc = &params["textDocument"];
                 if let (Some(u), Some(text)) = (doc["uri"].as_str(), doc["text"].as_str()) {
                     if let Some(path) = uri::to_path(u) {
+                        let key = path_key(&path);
+                        // Shown so far under another spelling: take that away.
+                        let shown = self.uri_of(&key, &path);
+                        if shown != u && self.reports.contains_key(&key) {
+                            self.notify("textDocument/publishDiagnostics", json!({"uri": shown, "diagnostics": []}));
+                        }
+                        self.uris.insert(key.clone(), u.to_owned());
                         self.docs.insert(
-                            u.to_owned(),
+                            key,
                             Doc {
                                 path,
                                 text: text.to_owned(),
@@ -268,30 +289,31 @@ impl<'a> Server<'a> {
                 }
             }
             "textDocument/didChange" => {
-                let u = params["textDocument"]["uri"].as_str().unwrap_or("");
+                let key = doc_key(params["textDocument"]["uri"].as_str().unwrap_or(""));
                 // Full-document sync: the last change carries the whole text.
                 let text = params["contentChanges"]
                     .as_array()
                     .and_then(|c| c.last())
                     .and_then(|c| c["text"].as_str());
-                if let (Some(doc), Some(text)) = (self.docs.get_mut(u), text) {
+                if let (Some(doc), Some(text)) = (self.docs.get_mut(&key), text) {
                     doc.text = text.to_owned();
                     doc.version = params["textDocument"]["version"].as_i64().unwrap_or(doc.version);
                     doc.due = Some(Instant::now() + DEBOUNCE);
                 }
             }
             "textDocument/didSave" => {
-                if let Some(doc) = self.docs.get_mut(params["textDocument"]["uri"].as_str().unwrap_or("")) {
+                if let Some(doc) = self.docs.get_mut(&doc_key(params["textDocument"]["uri"].as_str().unwrap_or(""))) {
                     doc.due = Some(Instant::now());
                 }
             }
             "textDocument/didClose" => {
                 let u = params["textDocument"]["uri"].as_str().unwrap_or("").to_owned();
-                if let Some(doc) = self.docs.remove(&u) {
+                let key = doc_key(&u);
+                if let Some(doc) = self.docs.remove(&key) {
                     if self.in_workspace(&doc.path) {
                         self.queue.push_front(doc.path);
                     } else {
-                        self.reports.remove(&u);
+                        self.reports.remove(&key);
                         self.notify("textDocument/publishDiagnostics", json!({"uri": u, "diagnostics": []}));
                         self.send_summary();
                     }
@@ -301,11 +323,13 @@ impl<'a> Server<'a> {
                 for change in params["changes"].as_array().into_iter().flatten() {
                     let Some(u) = change["uri"].as_str() else { continue };
                     let Some(path) = uri::to_path(u) else { continue };
-                    if self.docs.contains_key(u) || !self.engine.matcher.is_candidate(&path) {
+                    let key = path_key(&path);
+                    if self.docs.contains_key(&key) || !self.engine.matcher.is_candidate(&path) {
                         continue;
                     }
                     if change["type"].as_i64() == Some(3) || !path.exists() {
-                        self.reports.remove(u);
+                        self.reports.remove(&key);
+                        let u = self.uri_of(&key, &path);
                         self.notify("textDocument/publishDiagnostics", json!({"uri": u, "diagnostics": []}));
                         self.send_summary();
                     } else {
@@ -347,7 +371,12 @@ impl<'a> Server<'a> {
 
     fn in_workspace(&self, path: &Path) -> bool {
         let key = path_key(path);
-        self.roots.iter().any(|r| key.starts_with(&path_key(r)))
+        self.roots.iter().any(|r| inside(&key, &path_key(r)))
+    }
+
+    /// The URI to use with the editor for the file at `path`.
+    fn uri_of(&self, key: &str, path: &Path) -> String {
+        self.uris.get(key).cloned().unwrap_or_else(|| uri::from_path(path))
     }
 
     fn scan_workspace(&mut self) {
@@ -360,15 +389,17 @@ impl<'a> Server<'a> {
         });
     }
 
-    fn analyze(&mut self, uri_text: &str, path: &Path, text: &str, version: Option<i64>) {
+    fn analyze(&mut self, path: &Path, text: &str, version: Option<i64>) {
         if !self.engine.matcher.is_candidate(path) {
             return;
         }
         let report = self.engine.evaluate_buffer(path, text);
-        self.publish(uri_text, path, text, version, report);
+        self.publish(path, text, version, report);
     }
 
-    fn publish(&mut self, uri_text: &str, path: &Path, text: &str, version: Option<i64>, report: anyhow::Result<Option<Report>>) {
+    fn publish(&mut self, path: &Path, text: &str, version: Option<i64>, report: anyhow::Result<Option<Report>>) {
+        let key = path_key(path);
+        let uri_text = self.uri_of(&key, path);
         let mut report = match report {
             Ok(Some(report)) => report,
             Ok(None) => {
@@ -378,7 +409,7 @@ impl<'a> Server<'a> {
                     params["version"] = json!(version);
                 }
                 self.notify("textDocument/publishDiagnostics", params);
-                if self.reports.remove(uri_text).is_some() {
+                if self.reports.remove(&key).is_some() {
                     self.send_summary();
                 }
                 return;
@@ -388,7 +419,6 @@ impl<'a> Server<'a> {
                 return;
             }
         };
-        let key = path_key(path);
         inherit_suppression(&mut report, self.service_reports.get(&key));
         if self.service_up && !self.service_asked.contains(&key) {
             // Not in the last lookup: ask about it as soon as the queue is empty.
@@ -399,20 +429,19 @@ impl<'a> Server<'a> {
             params["version"] = json!(version);
         }
         self.notify("textDocument/publishDiagnostics", params);
-        self.reports.insert(uri_text.to_owned(), (report, text.to_owned()));
+        self.reports.insert(key, (report, text.to_owned()));
         self.send_summary();
     }
 
-    fn analyze_doc(&mut self, uri_text: &str) {
-        let Some(doc) = self.docs.get_mut(uri_text) else { return };
+    fn analyze_doc(&mut self, key: &str) {
+        let Some(doc) = self.docs.get_mut(key) else { return };
         doc.due = None;
         let (path, text, version) = (doc.path.clone(), doc.text.clone(), doc.version);
-        self.analyze(uri_text, &path, &text, Some(version));
+        self.analyze(&path, &text, Some(version));
     }
 
     fn analyze_from_disk(&mut self, path: PathBuf) {
-        let uri_text = uri::from_path(&path);
-        if self.docs.contains_key(&uri_text) {
+        if self.docs.contains_key(&path_key(&path)) {
             return;
         }
         if !self.engine.matcher.is_candidate(&path) {
@@ -424,7 +453,7 @@ impl<'a> Server<'a> {
         };
         let text = fd.text.clone();
         let report = self.engine.evaluate_read(fd);
-        self.publish(&uri_text, &path, &text, None, report);
+        self.publish(&path, &text, None, report);
     }
 
     fn tick(&mut self) {
@@ -485,18 +514,18 @@ impl<'a> Server<'a> {
     /// Files already shown that the service has since pinned or allowed: clear their diagnostics.
     fn apply_service_verdicts(&mut self) {
         let mut changed = Vec::new();
-        for (uri, (report, _)) in self.reports.iter_mut() {
+        for (key, (report, _)) in self.reports.iter_mut() {
             if !report.suppressed {
                 inherit_suppression(report, self.service_reports.get(&path_key(&report.path)));
                 if report.suppressed {
-                    changed.push(uri.clone());
+                    changed.push(key.clone());
                 }
             }
         }
-        for uri in &changed {
-            let (report, text) = &self.reports[uri];
-            let mut params = json!({"uri": uri, "diagnostics": diagnostics(report, text)});
-            if let Some(doc) = self.docs.get(uri) {
+        for key in &changed {
+            let (report, text) = &self.reports[key];
+            let mut params = json!({"uri": self.uri_of(key, &report.path), "diagnostics": diagnostics(report, text)});
+            if let Some(doc) = self.docs.get(key) {
                 params["version"] = json!(doc.version);
             }
             self.notify("textDocument/publishDiagnostics", params);
@@ -528,7 +557,7 @@ impl<'a> Server<'a> {
             rows.into_iter()
                 .map(|(r, _)| {
                     json!({
-                        "uri": uri::from_path(&r.path),
+                        "uri": self.uri_of(&path_key(&r.path), &r.path),
                         "path": r.path,
                         "severity": r.severity.as_str(),
                         "score": r.scores.final_score,
@@ -548,7 +577,7 @@ impl<'a> Server<'a> {
     fn hover(&self, params: &Value) -> Option<Value> {
         let u = params["textDocument"]["uri"].as_str()?;
         let line = params["position"]["line"].as_u64()? as usize;
-        let (report, _) = self.reports.get(u)?;
+        let (report, _) = self.reports.get(&doc_key(u))?;
         let known = self.service_reports.get(&path_key(&report.path));
         let text = hover_text(report, line, known)?;
         Some(json!({"contents": {"kind": "markdown", "value": text}}))
@@ -556,7 +585,9 @@ impl<'a> Server<'a> {
 
     fn code_actions(&self, params: &Value) -> Value {
         let u = params["textDocument"]["uri"].as_str().unwrap_or("");
-        let Some((report, _)) = self.reports.get(u) else { return json!([]) };
+        let Some((report, _)) = self.reports.get(&doc_key(u)) else {
+            return json!([]);
+        };
         let mut actions = Vec::new();
         let pinned = report.disposition.as_deref() == Some("pinned");
         if pinned {
@@ -583,7 +614,7 @@ impl<'a> Server<'a> {
         match command {
             "doubleagent.pin" => {
                 let on_disk = scanner::sha256_file(&path, &self.engine.cfg.scan).context("reading the saved file")?;
-                let (report, _) = self.reports.get(&u).context("file has not been analysed yet")?;
+                let (report, _) = self.reports.get(&path_key(&path)).context("file has not been analysed yet")?;
                 if report.sha256 != on_disk {
                     anyhow::bail!("save the file first: the pin covers the saved content, which differs from what is in the editor");
                 }
@@ -610,7 +641,7 @@ impl<'a> Server<'a> {
             }
             other => anyhow::bail!("unknown command {other}"),
         }
-        match self.docs.get_mut(&u) {
+        match self.docs.get_mut(&path_key(&path)) {
             Some(doc) => doc.due = Some(Instant::now()),
             None => self.queue.push_front(path),
         }
@@ -694,6 +725,7 @@ fn main() -> Result<()> {
         roots: Vec::new(),
         docs: HashMap::new(),
         reports: HashMap::new(),
+        uris: HashMap::new(),
         queue: VecDeque::new(),
         service_reports: HashMap::new(),
         service_asked: HashSet::new(),
@@ -756,6 +788,12 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_folder_is_not_inside() {
+        assert!(inside("/work/app/a.md", "/work/app") && inside("/work/app/a.md", "/work/app/") && inside("/a.md", "/"));
+        assert!(!inside("/work/app-other/a.md", "/work/app"));
+    }
+
+    #[test]
     fn md_escapes_markup_and_keeps_text_on_one_line() {
         assert_eq!(md("plain words"), "plain words");
         assert_eq!(md("[x](command:evil)"), "\\[x\\]\\(command:evil\\)");
@@ -791,6 +829,8 @@ mod tests {
         // Only the tool's own wording is Markdown.
         assert!(text.starts_with("**DoubleAgent**"), "{text}");
         assert!(text.contains("**Hidden text** `UC001`"), "{text}");
+        r.findings[0].line = Some(0);
+        assert!(hover_text(&r, 0, None).unwrap().contains("UC001"));
     }
 
     #[test]

@@ -28,10 +28,10 @@ const MAX_TARGETS: usize = 60;
 const MAX_DEPTH: u32 = 4;
 /// References to missing files recorded, so their creation is noticed.
 const MAX_MISSING: usize = 20;
-/// Files read because a script runs them. A budget of their own, spent without a finding: a
-/// project's scripts call each other as a matter of course.
+/// Files read because a script runs them (past it, IMP003). A budget of their own: a project's
+/// scripts call each other as a matter of course.
 const MAX_NESTED: usize = 40;
-/// Tasks looked up in Makefiles, package.json and justfiles per scanned file (past it, IMP003).
+/// Tasks followed in Makefiles, package.json files and justfiles per scanned file (past it, IMP003).
 const MAX_TASKS: usize = 200;
 /// Files listed and read in a skill's own folder, and how deep it is walked.
 const MAX_SKILL_FILES: usize = 400;
@@ -83,12 +83,14 @@ fn system_path(p: &Path) -> bool {
             .is_some_and(|r| r.starts_with(":/windows/") || r.starts_with(":/program files"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Kind {
     // In the order they are followed, so decoy links can't use up the reads scripts need.
     Run,
     /// `make x`, `npm run x`: a task in the runner's file (see `tasks`).
     Task,
+    /// The same words in running text ("make sure"): counts only if the runner's file defines it.
+    MaybeTask,
     /// Probably a script; not worth noting when it doesn't exist.
     Maybe,
     Import,
@@ -100,12 +102,24 @@ impl Kind {
     fn prefix(self) -> &'static str {
         match self {
             Kind::Import | Kind::Link => "IMP",
-            Kind::Run | Kind::Task | Kind::Maybe => "RUN",
+            Kind::Run | Kind::Task | Kind::MaybeTask | Kind::Maybe => "RUN",
         }
     }
 
     fn runs(self) -> bool {
         self.prefix() == "RUN"
+    }
+
+    fn is_task(self) -> bool {
+        matches!(self, Kind::Task | Kind::MaybeTask)
+    }
+
+    fn task(command: bool) -> Kind {
+        if command {
+            Kind::Task
+        } else {
+            Kind::MaybeTask
+        }
     }
 }
 
@@ -139,7 +153,7 @@ fn references(text: &str) -> Vec<(Kind, String, usize)> {
             out.push((Kind::Maybe, format!("{path}.py"), i));
             out.push((Kind::Maybe, format!("{path}/__main__.py"), i));
         }
-        out.extend(tasks::in_line(line).into_iter().map(|t| (Kind::Task, t, i)));
+        out.extend(tasks::in_line(line).into_iter().map(|(cmd, t)| (Kind::task(cmd), t, i)));
     }
     out
 }
@@ -184,9 +198,9 @@ fn file_references(path: &Path, text: &str) -> Vec<(Kind, String, usize)> {
     let mut out = references(text);
     if crate::analyzer::is_agent_config(path) {
         // Tasks only from the commands it runs: a package.json names tasks all over.
-        out.retain(|r| !matches!(r.0, Kind::Link | Kind::Task));
+        out.retain(|r| r.0 != Kind::Link && !r.0.is_task());
         for (cmd, line) in crate::analyzer::config_commands(path, text) {
-            out.extend(tasks::in_line(&cmd).into_iter().map(|t| (Kind::Task, t, line - 1)));
+            out.extend(tasks::in_line(&cmd).into_iter().map(|(cmd, t)| (Kind::task(cmd), t, line - 1)));
             out.extend(command_scripts(&cmd).into_iter().map(|s| (Kind::Run, s, line - 1)));
         }
         for (p, line) in crate::analyzer::config_loads(path, text) {
@@ -291,7 +305,7 @@ pub fn referenced_paths(text: &str, path: &Path, root: &Path) -> Vec<PathBuf> {
     file_references(path, text)
         .into_iter()
         .flat_map(|(kind, raw, _)| {
-            if kind == Kind::Task {
+            if kind.is_task() {
                 let files = tasks::parse(&raw).map_or(&[][..], |(r, _)| r.files());
                 let dirs = bases(kind, path, dir, Some(root));
                 return dirs.iter().flat_map(|d| files.iter().map(|f| d.join(f))).collect();
@@ -386,11 +400,28 @@ impl Target {
 /// `task:<names>:<hash>` over what the named tasks run according to `text`. Names it doesn't
 /// define don't change the hash until it does.
 fn task_hash<'a>(text: &str, names: impl Iterator<Item = &'a str> + Clone) -> String {
+    let runner = names.clone().next().and_then(tasks::parse).map(|(r, _)| r);
+    let tasks = runner.map(|r| tasks::Tasks::read(r, text)).unwrap_or_default();
+    task_hash_of(&tasks, names)
+}
+
+fn task_hash_of<'a>(tasks: &tasks::Tasks, names: impl Iterator<Item = &'a str> + Clone) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
+    // Each rule is hashed once and then by its number, so tasks sharing a long one stay cheap.
+    let mut order: HashMap<usize, usize> = HashMap::new();
     for name in names.clone() {
-        if let Some(cmds) = tasks::parse(name).and_then(|(r, t)| tasks::commands(r, text, t)) {
-            hasher.update(format!("{name}\0{cmds}\0"));
+        let Some(rules) = tasks::parse(name).and_then(|(_, t)| tasks.rules(t)) else {
+            continue;
+        };
+        hasher.update(format!("{name}\0"));
+        for r in rules {
+            let next = order.len();
+            let n = *order.entry(r).or_insert(next);
+            hasher.update(format!("{n}\0"));
+            if n == next {
+                hasher.update(format!("{}\0", tasks.body(r)));
+            }
         }
     }
     let names: Vec<&str> = names.collect();
@@ -422,46 +453,205 @@ struct Follow<'a> {
     seen: HashSet<PathBuf>,
     /// While reading a skill's folder: whether its repository is trusted.
     in_skill: Option<bool>,
-    /// Makefiles, package.json files and justfiles read, with whether they count half.
-    runners: HashMap<PathBuf, Option<(FileData, bool)>>,
+    /// References to missing files recorded so far.
+    missing: usize,
+    /// The runner's file in each folder asked about.
+    places: HashMap<(PathBuf, tasks::Runner), Place>,
+    /// Makefiles, package.json files and justfiles read.
+    runners: HashMap<PathBuf, Option<RunnerFile>>,
     /// The tasks used from each.
     tasks: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// How many tasks were followed, and whether some were left out.
+    followed: usize,
+    tasks_left_out: bool,
+    /// Scripts `skill_folder` read, whose own references nobody has followed yet.
+    unfollowed: HashMap<PathBuf, String>,
+}
+
+/// Where a runner's file is in a folder.
+#[derive(Clone, Default)]
+struct Place {
+    /// The file, and whether it is reached through a symlink (and so isn't read).
+    file: Option<(PathBuf, bool)>,
+    /// Names tried first that don't exist: creating one changes what runs.
+    missing: Vec<PathBuf>,
+}
+
+struct RunnerFile {
+    fd: FileData,
+    /// Committed in a trusted repository, so findings count half.
+    half: bool,
+    untracked: bool,
+    tasks: tasks::Tasks,
+    /// Rules already analyzed.
+    used: HashSet<usize>,
+    /// IMP002 and IMP004 are raised once per file.
+    noted: bool,
+}
+
+/// `path` with its file name as the disk spells it: on a case-insensitive one `makefile` also
+/// finds `Makefile`, which git knows only by its own name.
+fn as_spelled(path: PathBuf) -> PathBuf {
+    if !cfg!(any(windows, target_os = "macos")) {
+        return path;
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return path;
+    };
+    let names: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    if names.iter().any(|n| n == name) {
+        return path;
+    }
+    match names.iter().find(|n| n.eq_ignore_ascii_case(name)) {
+        Some(n) => dir.join(n),
+        None => path,
+    }
 }
 
 impl Follow<'_> {
-    /// Analyze what `task` (`make:setup`) runs according to the runner's `file`. Returns the
-    /// commands for further hops; None when the file doesn't define it.
-    fn task(&mut self, task: &str, file: &Path, root: &Path, line: usize) -> Option<String> {
-        if !self.runners.contains_key(file) {
-            let fd = match scanner::read_candidate(file, self.scan) {
+    /// The file `runner` would use in `base`, below `bound`.
+    fn place(&mut self, base: &Path, runner: tasks::Runner, bound: &Path) -> Place {
+        let key = (base.to_path_buf(), runner);
+        if let Some(p) = self.places.get(&key) {
+            return p.clone();
+        }
+        let mut place = Place::default();
+        for path in runner.files().iter().map(|n| base.join(n)).filter(|p| p.starts_with(bound)) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() || m.file_type().is_symlink() => {
+                    let link = via_symlink(bound, &path);
+                    place.file = Some((as_spelled(path), link));
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => place.missing.push(path),
+            }
+        }
+        self.places.insert(key, place.clone());
+        place
+    }
+
+    /// Note a file that doesn't exist, up to `MAX_MISSING`.
+    fn note_missing(&mut self, path: PathBuf) {
+        if self.missing < MAX_MISSING && self.seen.insert(path.clone()) {
+            self.missing += 1;
+            self.targets.push(Target::missing(path));
+        }
+    }
+
+    /// Analyze what the tasks in `raw` (`make:lint test`) run according to the runner's file in
+    /// `base`. Returns that file and the commands for further hops. `nested`: a script runs it.
+    fn task(
+        &mut self,
+        kind: Kind,
+        raw: &str,
+        base: &Path,
+        bound: &Path,
+        (line, excerpt): (usize, &str),
+        nested: bool,
+    ) -> Option<(PathBuf, String)> {
+        let (runner, names) = tasks::parse(raw)?;
+        let command = kind == Kind::Task;
+        let place = self.place(base, runner, bound);
+        if command && !nested {
+            for p in place.missing {
+                self.note_missing(p);
+            }
+        }
+        let (file, link) = place.file?;
+        let rel = file.strip_prefix(bound).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+        if link {
+            if command && self.seen.insert(file) {
+                let note = format!(" (`{rel}` is a symlink)");
+                self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
+            }
+            return None;
+        }
+        if !self.runners.contains_key(&file) {
+            let read = match scanner::read_candidate(&file, self.scan) {
                 Ok(ReadOutcome::Read(fd)) => Some(fd),
                 _ => None,
             };
-            let entry = fd.map(|fd| {
+            let entry = read.map(|fd| {
                 let ctx = self.enricher.git_state(&fd);
-                let half = ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false) && ctx.repo_trusted;
-                (fd, half)
+                RunnerFile {
+                    half: ctx.git_tracked == Some(true) && ctx.git_dirty == Some(false) && ctx.repo_trusted,
+                    untracked: ctx.git_root.is_some() && ctx.git_tracked != Some(true),
+                    tasks: tasks::Tasks::read(runner, &fd.text),
+                    used: HashSet::new(),
+                    noted: false,
+                    fd,
+                }
             });
-            self.runners.insert(file.to_path_buf(), entry);
+            self.runners.insert(file.clone(), entry);
         }
-        let (fd, half) = self.runners.get(file)?.as_ref()?;
-        self.tasks.entry(file.to_path_buf()).or_default().insert(task.to_string());
-        let (runner, name) = tasks::parse(task)?;
-        let cmds = tasks::commands(runner, &fd.text, name)?;
-        let rel = file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/");
-        self.out.extend(self.an.analyze_reference(&cmds, "RUN", line, &rel, *half));
-        Some(cmds)
+        let rf = self.runners.get_mut(&file)?.as_mut()?;
+        let (mut found, mut cmds) = (false, Vec::new());
+        // An empty name is the default task.
+        for (i, name) in names.split(' ').enumerate() {
+            let task = format!("{}:{name}", raw.split(':').next().unwrap_or(""));
+            let Some(rules) = rf.tasks.rules(name) else {
+                if i == 0 && command && self.missing < MAX_MISSING && self.tasks.entry(file.clone()).or_default().insert(task) {
+                    self.missing += 1;
+                }
+                // The runner stops at a name it has no task for, unless (make) it is a file.
+                if name.is_empty() || std::fs::symlink_metadata(base.join(name)).is_err() {
+                    break;
+                }
+                continue;
+            };
+            let used = self.tasks.entry(file.clone()).or_default();
+            if !used.contains(&task) {
+                if self.followed == MAX_TASKS {
+                    if !std::mem::replace(&mut self.tasks_left_out, true) {
+                        let note = format!(" (only the first {MAX_TASKS} tasks were followed)");
+                        self.out.push(self.an.reference_finding("IMP003", false, line, excerpt, &note));
+                    }
+                    break;
+                }
+                self.followed += 1;
+                used.insert(task);
+            }
+            found = true;
+            cmds.extend(rules.into_iter().filter(|r| rf.used.insert(*r)).map(|r| rf.tasks.body(r)));
+        }
+        if (found || command) && !std::mem::replace(&mut rf.noted, found || command) {
+            if rf.fd.truncated {
+                let note = format!(" (`{rel}` is larger than scan.max_file_size)");
+                self.out.push(self.an.reference_finding("IMP004", true, line, excerpt, &note));
+            }
+            // An edited one is ordinary (a version bump), and its tasks' own hash says if they changed.
+            if rf.untracked && !nested {
+                let note = format!(" (`{rel}` is not tracked by git)");
+                self.out.push(self.an.reference_finding("IMP002", true, line, excerpt, &note));
+            }
+        }
+        let cmds = cmds.join("\n");
+        if cmds.is_empty() {
+            return None;
+        }
+        self.out.extend(self.an.analyze_reference(&cmds, "RUN", line, &rel, rf.half));
+        Some((file, cmds))
     }
 
-    /// The runners' files as targets, hashed over the tasks used only.
+    /// The runners' files as targets, hashed over the tasks used only. One that is also read
+    /// as a whole (`@package.json`) is already there with its full hash.
     fn task_targets(&mut self) {
         for (path, names) in std::mem::take(&mut self.tasks) {
-            let Some(Some((fd, _))) = self.runners.get(&path) else { continue };
+            let Some(Some(rf)) = self.runners.get(&path) else { continue };
+            if names.is_empty() || self.targets.iter().any(|t| t.path == path) {
+                continue;
+            }
             self.targets.push(Target {
-                size: fd.size,
-                mtime: fd.mtime,
-                file_id: fd.file_id.clone(),
-                sha256: Some(task_hash(&fd.text, names.iter().map(String::as_str))),
+                size: rf.fd.size,
+                mtime: rf.fd.mtime,
+                file_id: rf.fd.file_id.clone(),
+                sha256: Some(task_hash_of(&rf.tasks, names.iter().map(String::as_str))),
                 path,
             });
         }
@@ -489,7 +679,7 @@ impl Follow<'_> {
             self.out.push(self.an.reference_finding("IMP004", false, line, excerpt, &note));
             return None;
         }
-        if tfd.truncated && !nested {
+        if tfd.truncated {
             let note = format!(" (`{rel}` is larger than scan.max_file_size)");
             self.out.push(self.an.reference_finding("IMP004", true, line, excerpt, &note));
         }
@@ -580,7 +770,10 @@ impl Follow<'_> {
                 read += 1;
                 self.seen.insert(p.clone());
                 let start = self.out.len();
-                self.read(kind, &p, dir, 1, &rel, false);
+                let text = self.read(kind, &p, dir, 1, &rel, false);
+                if let Some(text) = text.filter(|_| kind == Kind::Run) {
+                    self.unfollowed.insert(p.clone(), text);
+                }
                 // Reference documents name `.env` and key files as a matter of course.
                 let mention = |f: &&mut Finding| f.category == "credential-access";
                 for f in self.out[start..].iter_mut().filter(|f| kind == Kind::Import && mention(f)) {
@@ -599,28 +792,38 @@ impl Follow<'_> {
 
 /// Files in a skill that can't be reviewed by reading them: (what it is, serious).
 fn opaque(path: &Path, ext: &str) -> Option<(&'static str, bool)> {
-    match ext {
-        "pyc" | "pyo" => {
-            // __pycache__/x.cpython-312.pyc belongs to ../x.py; Python runs it unseen either way.
-            return Some(("Python bytecode, which runs instead of the source beside it", true));
-        }
-        "exe" | "dll" | "so" | "dylib" | "scr" | "com" | "msi" | "jar" | "class" | "node" | "wasm" | "bin" => {
-            return Some(("a compiled program or library", false))
-        }
-        "docx" | "xlsx" | "pptx" | "doc" | "xls" | "docm" | "xlsm" => return Some(("an Office document, whose text isn't scanned", false)),
-        "zip" | "7z" | "rar" | "gz" | "tgz" | "tar" | "xz" | "bz2" => return Some(("an archive, whose contents aren't scanned", false)),
-        _ => {}
-    }
     use std::io::Read;
+    if let Some(known) = opaque_type(ext) {
+        return Some(known);
+    }
     // Only regular files: opening a named pipe or device would block the scan.
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     let mut head = [0u8; 4];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    opaque_program(&head)
+}
+
+/// `opaque`, by file extension.
+pub(crate) fn opaque_type(ext: &str) -> Option<(&'static str, bool)> {
+    match ext {
+        // __pycache__/x.cpython-312.pyc belongs to ../x.py; Python runs it unseen either way.
+        "pyc" | "pyo" => Some(("Python bytecode, which runs instead of the source beside it", true)),
+        "exe" | "dll" | "so" | "dylib" | "scr" | "com" | "msi" | "jar" | "class" | "node" | "wasm" | "bin" => {
+            Some(("a compiled program or library", false))
+        }
+        "docx" | "xlsx" | "pptx" | "doc" | "xls" | "docm" | "xlsm" => Some(("an Office document, whose text isn't scanned", false)),
+        "zip" | "7z" | "rar" | "gz" | "tgz" | "tar" | "xz" | "bz2" => Some(("an archive, whose contents aren't scanned", false)),
+        _ => None,
+    }
+}
+
+/// `opaque`, by the first bytes of a file with an innocent name.
+pub(crate) fn opaque_program(head: &[u8]) -> Option<(&'static str, bool)> {
     let program = head.starts_with(b"MZ\x90")
-        || head == *b"\x7fELF"
-        || matches!(head, [0xCF, 0xFA, 0xED, 0xFE] | [0xCE, 0xFA, 0xED, 0xFE] | [0xCA, 0xFE, 0xBA, 0xBE]);
+        || head.starts_with(b"\x7fELF")
+        || matches!(head, [0xCF | 0xCE, 0xFA, 0xED, 0xFE, ..] | [0xCA, 0xFE, 0xBA, 0xBE, ..]);
     program.then_some(("a compiled program under another name", true))
 }
 
@@ -643,16 +846,39 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
         targets: Vec::new(),
         seen: HashSet::from([fd.path.clone()]),
         in_skill: None,
+        missing: 0,
+        places: HashMap::new(),
         runners: HashMap::new(),
         tasks: BTreeMap::new(),
+        followed: 0,
+        tasks_left_out: false,
+        unfollowed: HashMap::new(),
     };
     // Separate budgets: references to files that don't exist must not use up the reads.
     // A missing reference costs one stat per base, so the work stays bounded by the text read.
-    let (mut read, mut missing, mut nested) = (0usize, 0usize, 0usize);
+    let (mut read, mut nested) = (0usize, 0usize);
+    let (mut skill_read, mut nested_left_out) = (false, false);
     let mut seen_tasks = HashSet::new();
-    // (text, the file it came from, depth, line in the scanned file that led here, is a script)
-    let mut queue = vec![(fd.text.clone(), fd.path.clone(), 0u32, None::<usize>, false)];
-    'files: while let Some((text, from, depth, via, script)) = queue.pop() {
+    // (text, the file it came from, depth, line in the scanned file that led here)
+    let mut queue = vec![(fd.text.clone(), fd.path.clone(), 0u32, None::<usize>)];
+    // What scripts run in turn waits until everything the instructions name themselves, and the
+    // skill's folder, has been read: those report more, and must not find a file already taken.
+    let mut scripts = Vec::new();
+    'files: loop {
+        let ((text, from, depth, via), script) = match queue.pop() {
+            Some(q) => (q, false),
+            None if skill && !skill_read => {
+                skill_read = true;
+                f.in_skill = Some(ctx.repo_trusted);
+                f.skill_folder(dir);
+                f.in_skill = None;
+                continue;
+            }
+            None => match scripts.pop() {
+                Some(q) => (q, true),
+                None => break,
+            },
+        };
         let here = from.parent().unwrap_or(dir).to_path_buf();
         let lines: Vec<&str> = text.lines().collect();
         let mut refs = if script {
@@ -668,30 +894,15 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
             }
             let line = via.unwrap_or(i + 1);
             let excerpt = lines.get(i).copied().unwrap_or("");
-            if kind == Kind::Task {
-                let files = tasks::parse(&raw).map_or(&[][..], |(r, _)| r.files());
+            if kind.is_task() {
+                let Some(bound) = &bound else { continue };
                 for base in bases(kind, &from, &here, ctx.git_root.as_deref()) {
-                    let inside = |p: &PathBuf| bound.as_ref().filter(|b| p.starts_with(b)).cloned();
-                    let found = files
-                        .iter()
-                        .map(|n| base.join(n))
-                        .find(|p| inside(p).is_some() && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
-                    let Some((file, root)) = found.and_then(|p| inside(&p).map(|r| (p, r))) else {
-                        continue;
-                    };
-                    if seen_tasks.contains(&(file.clone(), raw.clone())) || via_symlink(&root, &file) {
+                    if !seen_tasks.insert((base.clone(), kind, raw.clone())) {
                         continue;
                     }
-                    if seen_tasks.len() == MAX_TASKS {
-                        let note = format!(" (only the first {MAX_TASKS} tasks were looked up)");
-                        f.out.push(an.reference_finding("IMP003", false, line, excerpt, &note));
-                        break 'files;
-                    }
-                    if let Some(cmds) = f.task(&raw, &file, &root, line) {
-                        seen_tasks.insert((file.clone(), raw.clone()));
-                        if depth < MAX_DEPTH {
-                            queue.push((cmds, file, depth + 1, Some(line), true));
-                        }
+                    let ran = f.task(kind, &raw, &base, bound, (line, excerpt), script);
+                    if let Some((file, cmds)) = ran.filter(|_| depth < MAX_DEPTH) {
+                        scripts.push((cmds, file, depth + 1, Some(line)));
                     }
                 }
                 continue;
@@ -723,9 +934,8 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                 let root = in_bound.or_else(|| user_dirs.iter().find(|u| target.starts_with(u))).cloned();
                 let Ok(meta) = std::fs::symlink_metadata(&target) else {
                     let record = !script && !matches!(kind, Kind::Link | Kind::Maybe);
-                    if root.is_some() && record && missing < MAX_MISSING && f.seen.insert(target.clone()) {
-                        missing += 1;
-                        f.targets.push(Target::missing(target));
+                    if root.is_some() && record {
+                        f.note_missing(target);
                     }
                     continue;
                 };
@@ -743,33 +953,46 @@ pub fn expand(an: &Analyzer, enricher: &Enricher, scan: &ScanConfig, fd: &FileDa
                     }
                     continue;
                 }
-                if !meta.is_file() || !f.seen.insert(target.clone()) {
+                if !meta.is_file() {
+                    continue;
+                }
+                if f.seen.contains(&target) {
+                    if let Some(text) = f.unfollowed.remove(&target).filter(|_| depth < MAX_DEPTH) {
+                        scripts.push((text, target, depth + 1, Some(line)));
+                    }
                     continue;
                 }
                 if script {
                     if nested == MAX_NESTED {
+                        if !std::mem::replace(&mut nested_left_out, true) {
+                            let note = format!(" (only the first {MAX_NESTED} scripts run by other scripts were read)");
+                            f.out.push(an.reference_finding("IMP003", false, line, excerpt, &note));
+                        }
                         continue;
                     }
                     nested += 1;
                 } else if read == MAX_TARGETS {
                     let note = format!(" (only the first {MAX_TARGETS} were read)");
                     f.out.push(an.reference_finding("IMP003", false, line, excerpt, &note));
-                    break 'files;
+                    queue.clear();
+                    continue 'files;
                 }
                 read += usize::from(!script);
+                f.seen.insert(target.clone());
                 if let Some(text) = f.read(kind, &target, &root, line, excerpt, script) {
                     if kind != Kind::Link && depth < MAX_DEPTH {
-                        queue.push((text, target, depth + 1, Some(line), kind.runs()));
+                        let next = (text, target, depth + 1, Some(line));
+                        if kind.runs() {
+                            scripts.push(next);
+                        } else {
+                            queue.push(next);
+                        }
                     }
                 }
             }
         }
     }
     f.task_targets();
-    if skill {
-        f.in_skill = Some(ctx.repo_trusted);
-        f.skill_folder(dir);
-    }
     (f.out, f.targets)
 }
 

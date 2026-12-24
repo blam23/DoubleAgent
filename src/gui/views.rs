@@ -1527,7 +1527,8 @@ impl DoubleAgentApp {
                 let Some(path) = rfd::FileDialog::new().add_filter("DoubleAgent config", &["toml"]).pick_file() else {
                     return Ok(String::new());
                 };
-                let (cfg, _) = Config::load(Some(&path))?;
+                // Its user rules are looked up when it is saved, beside the config it becomes.
+                let (cfg, _) = Config::load_settings(Some(&path))?;
                 self.draft = Draft::new(&cfg);
                 Ok(format!("Imported {} · Save & apply to use it", path.display()))
             }
@@ -1873,7 +1874,8 @@ fn options_form(
         |_| {},
         Some(|ui: &mut Ui| list_editor(ui, &mut draft.exclude_dirs, 4)),
     );
-    let mut max_kb = draft.cfg.scan.max_file_size / 1024;
+    let shown_kb = draft.cfg.scan.max_file_size.div_ceil(1024).max(1);
+    let mut max_kb = shown_kb;
     settings_card(
         ui,
         Some(Icon::Document),
@@ -1883,7 +1885,10 @@ fn options_form(
             number(ui, &mut max_kb, 1..=65536, " KB");
         },
     );
-    draft.cfg.scan.max_file_size = max_kb * 1024;
+    // Only an edit changes it: a size that isn't whole KB must not count as one.
+    if max_kb != shown_kb {
+        draft.cfg.scan.max_file_size = max_kb * 1024;
+    }
     settings_card(ui, None, "Follow symlinks and junctions", "", |ui| {
         toggle(ui, true, &mut draft.cfg.scan.follow_symlinks);
     });

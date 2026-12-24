@@ -157,6 +157,8 @@ struct DoubleAgentApp {
     tray: Option<TrayHandle>,
     tray_events: Receiver<TrayEvent>,
     config_path: PathBuf,
+    /// `config_path` is the per-user default, so `rules.d` beside it counts.
+    default_config: bool,
     db_path: PathBuf,
     cli_paths: Vec<PathBuf>,
     cfg: Config,
@@ -469,8 +471,10 @@ impl DoubleAgentApp {
 
     /// Write the config, apply the startup setting and restart the monitor with it.
     fn save_options(&mut self) -> Result<()> {
-        let cfg = self.draft.to_config();
+        let mut cfg = self.draft.to_config();
         cfg.validate()?;
+        // Not part of the draft: reset and imported settings come without them.
+        cfg.load_user_rules(&self.config_path, self.default_config)?;
         if let Some(dir) = self.config_path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
@@ -796,6 +800,7 @@ fn main() -> Result<()> {
                 tray,
                 tray_events,
                 config_path,
+                default_config: args.config.is_none(),
                 db_path,
                 cli_paths: args.paths,
                 draft: options::Draft::new(&cfg),

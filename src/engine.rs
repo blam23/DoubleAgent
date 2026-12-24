@@ -233,8 +233,10 @@ impl Allow {
 
     fn pin(&self, path: &Path) -> Option<&AllowRule> {
         let p = path.to_string_lossy();
+        // The newest: an older version could leave one behind under another spelling.
         self.rules
             .iter()
+            .rev()
             .find(|r| r.kind == "pin" && (r.pattern == p || (cfg!(windows) && r.pattern.eq_ignore_ascii_case(&p))))
     }
 
@@ -521,12 +523,22 @@ impl<'a> Engine<'a> {
             .map(|(root, b)| b.accept(root, path, &mut stat.findings))
             .sum();
         if removed > 0 {
+            self.analyzer.drop_accepted_chains(&mut stat.findings);
             stat.score = crate::analyzer::score_for(path, &stat.findings);
             if let Some(ml) = ml {
                 self.ml.refuse(path, ml, stat);
             }
         }
         removed
+    }
+
+    /// The hash a pin on the file at `path` compares, worked out from what is on disk now: the
+    /// file with what it imports or runs. None when it isn't rated as an agent file.
+    pub fn effective_hash(&self, path: &Path) -> Result<Option<String>> {
+        let ReadOutcome::Read(fd) = read_for_analysis(path, &self.cfg.scan)? else {
+            return Ok(None);
+        };
+        Ok(self.evaluate_read(fd)?.map(|r| r.effective().to_string()))
     }
 
     /// Is the file as it was when another scanner rated it? Its own content and every file

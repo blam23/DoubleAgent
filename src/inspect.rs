@@ -46,8 +46,15 @@ const DOT_DIRS: &[&str] = &[
 ];
 
 /// Files an agent started in `dir` may load: (from the project, from the user's own setup).
-/// Folders above `dir` count up to the repository root; the home folder is the user's part.
-pub fn loaded_files(dir: &Path, scan: &ScanConfig, matcher: &Matcher, home: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// Folders above `dir` count up to the repository root; the home folder is the user's part,
+/// walked only `with_user`.
+pub fn loaded_files(
+    dir: &Path,
+    scan: &ScanConfig,
+    matcher: &Matcher,
+    home: Option<&Path>,
+    with_user: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let root = crate::gitdiff::repo_root(dir).filter(|r| home != Some(r.as_path()));
     let mut project = Vec::new();
     for d in dir.ancestors() {
@@ -59,7 +66,8 @@ pub fn loaded_files(dir: &Path, scan: &ScanConfig, matcher: &Matcher, home: Opti
             break;
         }
     }
-    (project, home.map(|h| user_files(h, scan, matcher)).unwrap_or_default())
+    let user = home.filter(|_| with_user).map(|h| user_files(h, scan, matcher));
+    (project, user.unwrap_or_default())
 }
 
 /// Folders inside an agent's home folder that aren't read for other projects: their memory
@@ -326,7 +334,7 @@ mod tests {
         }
         let scan = ScanConfig::default();
         let m = Matcher::new(&scan).unwrap();
-        let (project, user) = loaded_files(&repo.join("sub"), &scan, &m, Some(&home));
+        let (project, user) = loaded_files(&repo.join("sub"), &scan, &m, Some(&home), true);
         let rel = |v: &[PathBuf], r: &Path| -> Vec<String> { v.iter().map(|p| scanner::slash_path(p.strip_prefix(r).unwrap())).collect() };
         let mut got = rel(&project, &repo);
         got.sort();

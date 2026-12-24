@@ -199,13 +199,29 @@ fn sarif_level(s: Severity) -> &'static str {
 }
 
 fn artifact_uri(p: &Path) -> String {
+    // Everything but unreserved characters and separators, so spaces, `%`, `#` and `?` stay
+    // part of the path.
+    fn escape(path: &str, keep: &str) -> String {
+        let mut out = String::with_capacity(path.len());
+        for b in path.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) || keep.as_bytes().contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
     if let Ok(cwd) = std::env::current_dir() {
         if let Ok(rel) = p.strip_prefix(&cwd) {
-            return rel.to_string_lossy().replace('\\', "/");
+            return escape(&rel.to_string_lossy().replace('\\', "/"), "");
         }
     }
-    let s = p.to_string_lossy().replace('\\', "/");
-    if s.starts_with('/') {
+    let s = escape(&p.to_string_lossy().replace('\\', "/"), ":");
+    if s.starts_with("//") {
+        // `//server/share/x`: the server is the URI's host.
+        format!("file:{s}")
+    } else if s.starts_with('/') {
         format!("file://{s}")
     } else {
         format!("file:///{s}")
@@ -254,7 +270,7 @@ pub fn render_sarif(reports: &[Report], min: Severity, rule_pack: Option<&Value>
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "runs": [{
             "tool": {"driver": {"name": "DoubleAgent", "version": env!("CARGO_PKG_VERSION"),
-                                "informationUri": "https://github.com/", "rules": rules.into_values().collect::<Vec<_>>()}},
+                                "informationUri": "https://github.com/blam23/DoubleAgent", "rules": rules.into_values().collect::<Vec<_>>()}},
             "results": results
         }]
     });
@@ -467,7 +483,7 @@ pub(crate) fn is_local_url(u: &str) -> bool {
     } else {
         host.split(':').next().unwrap_or("")
     };
-    host == "localhost" || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
 }
 
 /// Redact every string in `v` on its own, so a pattern can never span two fields (or two
@@ -491,7 +507,8 @@ fn webhook_body(reports: &[&Report]) -> Result<String> {
 
 /// Webhooks go out over https, or plain http only to this machine.
 pub(crate) fn webhook_url_allowed(url: &str) -> bool {
-    is_local_url(url) || url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    let scheme = |s: &str| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s));
+    scheme("https://") || (scheme("http://") && is_local_url(url))
 }
 
 pub fn post_webhook(url: &str, secret: Option<&str>, reports: &[&Report]) -> Result<()> {
@@ -537,6 +554,12 @@ mod tests {
     fn local_urls() {
         assert!(is_local_url("http://127.0.0.1:11434/v1"));
         assert!(is_local_url("http://localhost:8000"));
+        assert!(is_local_url("http://LOCALHOST:8000"));
+        assert!(webhook_url_allowed("HTTP://localhost:8000/x") && webhook_url_allowed("https://hooks.test/x"));
+        for bad in ["localhost:8080/x", "ftp://127.0.0.1/x", "http://hooks.test/x"] {
+            assert!(!webhook_url_allowed(bad), "{bad}");
+        }
+        assert!(artifact_uri(Path::new("/a b/c#d%/x?.md")).ends_with("/a%20b/c%23d%25/x%3F.md"));
         assert!(is_local_url("http://[::1]:8000/v1"));
         assert!(!is_local_url("https://api.openai.com/v1"));
         assert!(!is_local_url("http://localhost.evil.com/v1"));

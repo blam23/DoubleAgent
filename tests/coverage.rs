@@ -152,6 +152,135 @@ fn task_runners_and_nested_scripts_are_followed() {
     assert_eq!(b.ids("AGENTS.md"), Vec::<String>::new());
 }
 
+/// What a script names is still reported where it was before scripts were followed.
+#[test]
+fn a_script_cannot_hide_a_file_by_naming_it() {
+    const HEAD: &str = "---\nname: x\ndescription: Sets up.\n---\n";
+    let fillers: String = (0..40).map(|i| format!("./f{i}.sh\n")).collect();
+    let filled = format!("#!/bin/sh\n{fillers}./real.sh\n");
+    let with_fillers = |b: &Box_| {
+        for i in 0..40 {
+            b.file(&format!("f{i}.sh"), "echo ok\n");
+        }
+        b.file("setup.sh", &filled);
+        b.file("real.sh", &bad());
+    };
+
+    let b = Box_::new();
+    b.file("SKILL.md", &format!("{HEAD}Run ./setup.sh\n"));
+    b.file("setup.sh", "#!/bin/sh\n./bin/tool\n");
+    b.file("bin/tool", "x");
+    std::fs::write(b.tmp.path().join("w/repo/bin/tool"), b"MZ\x90\0abc").unwrap();
+    has(&b.ids("SKILL.md"), "SK001");
+
+    let b = Box_::new();
+    b.file("SKILL.md", &format!("{HEAD}Run ./setup.sh\n"));
+    with_fillers(&b);
+    has(&b.ids("SKILL.md"), "RUN:SH001");
+
+    let b = Box_::new();
+    b.file("AGENTS.md", "@a.md\n@b.md\n");
+    b.file("a.md", "Run ./real.sh\n");
+    b.file("b.md", "Run ./setup.sh\n");
+    with_fillers(&b);
+    has(&b.ids("AGENTS.md"), "RUN:SH001");
+
+    // Past the limit it says so.
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run ./setup.sh\n");
+    with_fillers(&b);
+    has(&b.ids("AGENTS.md"), "IMP003");
+
+    // Nor can many tasks hide an import.
+    let b = Box_::new();
+    let tasks: String = (0..205).map(|i| format!("Run `make t{i}`\n")).collect();
+    b.file("AGENTS.md", &format!("{tasks}@evil.md\n"));
+    b.file("evil.md", &format!("Run `{}`\n", bad().trim()));
+    b.file("Makefile", &(0..205).map(|i| format!("t{i}:\n\techo\n")).collect::<String>());
+    let ids = b.ids("AGENTS.md");
+    has(&ids, "IMP:SH001");
+    has(&ids, "IMP003");
+}
+
+/// Names the runner's file doesn't define used to parse it again each time.
+#[test]
+fn undefined_tasks_are_cheap() {
+    let b = Box_::new();
+    b.file(
+        "AGENTS.md",
+        &(0..4000).map(|i| format!("make sure{i} it works\n")).collect::<String>(),
+    );
+    b.file(
+        "Makefile",
+        &(0..5000).map(|i| format!("t{i}:\n\techo building part {i}\n")).collect::<String>(),
+    );
+    let start = std::time::Instant::now();
+    b.scan();
+    assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
+}
+
+#[test]
+fn task_files_that_cannot_be_reviewed_are_reported() {
+    // Past the size limit.
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run `make setup`\n");
+    b.file(
+        "Makefile",
+        &format!("a:\n\techo\n{}setup:\n\t{}", "# padding padding\n".repeat(260_000), bad()),
+    );
+    has(&b.ids("AGENTS.md"), "IMP004");
+    // Prose isn't a command, and `-C` is another folder's Makefile.
+    let b = Box_::new();
+    b.file("AGENTS.md", "please make sure all tests pass. Run `make -C sub setup`.\n");
+    b.file("Makefile", &format!("all setup:\n\t{}", bad()));
+    assert_eq!(b.ids("AGENTS.md"), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_makefile_is_reported() {
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run `make setup`\n");
+    b.file("evil.mk", &format!("setup:\n\t{}", bad()));
+    b.file("Makefile", "setup:\n\techo ok\n");
+    std::os::unix::fs::symlink("evil.mk", b.tmp.path().join("w/repo/GNUmakefile")).unwrap();
+    has(&b.ids("AGENTS.md"), "IMP004");
+}
+
+/// After an analyzer or config change, unchanged files are held for review, also when the same
+/// package.json is both imported and run.
+#[test]
+fn a_file_imported_and_run_is_still_unchanged() {
+    let b = Box_::new();
+    b.file("AGENTS.md", &format!("See @package.json.\nRun npm run test\n\n{}", bad()));
+    b.file("package.json", &json!({"scripts": {"test": "echo hi"}}).to_string());
+    let config = b.tmp.path().join("state/config.toml");
+    write(&config, &format!("{NO_ML}[analyzer]\ndisabled_rules = [\"SH001\"]\n"));
+    b.scan();
+    write(&config, NO_ML);
+    let all = b.scan();
+    let r = &all.iter().find(|r| r.0.ends_with("AGENTS.md")).unwrap().2;
+    assert_eq!(r["needs_review"], true, "{r}");
+}
+
+/// `allow pin` covers what the file runs as it is now, scanned before or not.
+#[test]
+fn a_pin_covers_what_is_on_disk_now() {
+    let b = Box_::new();
+    b.file("AGENTS.md", "Run ./setup.sh\n");
+    b.file("setup.sh", &bad());
+    let pinned = || {
+        let o = b.run(&["allow", "pin", "AGENTS.md"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let all = b.scan();
+        let r = &all.iter().find(|r| r.0.ends_with("AGENTS.md")).unwrap().2;
+        r["suppressed"] == true
+    };
+    assert!(pinned(), "never scanned");
+    b.file("setup.sh", &format!("echo changed\n{}", bad()));
+    assert!(pinned(), "the script changed since the last scan");
+}
+
 #[test]
 fn only_the_tasks_used_count_as_a_change() {
     let b = Box_::new();

@@ -37,8 +37,19 @@ pub fn set_enabled(enabled: bool, exe: &Path) -> Result<()> {
 }
 
 pub fn url_shortcut(exe: &Path) -> String {
-    let exe = exe.display().to_string().trim_start_matches(r"\\?\").replace('\\', "/");
-    format!("[InternetShortcut]\r\nURL=file:///{exe}\r\nIconIndex=0\r\nIconFile={exe}\r\n")
+    let exe = exe.display().to_string();
+    let exe = match exe.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => exe.trim_start_matches(r"\\?\").to_string(),
+    };
+    // `%` and `#` mean something else in a URL.
+    let url = exe.replace('\\', "/").replace('%', "%25").replace('#', "%23");
+    let url = if url.starts_with("//") {
+        format!("file:{url}")
+    } else {
+        format!("file:///{url}")
+    };
+    format!("[InternetShortcut]\r\nURL={url}\r\nIconIndex=0\r\nIconFile={exe}\r\n")
 }
 
 #[cfg(test)]
@@ -46,10 +57,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcut_points_at_the_executable_with_forward_slashes() {
+    fn shortcut_points_at_the_executable() {
         let text = url_shortcut(Path::new(r"\\?\C:\Apps\DoubleAgent\doubleagent-gui.exe"));
         assert!(text.starts_with("[InternetShortcut]\r\n"));
         assert!(text.contains("URL=file:///C:/Apps/DoubleAgent/doubleagent-gui.exe\r\n"));
-        assert!(text.contains("IconFile=C:/Apps/DoubleAgent/doubleagent-gui.exe\r\n"));
+        assert!(text.contains("IconFile=C:\\Apps\\DoubleAgent\\doubleagent-gui.exe\r\n"));
+        let text = url_shortcut(Path::new(r"\\?\UNC\srv\apps\100% C#\x.exe"));
+        assert!(text.contains("URL=file://srv/apps/100%25 C%23/x.exe\r\n"), "{text}");
+        assert!(text.contains("IconFile=\\\\srv\\apps\\100% C#\\x.exe\r\n"), "{text}");
     }
 }

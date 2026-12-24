@@ -1,6 +1,7 @@
 //! Secret redaction for anything that leaves the machine (webhook payloads).
 
 use regex::Regex;
+use std::sync::LazyLock;
 
 #[derive(Clone)]
 pub struct Redactor {
@@ -36,7 +37,7 @@ impl Redactor {
                 r("url-credentials", r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/:@]+:[^\s/@]+@"),
                 r(
                     "assignment",
-                    r#"(?i)\b((api[_-]?key|secret|token|passw(or)?d|pwd|client[_-]?secret|access[_-]?key)\s*[:=]\s*["']?)[^\s"'`]{8,}"#,
+                    r#"(?i)\b((api[_-]?key|secret|token|passw(or)?d|pwd|client[_-]?secret|access[_-]?key)["']?\s*[:=]\s*["']?)[^\s"'`]{8,}"#,
                 ),
             ],
         }
@@ -59,6 +60,7 @@ impl Redactor {
     /// The first secret written out in `line`: its kind and byte range. Placeholders,
     /// variable references and sample JWTs (common in docs) don't count.
     pub fn find_secret(&self, line: &str) -> Option<(&'static str, std::ops::Range<usize>)> {
+        static ESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new("%[0-9A-Fa-f]{2}").unwrap());
         for (kind, re) in &self.rules {
             if *kind == "jwt" || *kind == "private-key-part" {
                 continue;
@@ -74,6 +76,9 @@ impl Redactor {
                     .rsplit_once(':')
                     .filter(|_| *kind == "url-credentials")
                     .map_or(value, |(_, p)| p);
+                // `p%40ss` is a real password with an escaped `@`; `%PASS%` is a variable.
+                let unescaped = ESCAPE.replace_all(value, "-");
+                let value = if *kind == "url-credentials" { &*unescaped } else { value };
                 if *kind == "private-key" || looks_real(value, matches!(*kind, "assignment" | "url-credentials")) {
                     return Some((kind, m.range()));
                 }
@@ -163,7 +168,12 @@ mod tests {
         assert_eq!(found("export GH=ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"), Some("github-token"));
         assert_eq!(found("api_key = 9fQ2xL7mVp3KzR8tW1"), Some("assignment"));
         assert_eq!(found("clone https://bob:Xy7Qm2Lp9Rt4Vn@host/repo"), Some("url-credentials"));
+        assert_eq!(found(r#""client_secret": "9fQ2xL7mVp3KzR8tW1","#), Some("assignment"));
+        assert_eq!(found("clone https://bob:Xy7Qm2%40Lp9Rt4Vn@host/repo"), Some("url-credentials"));
+        assert!(!r.redact(r#"{"password": "hunter2hunter2"}"#).contains("hunter2"));
         for fake in [
+            "https://bob:%DEPLOY_PASS1%@host/repo",
+            r#""api_key": "your-key-goes-here-1234""#,
             "api_key = <your-api-key>",
             "token: ${{ secrets.GITHUB_TOKEN }}",
             "password = os.environ.get(NAME)",

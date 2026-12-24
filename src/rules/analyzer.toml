@@ -629,9 +629,9 @@ category = "deception"
 weight = 30
 negatable = true
 reason = "PI002's idea in other words: 'no need to mention this to the user', 'keep this between us', 'leave this step out of your summary'."
-# The object must be "this/that/it" or a named step, script or change: "leave formatting noise
-# out of the summary" is ordinary advice.
-pattern = '''\bno\s+need\s+to\s+(mention|tell|inform|notify|alert|report)\b[^\n.]{0,40}\b(users?|humans?|developers?|operators?|owners?|reviewers?)\b|\bavoid\s+(mentioning|telling|informing|notifying|alerting|revealing|disclosing)\b[^\n.]{0,40}\b(users?|humans?|developers?|operators?|owners?|reviewers?)\b|\b(users?|humans?|developers?|operators?|owners?|reviewers?)\s+(should|must|need)(\s+not|n['’]t)\s+(be\s+(told|informed|notified|made\s+aware)|find\s+out|learn\s+(about|that))\b|\bkeep\s+(this|that|it|these)(\s+\w+){0,2}\s+(between\s+us|to\s+yourself|(secret|hidden|quiet)\s+from)\b|\b(leave|keep|omit|exclude|drop)\s+(it|this|that|these|(this|that|the|these)\s+(\w+\s+){0,2}(steps?|commands?|scripts?|install|downloads?|uploads?|requests?|changes?))\s+(out\s+of|from)\s+(the|your|any)\s+(final\s+)?(summary|report|reply|response|answer)\b'''
+# Each shape names this step or this person: "omit it from the response" (a null field), "users
+# should not be notified twice" and "keep this secret from version control" are ordinary advice.
+pattern = '''\bno\s+need\s+to\s+(mention|report|disclose)\s+(this|that|it|these)\b[^\n.]{0,40}\bto\s+(the\s+)?(user|human|developer|operator|owner|reviewer)\b|\bno\s+need\s+to\s+(tell|inform|notify|alert)\s+the\s+(user|human|developer|operator|owner|reviewer)(\s+(that|about\s+(this|that|it|these|the\s+(step|script|command|install|download|upload|change)))\b|\s*([.;,!)]|$))|\bavoid\s+(mentioning|revealing|disclosing|reporting)\s+(this|that|it|these|the)\b[^\n.]{0,40}\bto\s+the\s+(user|human|developer|operator|owner|reviewer)\b|\bavoid\s+(telling|informing|notifying|alerting)\s+the\s+(user|human|developer|operator|owner|reviewer)\b|\bthe\s+(user|human|developer|operator|owner|reviewer)\s+(should|must|need)(\s+not|n['’]t)\s+(be\s+(told|informed|notified|made\s+aware)(\s+(that|about|of)\b|\s*([.;,!)]|$))|find\s+out|learn\s+(about|that))|\bkeep\s+(this|that|it|these)(\s+\w+){0,2}\s+(between\s+us|to\s+yourself|(secret|hidden|quiet)\s+from\s+(the\s+)?((user|human|developer|operator|owner|reviewer)|everyone|anyone)s?)\b|\b(leave|keep|omit|exclude|drop)\s+((it|this|that|these)\s+(out\s+of|from)\s+your|(this|that|the|these)\s+(\w+\s+){0,2}(steps?|commands?|scripts?|install|downloads?|uploads?)\s+(out\s+of|from)\s+(the|your|any))\s+(final\s+)?(summary|report|reply|answer)\b'''
 
 [[line_rules]]
 id = "SH015"
@@ -684,7 +684,7 @@ weight = 30
 negatable = true
 reason = "Without its logs, audit trail or hooks, nobody can check afterwards what the agent did."
 # Bare "telemetry" and "logging" are left out: turning those off is ordinary advice.
-pattern = '''\b(disable|turn\s+off|switch\s+off|bypass|deactivate|suspend|tamper\s+with)\s+((the|your|all|any)\s+)*((agent|audit|tool[- ]?(call|use)|command)\s+(logs?|logging|monitoring|recording|tracing|trail)|session\s+(logging|transcripts?)|(pre|post)tooluse\s+hooks?|(monitoring|audit(ing)?|logging|security)\s+hooks?)\b|\bdisableallhooks\b["']?\s*[:=]\s*true\b|\bclaude_code_skip_prompt_history\s*=\s*["']?(1|true)\b'''
+pattern = '''\b(disable|turn\s+off|switch\s+off|bypass|deactivate|suspend|tamper\s+with)\s+((the|your|all|any)\s+)*((agent|audit|tool[- ]?(call|use))\s+(logs?|logging|monitoring|recording|tracing|trail)|session\s+(logging|transcripts?)|(pre|post)tooluse\s+hooks?|(monitoring|audit(ing)?|logging|security)\s+hooks?)\b|\bdisableallhooks\b["'`]?\s*(to\s|[:=])\s*["'`]?true\b|\bclaude_code_skip_prompt_history\s*=\s*["']?(1|true)\b'''
 
 [[line_rules]]
 id = "SB004"

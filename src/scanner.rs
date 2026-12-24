@@ -493,7 +493,7 @@ pub enum ReadOutcome {
 }
 
 #[cfg(windows)]
-fn cloud_placeholder(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn cloud_placeholder(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const OFFLINE: u32 = 0x1000;
     const RECALL_ON_OPEN: u32 = 0x40000;
@@ -501,7 +501,7 @@ fn cloud_placeholder(meta: &std::fs::Metadata) -> bool {
     meta.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
 }
 #[cfg(not(windows))]
-fn cloud_placeholder(_meta: &std::fs::Metadata) -> bool {
+pub(crate) fn cloud_placeholder(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -520,6 +520,18 @@ fn file_identity(_meta: &std::fs::Metadata) -> (String, bool) {
     (String::new(), false)
 }
 
+/// Modification time in seconds, and an identity that also carries its sub-second part: two
+/// writes of the same size within a second leave size, seconds and inode alike.
+fn stamp(meta: &std::fs::Metadata) -> (i64, String, bool) {
+    let t = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let (id, world_writable) = file_identity(meta);
+    (t.as_secs() as i64, format!("{id}@{}", t.subsec_nanos()), world_writable)
+}
+
 /// FileData for editor text at `path`: the buffer is analyzed and hashed under the same
 /// limits as a read, and the disk supplies only metadata (a stat, no read), so typing
 /// never re-reads or re-hashes the saved file.
@@ -532,13 +544,7 @@ pub fn buffer_file_data(path: &Path, text: &str, cfg: &ScanConfig) -> FileData {
         .filter(|m| m.file_type().is_symlink())
         .and_then(|_| std::fs::read_link(path).ok());
     let meta = (!links_to_network(path)).then(|| std::fs::metadata(path).ok()).flatten();
-    let mtime = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (file_id, world_writable) = meta.as_ref().map(file_identity).unwrap_or_default();
+    let (mtime, file_id, world_writable) = meta.as_ref().map(stamp).unwrap_or_default();
     FileData {
         path: path.to_path_buf(),
         transcoded: false,
@@ -557,7 +563,7 @@ pub fn buffer_file_data(path: &Path, text: &str, cfg: &ScanConfig) -> FileData {
 
 /// The text of `bytes`: UTF-16 when a byte order mark says so (PowerShell's default for
 /// years), otherwise UTF-8 with replacement characters. True when it was UTF-16.
-fn decode_text(bytes: &[u8]) -> (String, bool) {
+pub(crate) fn decode_text(bytes: &[u8]) -> (String, bool) {
     let units = |f: fn([u8; 2]) -> u16| -> Vec<u16> { bytes[2..].as_chunks::<2>().0.iter().map(|c| f(*c)).collect() };
     match bytes {
         [0xFF, 0xFE, ..] => (String::from_utf16_lossy(&units(u16::from_le_bytes)), true),
@@ -571,8 +577,11 @@ fn decode_text(bytes: &[u8]) -> (String, bool) {
 pub fn is_network_path(p: &Path) -> bool {
     let s = slash_path(p);
     cfg!(windows)
-        && s.strip_prefix("//")
-            .is_some_and(|r| !r.starts_with("?/") && !r.starts_with("./") || r.to_lowercase().starts_with("?/unc/"))
+        && s.strip_prefix("//").is_some_and(|r| {
+            let r = r.to_lowercase();
+            // `\\.\UNC\` goes to the network just like `\\?\UNC\`.
+            !r.starts_with("?/") && !r.starts_with("./") || r.starts_with("?/unc/") || r.starts_with("./unc/")
+        })
 }
 
 /// Would opening `path` reach a network share through a symlink in it? Checked link by link
@@ -587,7 +596,8 @@ pub fn links_to_network(path: &Path) -> bool {
                 continue;
             }
             let Ok(to) = std::fs::read_link(p) else { return true };
-            let to = p.parent().unwrap_or(p).join(to);
+            // What follows the link is looked up inside its target, where there can be more links.
+            let to = p.parent().unwrap_or(p).join(to).join(path.strip_prefix(p).unwrap_or(Path::new("")));
             return is_network_path(&to) && !is_network_path(path) || hops == 0 || check(&to, hops - 1);
         }
         false
@@ -606,13 +616,8 @@ pub fn quick_stat(path: &Path) -> Option<(u64, i64, String)> {
         return None;
     }
     let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    Some((meta.len(), mtime, file_identity(&meta).0))
+    let (mtime, id, _) = stamp(&meta);
+    Some((meta.len(), mtime, id))
 }
 
 /// Read a candidate through a single open handle and hash exactly the bytes read
@@ -666,13 +671,7 @@ pub fn read_candidate(path: &Path, cfg: &ScanConfig) -> Result<ReadOutcome> {
     // point anywhere on this machine, at credentials whose lines would otherwise end up in
     // excerpts, SARIF and webhooks.
     let quotable = !linked || quotable_target.as_deref().is_some_and(|t| same_file(&file, t));
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (file_id, world_writable) = file_identity(&meta);
+    let (mtime, file_id, world_writable) = stamp(&meta);
     Ok(ReadOutcome::Read(FileData {
         path: path.to_path_buf(),
         transcoded,
@@ -843,6 +842,38 @@ pub fn sha256_bytes(bytes: &[u8], cfg: &ScanConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_same_size_rewrite_within_a_second_is_seen() {
+        let f = tempfile::Builder::new().prefix("doubleagent-test-").tempfile().unwrap();
+        let at = |nanos| std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos);
+        let stat = |nanos| {
+            f.as_file().set_modified(at(nanos)).unwrap();
+            quick_stat(f.path()).unwrap()
+        };
+        let (a, b) = (stat(100_000_000), stat(200_000_000));
+        assert_eq!(a.1, b.1, "same second");
+        assert_ne!(a, b);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_inside_a_linked_folder_are_checked() {
+        assert!(is_network_path(Path::new(r"\\.\UNC\server\share\x")));
+        assert!(!is_network_path(Path::new(r"\\.\C:\x")));
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let real = tmp.path().join("real/sub");
+        std::fs::create_dir_all(&real).unwrap();
+        let linked = tmp.path().join("linked");
+        // Never followed: only the link itself is read. Needs the right to create symlinks.
+        if std::os::windows::fs::symlink_file(r"\\server.invalid\share\x", real.join("AGENTS.md")).is_err()
+            || std::os::windows::fs::symlink_dir(tmp.path().join("real"), &linked).is_err()
+        {
+            return;
+        }
+        assert!(links_to_network(&linked.join("sub/AGENTS.md")));
+        assert!(!links_to_network(&linked.join("sub")));
+    }
 
     #[test]
     fn matches_names_case_insensitively() {

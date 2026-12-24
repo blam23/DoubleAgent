@@ -482,7 +482,7 @@ fn run_baseline(cmd: BaselineCmd, engine: &Engine, matcher: &Matcher, cfg: &Conf
 /// Only paths, severities and rule IDs are shown, never text from the files.
 fn run_inspect(dir: &Path, project_only: bool, engine: &Engine, matcher: &Matcher, cfg: &Config) -> Result<Severity> {
     let home = dirs::home_dir();
-    let (project, user) = inspect::loaded_files(dir, &cfg.scan, matcher, home.as_deref());
+    let (project, user) = inspect::loaded_files(dir, &cfg.scan, matcher, home.as_deref(), !project_only);
     let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
     let mut worst = Severity::Info;
     let mut configs: Vec<PathBuf> = Vec::new();
@@ -1278,12 +1278,12 @@ fn run() -> Result<i32> {
                     if !p.is_file() {
                         bail!("{} is not a file", p.display());
                     }
-                    let own = scanner::sha256_file(&p, &cfg.scan)?;
-                    // Pins compare the effective hash (the file plus what it imports or runs). The
-                    // last scan of this exact content knows it; without one, the file's own hash.
-                    let sha = match store.get_file(&p)? {
-                        Some(row) if row.sha256 == own => row.effective_sha256,
-                        _ => own,
+                    // Pins compare the effective hash (the file plus what it imports or runs), as it
+                    // is now: the last scan may be older than a script, or never have happened.
+                    let engine = Engine::new(&cfg, &store, &matcher, RunOptions::default())?.read_only();
+                    let sha = match engine.effective_hash(&p)? {
+                        Some(sha) => sha,
+                        None => scanner::sha256_file(&p, &cfg.scan)?,
                     };
                     let id = store.add_allow("pin", &p.to_string_lossy(), Some(&sha), note.as_deref())?;
                     // Rated again at the next scan, which ends any hold after an update.

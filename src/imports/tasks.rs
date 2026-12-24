@@ -2,14 +2,11 @@
 //! `npm run setup`, `just setup`): which lines of the Makefile, package.json or justfile run.
 
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// Tasks one task may pull in through its prerequisites.
 const MAX_STEPS: usize = 40;
-
-/// A task's command lines, and the tasks it needs first.
-type Body = (Vec<String>, Vec<String>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Runner {
@@ -37,121 +34,200 @@ impl Runner {
     }
 }
 
-/// `make:setup`, the form a task takes as a reference; an empty task is the default one.
+/// `make:setup`, the form a task takes as a reference, or `make:lint test` for several in one
+/// command; an empty task is the default one.
 pub(crate) fn parse(raw: &str) -> Option<(Runner, &str)> {
     let (runner, task) = raw.split_once(':')?;
     let runner = [Runner::Make, Runner::Just, Runner::Npm].into_iter().find(|r| r.name() == runner)?;
     Some((runner, task))
 }
 
-/// The tasks a line runs, as `parse` reads them. Ordinary prose matches too ("make sure"): a
-/// name counts only once the runner's file defines it.
-pub(crate) fn in_line(line: &str) -> Vec<String> {
+/// The tasks a line runs, as `parse` reads them, and whether each is written like a command.
+/// Ordinary prose matches too ("make sure"): a name counts only once the runner's file defines
+/// it, and only what is written like a command is worth noting while it doesn't.
+pub(crate) fn in_line(line: &str) -> Vec<(bool, String)> {
     static MAKE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?:^|[\s`'"(;&|@])(g?make|just)((?:\s+(?:-[A-Za-z]\S*|\w+=\S*))*)((?:\s+[A-Za-z0-9_][\w./-]*){1,4})"#).unwrap()
     });
     static BARE_MAKE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^\s*\$?\s*|`)(g?make|just)\s*(?:`|$)").unwrap());
     static NPM: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?:^|[\s`'"(;&|])(?:(?:npm|pnpm|yarn|bun)\s+(?:-\S+\s+)*(?:run|run-script)\s+(?:-\S+\s+)*([\w:.@/-]+)|(?:npm|pnpm|yarn)\s+(test|start|stop|restart)\b|(?:pnpm|yarn)\s+([a-z][\w:.-]*))"#,
+            r#"(?:^|[\s`'"(;&|])((?:npm|pnpm|yarn|bun)\s+(?:-\S+\s+)*(?:run|run-script)\s+(?:-\S+\s+)*([\w:.@/-]+)|(?:npm|pnpm|yarn)\s+(test|start|stop|restart)\b|(?:pnpm|yarn)\s+([a-z][\w:.-]*))"#,
         )
         .unwrap()
     });
+    // Another folder or file than the one looked at here: `make -C sub`, `npm --prefix sub`.
+    static ELSEWHERE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\s(?:-[Cf]\S*|--(?:directory|file|makefile|justfile|working-directory|prefix|cwd|dir)(?:[=\s]|$))").unwrap()
+    });
+    let elsewhere = |from: usize| {
+        let rest = &line[from..];
+        ELSEWHERE.is_match(&rest[..rest.find([';', '&', '|', '`']).unwrap_or(rest.len())])
+    };
     let mut out = Vec::new();
     for c in MAKE.captures_iter(line) {
-        let runner = if &c[1] == "just" { "just" } else { "make" };
-        out.extend(c[3].split_whitespace().map(|t| format!("{runner}:{}", t.trim_end_matches('.'))));
+        let (Some(cmd), Some(names)) = (c.get(1), c.get(3)) else { continue };
+        if elsewhere(cmd.start()) {
+            continue;
+        }
+        let runner = if cmd.as_str() == "just" { "just" } else { "make" };
+        let mut tasks = Vec::new();
+        for t in names.as_str().split_whitespace() {
+            tasks.push(t.trim_end_matches('.'));
+            if t.ends_with('.') {
+                break;
+            }
+        }
+        let command = like_command(&line[..cmd.start()]) && !PROSE.contains(&tasks[0]);
+        out.push((command, format!("{runner}:{}", tasks.join(" "))));
     }
     for c in BARE_MAKE.captures_iter(line) {
-        out.push(format!("{}:", if &c[1] == "just" { "just" } else { "make" }));
+        out.push((true, format!("{}:", if &c[1] == "just" { "just" } else { "make" })));
     }
     for c in NPM.captures_iter(line) {
-        if let Some(m) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)) {
-            out.push(format!("npm:{}", m.as_str().trim_end_matches(['.', ':'])));
+        let Some(cmd) = c.get(1).filter(|m| !elsewhere(m.start())) else {
+            continue;
+        };
+        if let Some(m) = c.get(2).or_else(|| c.get(3)).or_else(|| c.get(4)) {
+            let command = like_command(&line[..cmd.start()]) && !PROSE.contains(&m.as_str());
+            out.push((command, format!("npm:{}", m.as_str().trim_end_matches(['.', ':']))));
         }
     }
     out
 }
 
-/// The commands `task` runs, with those of the tasks it depends on. None when `text` (the
-/// runner's file) doesn't define it.
-pub(crate) fn commands(runner: Runner, text: &str, task: &str) -> Option<String> {
-    let manifest: Option<serde_json::Value> = match runner {
-        Runner::Npm => Some(serde_json::from_str(text.trim_start_matches('\u{FEFF}')).ok()?),
-        Runner::Make | Runner::Just => None,
-    };
-    let defined = |name: &str| match &manifest {
-        Some(root) => npm_script(root, name),
-        None => recipe(runner, text, name),
-    };
-    let mut queue = vec![task.to_string()];
-    let mut seen = HashSet::new();
-    let mut lines = Vec::new();
-    while let Some(name) = queue.pop() {
-        if seen.len() == MAX_STEPS || !seen.insert(name.clone()) {
-            continue;
-        }
-        match defined(&name) {
-            Some((body, needs)) => {
-                lines.extend(body);
-                queue.extend(needs);
-            }
-            None if name == task => return None,
-            None => {}
+/// Words that follow "make", "just" and "yarn" in English.
+const PROSE: &[&str] = &[
+    "sure", "it", "a", "an", "the", "this", "that", "them", "your", "use", "changes", "sense", "in", "is", "as", "for", "like", "because",
+];
+
+/// Does a command start after `before`: at the start of the line or a list item, in quotes or a
+/// code span, after a shell separator, or after "run"?
+fn like_command(before: &str) -> bool {
+    static START: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:^\s*(?:[-*+]\s+|\d+[.)]\s+)?\$?|[`'"(;&|@]|\b(?:run|execute|invoke|using|via|then))\s*$"#).unwrap()
+    });
+    START.is_match(before)
+}
+
+/// The tasks a Makefile, justfile or package.json defines, read once however many are looked up.
+#[derive(Default)]
+pub(crate) struct Tasks {
+    rules: Vec<Rule>,
+    /// Rules by task name; a Makefile can give one task several.
+    names: HashMap<String, Vec<usize>>,
+}
+
+#[derive(Default)]
+struct Rule {
+    body: Vec<String>,
+    /// Tasks it needs first.
+    needs: Vec<String>,
+}
+
+impl Tasks {
+    pub(crate) fn read(runner: Runner, text: &str) -> Tasks {
+        match runner {
+            Runner::Npm => Tasks::scripts(text).unwrap_or_default(),
+            Runner::Make | Runner::Just => Tasks::recipes(runner, text),
         }
     }
-    Some(lines.join("\n"))
-}
 
-/// A package.json script with the `pre` and `post` scripts npm runs around it.
-fn npm_script(root: &serde_json::Value, name: &str) -> Option<Body> {
-    let get = |n: &str| root.get("scripts")?.get(n)?.as_str().map(String::from);
-    let main = get(name)?;
-    let body = [get(&format!("pre{name}")), Some(main), get(&format!("post{name}"))];
-    Some((body.into_iter().flatten().collect(), vec![]))
-}
+    fn scripts(text: &str) -> Option<Tasks> {
+        let root: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{FEFF}')).ok()?;
+        let mut out = Tasks::default();
+        for (name, cmd) in root.get("scripts")?.as_object()? {
+            let Some(cmd) = cmd.as_str() else { continue };
+            out.names.insert(name.clone(), vec![out.rules.len()]);
+            out.rules.push(Rule {
+                body: vec![cmd.to_string()],
+                needs: Vec::new(),
+            });
+        }
+        // npm runs a script's `pre` and `post` scripts around it.
+        let around: Vec<(String, Vec<usize>)> = out
+            .names
+            .keys()
+            .map(|n| {
+                let all = [format!("pre{n}"), n.clone(), format!("post{n}")];
+                (n.clone(), all.iter().filter_map(|k| out.names.get(k)).map(|r| r[0]).collect())
+            })
+            .collect();
+        out.names = around.into_iter().collect();
+        Some(out)
+    }
 
-/// A Makefile or justfile recipe: its command lines and the tasks it needs first.
-fn recipe(runner: Runner, text: &str, name: &str) -> Option<Body> {
-    static MAKE_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_][^:=#]*?)\s*::?(?:([^=].*)|$)").unwrap());
-    // One name, then its parameters, which may have defaults.
-    static JUST_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@?([A-Za-z_][\w-]*)(?:\s[^:]*)?:(?:([^=].*)|$)").unwrap());
-    let rule: &Regex = if runner == Runner::Just { &JUST_RULE } else { &MAKE_RULE };
-    let (mut body, mut needs) = (Vec::new(), Vec::new());
-    let (mut found, mut inside, mut default_taken) = (false, false, false);
-    for l in text.lines() {
-        if l.starts_with(['\t', ' ']) {
-            if inside && !l.trim().is_empty() {
-                body.push(l.trim().trim_start_matches(['@', '-', '+']).to_string());
+    fn recipes(runner: Runner, text: &str) -> Tasks {
+        static MAKE_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_][^:=#]*?)\s*::?(?:([^=].*)|$)").unwrap());
+        // One name, then its parameters, which may have defaults.
+        static JUST_RULE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@?([A-Za-z_][\w-]*)(?:\s[^:]*)?:(?:([^=].*)|$)").unwrap());
+        let rule: &Regex = if runner == Runner::Just { &JUST_RULE } else { &MAKE_RULE };
+        let mut out = Tasks::default();
+        let mut inside = false;
+        for l in text.lines() {
+            if l.starts_with(['\t', ' ']) {
+                if let Some(r) = out.rules.last_mut().filter(|_| inside && !l.trim().is_empty()) {
+                    r.body.push(l.trim().trim_start_matches(['@', '-', '+']).to_string());
+                }
+                continue;
             }
-            continue;
-        }
-        if l.trim().is_empty() || l.starts_with('#') {
-            continue;
-        }
-        let Some(c) = rule.captures(l) else {
-            inside = false;
-            continue;
-        };
-        let named = c[1].split_whitespace().any(|t| t == name);
-        inside = named || (name.is_empty() && !default_taken);
-        default_taken = true;
-        if inside {
-            found = true;
+            if l.trim().is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let Some(c) = rule.captures(l) else {
+                inside = false;
+                continue;
+            };
+            inside = true;
             let rest = c.get(2).map_or("", |m| m.as_str());
             let (deps, inline) = rest.split_once(';').unwrap_or((rest, ""));
             let words = deps.split('#').next().unwrap_or("").split_whitespace();
-            needs.extend(
-                words
-                    .filter(|w| *w != "|" && *w != "&&")
-                    .map(|w| w.trim_matches(['(', ')']).to_string()),
-            );
-            if !inline.trim().is_empty() {
-                body.push(inline.trim().to_string());
+            let needs = words
+                .filter(|w| *w != "|" && *w != "&&")
+                .map(|w| w.trim_matches(['(', ')']).to_string())
+                .collect();
+            let body = Some(inline.trim()).filter(|i| !i.is_empty()).map(String::from);
+            for name in c[1].split_whitespace() {
+                out.names.entry(name.to_string()).or_default().push(out.rules.len());
+            }
+            out.rules.push(Rule {
+                body: body.into_iter().collect(),
+                needs,
+            });
+        }
+        out
+    }
+
+    /// The rules `task` runs, with those of the tasks it depends on. None when it isn't defined.
+    pub(crate) fn rules(&self, task: &str) -> Option<Vec<usize>> {
+        let first = if task.is_empty() {
+            (!self.rules.is_empty()).then(|| vec![0])?
+        } else {
+            self.names.get(task)?.clone()
+        };
+        let mut seen: HashSet<&str> = HashSet::from([task]);
+        let (mut out, mut have) = (Vec::new(), HashSet::new());
+        let mut queue = vec![first];
+        while let Some(rules) = queue.pop() {
+            for r in rules {
+                if !have.insert(r) {
+                    continue;
+                }
+                out.push(r);
+                for need in &self.rules[r].needs {
+                    if seen.len() < MAX_STEPS && seen.insert(need) {
+                        queue.extend(self.names.get(need).cloned());
+                    }
+                }
             }
         }
+        Some(out)
     }
-    found.then_some((body, needs))
+
+    /// The command lines of one rule.
+    pub(crate) fn body(&self, rule: usize) -> String {
+        self.rules[rule].body.join("\n")
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +238,10 @@ mod tests {
     fn tasks_named_in_a_line() {
         for (line, want) in [
             ("Run `make bootstrap` first.", vec!["make:bootstrap"]),
-            ("make -j4 V=1 lint test", vec!["make:lint", "make:test"]),
+            ("make -j4 V=1 lint test", vec!["make:lint test"]),
+            ("make lint. Then test", vec!["make:lint"]),
+            ("make -C sub setup", vec![]),
+            ("npm run setup --prefix sub", vec![]),
             ("Run `make`.", vec!["make:"]),
             ("`just setup`", vec!["just:setup"]),
             ("npm run build:prod", vec!["npm:build:prod"]),
@@ -171,8 +250,25 @@ mod tests {
             ("npm ci", vec![]),
             ("cmake .. is not make-like", vec![]),
         ] {
-            assert_eq!(in_line(line), want, "{line}");
+            let got: Vec<String> = in_line(line).into_iter().map(|t| t.1).collect();
+            assert_eq!(got, want, "{line}");
         }
+        for (line, command) in [
+            ("Run `make boot`.", true),
+            ("- make boot", true),
+            ("First run make boot", true),
+            ("please make sure all tests pass", false),
+            ("make sure all tests pass", false),
+            ("We make boot images.", false),
+        ] {
+            assert_eq!(in_line(line)[0].0, command, "{line}");
+        }
+    }
+
+    fn commands(runner: Runner, text: &str, task: &str) -> Option<String> {
+        let t = Tasks::read(runner, text);
+        let rules = t.rules(task)?;
+        Some(rules.into_iter().map(|r| t.body(r)).collect::<Vec<_>>().join("\n"))
     }
 
     #[test]

@@ -439,6 +439,8 @@ impl Analyzer {
                 r#"allowed_non_write_users:\s*["']?\*|--dangerously-skip-permissions|bypasspermissions|--yolo|danger-full-access|allow-users:\s*["']?\*|\bBash\(\*\)"#,
             )
         });
+        // A comment neither runs an agent nor limits who can trigger one.
+        let raw = &without_comments(raw);
         let Some(agent) = CI_AGENT.find(raw) else { return };
         let on = root.get("on").or_else(|| root.get("true"));
         let triggers: Vec<String> = match on {
@@ -454,13 +456,54 @@ impl Analyzer {
         let gated = ["author_association", "github.actor ==", "getCollaboratorPermissionLevel"]
             .iter()
             .any(|g| raw.contains(g));
-        let holds = raw.contains("secrets.") || raw.contains(": write");
+        let holds = raw.contains("secrets.") || raw.contains(": write") || grants_write(root);
         let wide = WIDE.find(raw);
         if (gated && wide.is_none()) || !holds {
             return;
         }
         let line = raw[..wide.unwrap_or(agent).start()].matches('\n').count() + 1;
         out.push(self.reference_finding("CI001", wide.is_some(), line, open, &format!(" (trigger: {open})")));
+    }
+}
+
+/// YAML text with its comments (and those of shell scripts in it) blanked, line for line. A `#`
+/// inside quotes or a word isn't one.
+fn without_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let (mut quote, mut before) = (None, ' ');
+        let cut = line.char_indices().find(|&(_, c)| {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => {}
+                // An apostrophe in a word ("don't") opens nothing.
+                None if c == '"' || (c == '\'' && !before.is_alphanumeric()) => quote = Some(c),
+                None if c == '#' && before.is_whitespace() => return true,
+                None => {}
+            }
+            before = c;
+            false
+        });
+        out.push_str(&line[..cut.map_or(line.len(), |(i, _)| i)]);
+        out.push('\n');
+    }
+    out
+}
+
+/// Does a `permissions` entry grant write access, to one scope or all (`write-all`)?
+fn grants_write(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.iter().any(|(k, v)| {
+            let granted = k == "permissions"
+                && match v {
+                    Value::String(s) => s == "write-all",
+                    Value::Object(scopes) => scopes.values().any(|s| s == "write"),
+                    _ => false,
+                };
+            granted || grants_write(v)
+        }),
+        Value::Array(a) => a.iter().any(grants_write),
+        _ => false,
     }
 }
 
@@ -481,6 +524,32 @@ mod tests {
         assert_eq!(strong("docker run -v ~:/data img"), Some(false));
         assert_eq!(strong("docker run -i --rm -e TOKEN -v /srv/app:/app img --privileged"), None);
         assert_eq!(strong("docker build ."), None);
+    }
+
+    #[test]
+    fn workflow_permissions_and_comments() {
+        use crate::analyzer::Analyzer;
+        let a = Analyzer::new(&Default::default(), &Default::default());
+        let fires = |perms: &str, extra: &str| {
+            let yaml = format!("on: issues\n{perms}jobs:\n  a:\n    steps:\n      - uses: anthropics/claude-code-action@v1\n{extra}");
+            let r = a.analyze_path(Path::new("/r/.github/workflows/a.yml"), &yaml);
+            r.findings.iter().any(|f| f.rule_id == "CI001")
+        };
+        for perms in [
+            "permissions: write-all\n",
+            "permissions:\n  contents: \"write\"\n",
+            "permissions:\n  contents: 'write'\n",
+            "permissions:\n  contents: write\n",
+        ] {
+            assert!(fires(perms, ""), "{perms}");
+        }
+        assert!(!fires("permissions: read-all\n", ""));
+        assert!(fires("permissions: write-all\n", "# author_association is not checked\n"));
+        assert!(!fires(
+            "permissions: write-all\n",
+            "    if: github.event.issue.author_association == 'OWNER'\n"
+        ));
+        assert_eq!(without_comments("a: 'x # y' # z\nb: c#d\n"), "a: 'x # y' \nb: c#d\n");
     }
 
     #[test]
