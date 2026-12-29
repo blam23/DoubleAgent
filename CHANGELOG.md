@@ -4,6 +4,9 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ## Unreleased
 
+### Changed
+- **The VS Code extension needs VS Code 1.91 or later** (was 1.90). Its language client is updated to `vscode-languageclient` 12.
+
 ### Fixed
 - **Changed severity thresholds apply to files already rated.** The monitors (`watch`, `daemon`, the desktop app) skip files that haven't changed, so those kept their old rating until an edit or an update. A file that a lower `critical` made critical was not quarantined either, with `quarantine_at` set. Each such file is now rated again at the next full scan.
 
