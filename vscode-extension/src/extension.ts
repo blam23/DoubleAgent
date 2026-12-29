@@ -39,7 +39,7 @@ type Node =
 const ORDER: Severity[] = ['critical', 'high', 'medium', 'low', 'info'];
 
 let client: LanguageClient | undefined;
-let log: vscode.OutputChannel;
+let log: vscode.LogOutputChannel;
 let status: vscode.StatusBarItem;
 let tree: FindingsProvider;
 
@@ -252,7 +252,7 @@ function icon(severity: Severity, trusted: boolean): vscode.ThemeIcon {
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  log = vscode.window.createOutputChannel('DoubleAgent');
+  log = vscode.window.createOutputChannel('DoubleAgent', { log: true });
   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
   status.command = 'doubleagent.findings.focus';
   tree = new FindingsProvider();
