@@ -30,7 +30,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] 
 globset = "0.4"
 hex = "0.4"
 ignore = "0.4"
-notify = "8.2.0"
+notify = "9.0.1"
 notify-rust = "4.18.2"
 ort = "2.0.0-rc.10"
 png = "0.18"
