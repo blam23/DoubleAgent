@@ -2,7 +2,7 @@
 # the versions they are run with. PyTorch here is the CPU build; for CUDA, install the same
 # version from https://download.pytorch.org/whl/ first.
 numpy==2.5.5
-onnx==1.23.2
+onnx==1.24.0
 onnxruntime==1.32.0
 onnxscript==0.7.2
 peft==0.22.0
