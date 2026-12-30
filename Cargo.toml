@@ -63,7 +63,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 
 # Mica on Windows, vibrancy on macOS (src/gui/theme.rs); nothing to apply elsewhere.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-window-vibrancy = "0.8.1"
+window-vibrancy = "0.9.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_Threading"] }
