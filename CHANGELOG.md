@@ -2,7 +2,7 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
-## Unreleased
+## v1.7.0
 
 ### Changed
 - **The VS Code extension needs VS Code 1.91 or later** (was 1.90). Its language client is updated to `vscode-languageclient` 12.
