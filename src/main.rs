@@ -1206,7 +1206,7 @@ fn run() -> Result<i32> {
             let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines().for_monitor();
             watch::run(&engine, &roots, |out, label| {
                 let shown: Vec<&model::Report> = out.reports.iter().filter(|r| !r.suppressed && r.severity >= min_severity).collect();
-                let ts = chrono::Local::now().format("%H:%M:%S");
+                let ts = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
                 if label != "change" || !shown.is_empty() {
                     eprintln!(
                         "[{ts}] {label}: {} checked, {} unchanged, {} at or above {min_severity}",

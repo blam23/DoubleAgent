@@ -355,11 +355,11 @@ const HERE_BEFORE_DEPTH: usize = 4;
 /// changes the folder it lands in. Checked up to the folder holding `stop` (the repository
 /// root), or a few levels outside a repository.
 fn here_before(path: &Path, updated: Option<&str>, stop: Option<&Path>) -> bool {
-    let Some(updated) = updated.and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok()) else {
+    let Some(updated) = updated.and_then(|u| u.parse::<jiff::Timestamp>().ok()) else {
         return false;
     };
-    let before = |t: std::time::SystemTime| chrono::DateTime::<chrono::Utc>::from(t) < updated;
-    let recent = (chrono::Utc::now() - updated.with_timezone(&chrono::Utc)).num_hours() < UPDATE_WINDOW_HOURS;
+    let before = |t: std::time::SystemTime| jiff::Timestamp::try_from(t).is_ok_and(|t| t < updated);
+    let recent = jiff::Timestamp::now().duration_since(updated).as_hours() < UPDATE_WINDOW_HOURS;
     let created = std::fs::symlink_metadata(path).and_then(|m| m.created()).ok();
     let mut folders = Vec::new();
     for d in path.ancestors().skip(1) {
@@ -595,7 +595,7 @@ impl<'a> Engine<'a> {
             None => false,
         };
         let changed = !untouched && row.map(|r| r.effective_sha256 != effective).unwrap_or(true);
-        let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let cutoff = crate::store::stamp(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(7 * 24));
         let changes_7d = self.store.content_changes_since(&fd.path, &cutoff)? + u32::from(changed && row.is_some());
         let entries = crate::analyzer::config_entries(&fd.path, &fd.text);
         let mut h = History {
@@ -1737,7 +1737,7 @@ mod tests {
         // Longer than the coarsest timestamps in use (a second on some file systems).
         let pause = || std::thread::sleep(std::time::Duration::from_millis(1100));
         pause();
-        let updated = chrono::Utc::now().to_rfc3339();
+        let updated = jiff::Timestamp::now().to_string();
         pause();
         let stop = Some(root.as_path());
         assert!(here_before(&dir.join("AGENTS.md"), Some(&updated), stop));

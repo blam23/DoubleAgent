@@ -176,8 +176,8 @@ fn parse_last_commit(s: &str) -> Option<(String, i64)> {
     let _hash = parts.next()?;
     let date = parts.next()?;
     let author = parts.next()?.to_string();
-    let when = chrono::DateTime::parse_from_rfc3339(date).ok()?;
-    let hours = (chrono::Utc::now() - when.with_timezone(&chrono::Utc)).num_hours().max(0);
+    let when = date.parse::<jiff::Timestamp>().ok()?;
+    let hours = jiff::Timestamp::now().duration_since(when).as_hours().max(0);
     Some((author, hours))
 }
 

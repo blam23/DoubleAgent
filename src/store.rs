@@ -63,7 +63,13 @@ pub struct QuarantineRow {
 }
 
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    stamp(jiff::Timestamp::now())
+}
+
+/// A time as the store keeps it: RFC 3339 in UTC, whole seconds. Stored times are compared as
+/// text and hashed into the audit log, so this format must not change.
+pub(crate) fn stamp(t: jiff::Timestamp) -> String {
+    format!("{t:.0}")
 }
 
 fn key(p: &Path) -> String {
@@ -993,5 +999,14 @@ mod tests {
             let store = Store::open(&db).unwrap();
             assert!(store.get_file(Path::new("/x")).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn stored_times_keep_their_format() {
+        let at = |s: &str| stamp(s.parse().unwrap());
+        assert_eq!(at("2026-12-06T12:00:00Z"), "2026-12-06T12:00:00Z");
+        assert_eq!(at("2026-12-06T12:00:59.999999999Z"), "2026-12-06T12:00:59Z", "cut, not rounded");
+        assert_eq!(at("2026-12-06T00:30:00+01:00"), "2026-12-05T23:30:00Z", "in UTC");
+        assert_eq!(now().len(), "2026-12-06T12:00:00Z".len());
     }
 }

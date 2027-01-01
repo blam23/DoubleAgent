@@ -6,6 +6,7 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ### Security
 - **YAML settings files are read by a parser written in safe Rust.** The previous one was C code translated to unsafe Rust that is no longer maintained (RUSTSEC-2024-0449).
+- **`jiff` replaces `chrono`**, which is no longer maintained (RUSTSEC-2026-0543). Stored times and dates in the config keep their format.
 
 ### Added
 - **Quarantined files can be deleted**, with `doubleagent quarantine delete <id>` or **Delete permanently** in the desktop app. Nothing deletes them on its own.

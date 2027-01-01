@@ -1048,7 +1048,7 @@ impl DoubleAgentApp {
                 });
         }
 
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mut shown = self.verdict_view.apply(
             self.reports.iter().map(|r| Entry {
                 ts: &r.scanned_at,
@@ -1429,7 +1429,7 @@ impl DoubleAgentApp {
                         .unwrap_or_default(),
                     path: &row.original_path,
                 }),
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             );
             Frame::new().inner_margin(Margin::symmetric(36, 0)).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
