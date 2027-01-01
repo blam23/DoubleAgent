@@ -762,11 +762,35 @@ fn trusted_expression(s: &str, event: &str, depth: usize) -> bool {
     if let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
         return trusted_expression(inner, event, depth + 1);
     }
+    if let Some(args) = call(s, "contains") {
+        // Only a list is matched whole. In a string, an empty or partial value would do.
+        let Some([list, who]) = split_outside(args, ",").and_then(|a| <[&str; 2]>::try_from(a).ok()) else {
+            return false;
+        };
+        let names = call(list, "fromJSON").and_then(literal);
+        let names = names.and_then(|l| serde_json::from_str::<Vec<String>>(l).ok()).unwrap_or_default();
+        return !names.is_empty() && names.iter().all(|n| trusted_author(who, n, event));
+    }
     let Some((left, right)) = s.split_once("==") else { return false };
-    let Some(value) = right.trim().strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
-        return false;
-    };
-    if left.trim() == "github.actor" {
+    literal(right).is_some_and(|value| trusted_author(left, value, event))
+}
+
+/// The arguments in `s`, a call of `name`. GitHub ignores case in function names.
+fn call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let (head, args) = s.trim().strip_suffix(')')?.split_once('(')?;
+    head.trim().eq_ignore_ascii_case(name).then_some(args)
+}
+
+/// The text of a quoted string without quotes in it.
+fn literal(s: &str) -> Option<&str> {
+    let s = s.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+    (!s.contains('\'')).then_some(s)
+}
+
+/// Does `who` being `value` mean that someone with a role in the repository set off `event`?
+fn trusted_author(who: &str, value: &str, event: &str) -> bool {
+    let who = who.trim();
+    if who == "github.actor" {
         return !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     }
     let author = match event {
@@ -777,7 +801,7 @@ fn trusted_expression(s: &str, event: &str, depth: usize) -> bool {
         "pull_request_target" => "pull_request",
         _ => return false,
     };
-    left.trim() == format!("github.event.{author}.author_association") && matches!(value, "OWNER" | "MEMBER" | "COLLABORATOR")
+    who == format!("github.event.{author}.author_association") && matches!(value, "OWNER" | "MEMBER" | "COLLABORATOR")
 }
 
 /// `s` split at each `op` outside quotes and parentheses; None when those don't pair up.
@@ -938,11 +962,15 @@ mod tests {
     #[test]
     fn a_gate_may_be_part_of_a_condition() {
         let own = "github.event.comment.author_association == 'OWNER'";
+        let who = "github.event.comment.author_association";
         let member = "github.event.comment.author_association == 'MEMBER'";
         let trusted = |s: &str| trusted_condition(&serde_json::json!({ "if": s }), "issue_comment");
         for s in [
             format!("contains(github.event.comment.body, '@bot') && {own}"),
             format!("{own} || {member}"),
+            format!("contains(fromJSON('[\"OWNER\", \"MEMBER\"]'), {who})"),
+            format!("contains(github.event.comment.body, '@bot') && Contains( fromJson('[\"COLLABORATOR\"]') , {who} )"),
+            "contains(fromJSON('[\"me\",\"you-2\"]'), github.actor)".to_string(),
             format!("${{{{ contains(github.event.comment.body, 'a || (b') && ({own} || {member}) }}}}"),
         ] {
             assert!(trusted(&s), "{s}");
@@ -951,6 +979,15 @@ mod tests {
             format!("{own} || github.event.action == 'created'"),
             format!("x == 'y' && {own} || true"),
             format!("!({own})"),
+            format!("contains(fromJSON('[\"OWNER\",\"CONTRIBUTOR\"]'), {who})"),
+            format!("contains(fromJSON('[\"OWNER\",\"NONE\"]'), {who})"),
+            format!("contains(fromJSON('[]'), {who})"),
+            format!("contains(fromJSON(vars.ROLES), {who})"),
+            format!("contains('OWNER MEMBER', {who})"),
+            format!("!contains(fromJSON('[\"OWNER\"]'), {who})"),
+            format!("contains(fromJSON('[\"OWNER\"]'), {who}) == (false)"),
+            format!("contains(fromJSON('[\"OWNER\"]'), {who}) == false"),
+            "contains(fromJSON('[\"OWNER\"]'), github.event.issue.author_association)".to_string(),
             format!("!({own} && x)"),
             format!("({own} || x) == (y && {own})"),
             format!("${{{{ {own} && x }}}} ${{{{ y }}}}"),
