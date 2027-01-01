@@ -120,6 +120,17 @@ impl Batcher {
             if matcher.is_excluded(p) {
                 continue;
             }
+            // The folders that make a bare repository can arrive after its config and hooks.
+            if appeared
+                && p.file_name()
+                    .is_some_and(|n| ["objects", "refs", "HEAD", "commondir"].iter().any(|g| n == *g))
+            {
+                let git = p.parent().map(scanner::git_files).unwrap_or_default();
+                let git = git.into_iter().filter(|f| matcher.is_candidate(f));
+                let known = self.batch.files.len();
+                self.batch.files.extend(git);
+                kept |= self.batch.files.len() > known;
+            }
             let set = if matcher.is_candidate(p) {
                 &mut self.batch.files
             } else if appeared && !scanner::links_to_network(p) && p.is_dir() {
@@ -559,6 +570,23 @@ mod tests {
         let batch = b.take(t0 + Duration::from_millis(500)).unwrap();
         assert_eq!(batch.files, HashSet::from([f]));
         assert_eq!(b.take(t0 + Duration::from_secs(5)), None, "batch was drained");
+    }
+
+    #[test]
+    fn a_git_folder_completed_after_its_config_is_rated() {
+        let (tmp, m, mut b, t0) = setup();
+        let config = tmp.path().join("data").join("config");
+        std::fs::create_dir(tmp.path().join("data")).unwrap();
+        std::fs::write(&config, "x").unwrap();
+        let create = EventKind::Create(CreateKind::Any);
+        b.add(&ev(create, &[&config]), &m, t0);
+        assert_eq!(b.take(t0 + Duration::from_secs(1)), None, "an ordinary file called config");
+        for part in ["objects", "refs"] {
+            let dir = tmp.path().join("data").join(part);
+            std::fs::create_dir(&dir).unwrap();
+            b.add(&ev(create, &[&dir]), &m, t0);
+        }
+        assert_eq!(b.take(t0 + Duration::from_secs(1)).unwrap().files, HashSet::from([config]));
     }
 
     #[test]

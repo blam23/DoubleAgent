@@ -4,6 +4,7 @@
 //! packages.
 
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -11,6 +12,7 @@ use super::agentconfig::{base_name, hijack, is_local, split_url, tls_disabled, A
 use super::pattern::Pattern;
 use super::{ci, Analyzer};
 use crate::model::Finding;
+use crate::scanner::{git_file_kind, GitFile};
 
 /// Words that make an ordinary project file worth a look: downloads, inline code, agents.
 static ACTS: LazyLock<Pattern> = LazyLock::new(|| {
@@ -85,16 +87,17 @@ fn env_matters(k: &str, v: &str) -> bool {
         || unsafe_model_var(k, v)
 }
 
-/// Keys in `.git/config` that run a program on ordinary git commands: (line, key).
+/// Keys in a git config that run a program on ordinary git commands: (line, key).
 fn git_config_runs(raw: &str) -> Vec<(usize, String)> {
     static SHELLY: LazyLock<Pattern> = LazyLock::new(|| ci(r"[|;&`]|\$\(|\b(curl|wget|base64|eval|powershell|iex)\b"));
     let mut section = String::new();
     let mut out = Vec::new();
     for (i, l) in raw.lines().enumerate() {
-        let l = l.trim();
-        if let Some(s) = l.strip_prefix('[') {
-            section = s.split([' ', ']', '"']).next().unwrap_or("").to_ascii_lowercase();
-            continue;
+        let mut l = l.trim();
+        // A key can follow its section on the same line.
+        while let Some((head, rest)) = l.strip_prefix('[').and_then(crate::enrich::section_end) {
+            section = head.split([' ', '"', '.']).next().unwrap_or("").to_ascii_lowercase();
+            l = rest.trim();
         }
         let Some((k, v)) = l.split_once('=') else { continue };
         let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().trim_matches('"'));
@@ -120,6 +123,7 @@ pub(super) fn relevant(path: &Path, raw: &str) -> Option<bool> {
     let name = s.rsplit('/').next().unwrap_or("");
     let json = || serde_json::from_str::<Value>(&super::agentconfig::strip_jsonc(raw)).ok();
     let has = |words: &[&str]| words.iter().any(|w| raw.contains(w));
+    let git = git_file_kind(path);
     Some(match name {
         // Claude Code's own state file, never a copy elsewhere.
         ".claude.json" => super::is_home_claude_json(path),
@@ -135,8 +139,8 @@ pub(super) fn relevant(path: &Path, raw: &str) -> Option<bool> {
         }
         "monitors.json" => has(&["\"command\""]),
         ".lsp.json" => has(&["extensionToLanguage"]),
-        _ if s.contains("/.git/hooks/") => ACTS.is_match(raw),
-        _ if s.ends_with("/.git/config") => !git_config_runs(raw).is_empty(),
+        _ if s.contains("/.git/hooks/") || git == Some(GitFile::Hook) => ACTS.is_match(raw),
+        _ if git == Some(GitFile::Config) => !git_config_runs(raw).is_empty(),
         _ if s.contains("/.github/workflows/") => name.starts_with("copilot-setup-steps.") || CI_AGENT.is_match(raw),
         _ if s.contains("/policy.d/") => has(&["\"hooks\""]),
         // Goose recipes, not cooking ones.
@@ -484,17 +488,115 @@ impl Analyzer {
         let Some(open) = triggers.iter().find(|t| OPEN.contains(&t.as_str())) else {
             return;
         };
-        // Limited to people with a role in the repository.
-        let gated = ["author_association", "github.actor ==", "getCollaboratorPermissionLevel"]
-            .iter()
-            .any(|g| raw.contains(g));
-        let holds = raw.contains("secrets.") || raw.contains(": write") || grants_write(root);
-        let wide = WIDE.find(raw);
-        if (gated && wide.is_none()) || !holds {
+        let Some(jobs) = root.get("jobs").and_then(Value::as_object) else {
             return;
+        };
+        let text = Lines::new(raw);
+        // Jobs with something to steal, by the job each waits for.
+        let mut waiting: HashMap<&str, Vec<(&str, Receives)>> = HashMap::new();
+        for (id, job) in jobs {
+            let steps = steps_of(job);
+            if holds_authority(root, job, &steps) {
+                for dep in dependencies(job) {
+                    waiting.entry(dep).or_default().push((id, Receives::new(&steps)));
+                }
+            }
         }
-        let line = raw[..wide.unwrap_or(agent).start()].matches('\n').count() + 1;
-        out.push(self.reference_finding("CI001", wide.is_some(), line, open, &format!(" (trigger: {open})")));
+        for (id, job) in jobs {
+            let steps = steps_of(job);
+            let authority = holds_authority(root, job, &steps);
+            let start = text.job(id);
+            let mut exposed = None;
+            for (i, step) in steps.iter().enumerate() {
+                let Some(command) = step.get("uses").or_else(|| step.get("run")).and_then(Value::as_str) else {
+                    continue;
+                };
+                let code = without_comments(command);
+                let Some(hit) = CI_AGENT.find(&code) else { continue };
+                let wide = WIDE.is_match(&code)
+                    || step.get("with").and_then(Value::as_object).is_some_and(|inputs| {
+                        inputs
+                            .iter()
+                            .any(|(k, v)| v.as_str().is_some_and(|s| WIDE.is_match(&format!("{k}: {s}"))))
+                    });
+                if !wide
+                    && triggers
+                        .iter()
+                        .filter(|event| OPEN.contains(&event.as_str()))
+                        .all(|event| trusted_condition(job, event) || trusted_condition(step, event) || required_gate(job, jobs, event))
+                {
+                    continue;
+                }
+                exposed.get_or_insert(i);
+                if !authority {
+                    continue;
+                }
+                let mut offset = raw[start..].find(hit.as_str()).map_or(agent.start(), |n| start + n);
+                if wide {
+                    offset += WIDE.find(&raw[offset..]).map_or(0, |m| m.start());
+                }
+                let note = if job.get("uses").is_some() {
+                    format!(" (trigger: {open}, job: {id}; the reusable workflow it calls was not read)")
+                } else {
+                    format!(" (trigger: {open}, job: {id})")
+                };
+                out.push(self.reference_finding("CI001", wide, text.line(offset), open, &note));
+            }
+            let (Some(first), Some(targets)) = (exposed, waiting.get(id.as_str())) else {
+                continue;
+            };
+            for (i, step) in steps.iter().enumerate() {
+                // `actions/cache` saves after the job's last step, wherever it stands.
+                if i < first && action(step).as_deref() != Some("actions/cache") {
+                    continue;
+                }
+                let Some((kind, name)) = sends(step) else { continue };
+                let Some((target, _)) = targets.iter().find(|(_, r)| r.takes(kind, name)) else {
+                    continue;
+                };
+                let uses = step["uses"].as_str().unwrap_or_default();
+                let before = steps[..i].iter().filter(|s| s["uses"] == step["uses"]).count();
+                let offset = raw[start..].match_indices(uses).nth(before).map_or(start, |(n, _)| start + n);
+                let note = format!(" ({kind} from job {id} to {target})");
+                out.push(self.reference_finding("CI002", false, text.line(offset), open, &note));
+            }
+        }
+    }
+}
+
+/// Line numbers, and where each job starts, in a workflow whose comments are blanked.
+struct Lines<'a> {
+    ends: Vec<usize>,
+    jobs: HashMap<&'a str, usize>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(raw: &'a str) -> Self {
+        let (mut ends, mut jobs) = (Vec::new(), HashMap::new());
+        let (mut at, mut inside, mut indent) = (0, false, None);
+        for l in raw.split_inclusive('\n') {
+            let t = l.trim_start();
+            let depth = l.len() - t.len();
+            if t.is_empty() {
+            } else if depth == 0 {
+                inside = t.starts_with("jobs:");
+            } else if inside && depth == *indent.get_or_insert(depth) {
+                if let Some((key, _)) = t.split_once(':') {
+                    jobs.entry(key.trim().trim_matches(['"', '\''])).or_insert(at);
+                }
+            }
+            at += l.len();
+            ends.push(at);
+        }
+        Self { ends, jobs }
+    }
+
+    fn line(&self, offset: usize) -> usize {
+        self.ends.partition_point(|&end| end <= offset) + 1
+    }
+
+    fn job(&self, id: &str) -> usize {
+        self.jobs.get(id).copied().unwrap_or(0)
     }
 }
 
@@ -522,21 +624,204 @@ fn without_comments(raw: &str) -> String {
     out
 }
 
-/// Does a `permissions` entry grant write access, to one scope or all (`write-all`)?
+type Jobs = serde_json::Map<String, Value>;
+
+/// A job's steps. One that calls a reusable workflow is its own single step.
+fn steps_of(job: &Value) -> Vec<&Value> {
+    match job.get("steps").and_then(Value::as_array) {
+        Some(steps) => steps.iter().collect(),
+        None if job["uses"].is_string() => vec![job],
+        None => vec![],
+    }
+}
+
+/// Write access or secrets anywhere in the job. Its steps share a machine: a checkout before the
+/// agent leaves its token on disk, and the agent can change what a later step runs.
+fn holds_authority(root: &Value, job: &Value, steps: &[&Value]) -> bool {
+    job.get("permissions").or_else(|| root.get("permissions")).is_some_and(grants_write)
+        || has_secret(&root["env"])
+        || has_secret(&job["env"])
+        || job["secrets"] == "inherit"
+        || has_secret(&job["secrets"])
+        || steps.iter().any(|s| {
+            has_secret(&s["env"]) || has_secret(&s["with"]) || s["run"].as_str().is_some_and(|r| secret_text(&without_comments(r)))
+        })
+}
+
+fn dependencies(job: &Value) -> impl Iterator<Item = &str> {
+    job["needs"]
+        .as_str()
+        .into_iter()
+        .chain(job["needs"].as_array().into_iter().flatten().filter_map(Value::as_str))
+}
+
+// A skipped dependency normally skips its dependents. A custom condition may override that.
+fn required_gate(job: &Value, jobs: &Jobs, event: &str) -> bool {
+    job.get("if").is_none() && dependencies(job).any(|id| jobs.get(id).is_some_and(|p| trusted_condition(p, event)))
+}
+
+/// The action a step uses, without its version. GitHub ignores case in the name.
+fn action(step: &Value) -> Option<String> {
+    Some(step["uses"].as_str()?.split_once('@')?.0.to_ascii_lowercase())
+}
+
+fn input<'a>(step: &'a Value, field: &str) -> Option<&'a str> {
+    step["with"][field].as_str().filter(|s| !s.is_empty())
+}
+
+/// The artifact or cache a step passes on: (kind, name). No name when an expression computes it.
+fn sends(step: &Value) -> Option<(&'static str, Option<&str>)> {
+    let (kind, name) = match action(step)?.as_str() {
+        "actions/upload-artifact" => ("artifact", input(step, "name").unwrap_or("artifact")),
+        "actions/cache" | "actions/cache/save" => ("cache", input(step, "key")?),
+        _ => return None,
+    };
+    Some((kind, (!name.contains("${{")).then_some(name)))
+}
+
+/// The artifacts and caches a job reads.
+#[derive(Default)]
+struct Receives<'a> {
+    names: HashSet<(&'static str, &'a str)>,
+    patterns: Vec<globset::GlobMatcher>,
+    every_artifact: bool,
+}
+
+impl<'a> Receives<'a> {
+    fn new(steps: &[&'a Value]) -> Self {
+        let mut r = Self::default();
+        for &step in steps {
+            match action(step).as_deref() {
+                Some("actions/download-artifact") => match (input(step, "name"), input(step, "pattern")) {
+                    (Some(name), _) => {
+                        r.names.insert(("artifact", name));
+                    }
+                    (None, Some(p)) => r.patterns.extend(globset::Glob::new(p).ok().map(|g| g.compile_matcher())),
+                    // Without a name it downloads them all.
+                    (None, None) => r.every_artifact |= step["with"]["artifact-ids"].is_null(),
+                },
+                Some("actions/cache" | "actions/cache/restore") => r.names.extend(input(step, "key").map(|k| ("cache", k))),
+                _ => {}
+            }
+        }
+        r
+    }
+
+    fn takes(&self, kind: &'static str, name: Option<&str>) -> bool {
+        let artifact = kind == "artifact";
+        (artifact && self.every_artifact)
+            || name.is_some_and(|n| self.names.contains(&(kind, n)) || (artifact && self.patterns.iter().any(|p| p.is_match(n))))
+    }
+}
+
 fn grants_write(v: &Value) -> bool {
+    v == "write-all" || v.as_object().is_some_and(|m| m.values().any(|scope| scope == "write"))
+}
+
+fn secret_text(s: &str) -> bool {
+    static SECRET: LazyLock<Pattern> = LazyLock::new(|| ci(r"\bsecrets\s*[.\[]"));
+    SECRET.is_match(s)
+}
+
+fn has_secret(v: &Value) -> bool {
     match v {
-        Value::Object(m) => m.iter().any(|(k, v)| {
-            let granted = k == "permissions"
-                && match v {
-                    Value::String(s) => s == "write-all",
-                    Value::Object(scopes) => scopes.values().any(|s| s == "write"),
-                    _ => false,
-                };
-            granted || grants_write(v)
-        }),
-        Value::Array(a) => a.iter().any(grants_write),
+        Value::String(s) => secret_text(s),
+        Value::Object(m) => m.values().any(has_secret),
+        Value::Array(a) => a.iter().any(has_secret),
         _ => false,
     }
+}
+
+// Only a positive check on the triggering author counts. An issue owner does not
+// vouch for an issue_comment, and a permission lookup by itself enforces nothing.
+fn trusted_condition(scope: &Value, event: &str) -> bool {
+    let Some(s) = scope.get("if").and_then(Value::as_str) else {
+        return false;
+    };
+    let s = s.trim();
+    let s = s.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")).unwrap_or(s);
+    // Text around or between expressions makes the whole condition a non-empty string: always true.
+    !s.contains("${{") && !s.contains("}}") && trusted_expression(s, event, 0)
+}
+
+/// Can `s` only be true for a trusted author? Every side of `||` has to say so, one side of `&&`.
+fn trusted_expression(s: &str, event: &str, depth: usize) -> bool {
+    let s = s.trim();
+    if depth > 32 {
+        return false;
+    }
+    let (Some(any), Some(all)) = (split_outside(s, "||"), split_outside(s, "&&")) else {
+        return false;
+    };
+    if any.len() > 1 {
+        return any.iter().all(|p| trusted_expression(p, event, depth + 1));
+    }
+    if all.len() > 1 {
+        return all.iter().any(|p| trusted_expression(p, event, depth + 1));
+    }
+    if let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return trusted_expression(inner, event, depth + 1);
+    }
+    if let Some(args) = call(s, "contains") {
+        // Only a list is matched whole. In a string, an empty or partial value would do.
+        let Some([list, who]) = split_outside(args, ",").and_then(|a| <[&str; 2]>::try_from(a).ok()) else {
+            return false;
+        };
+        let names = call(list, "fromJSON").and_then(literal);
+        let names = names.and_then(|l| serde_json::from_str::<Vec<String>>(l).ok()).unwrap_or_default();
+        return !names.is_empty() && names.iter().all(|n| trusted_author(who, n, event));
+    }
+    let Some((left, right)) = s.split_once("==") else { return false };
+    literal(right).is_some_and(|value| trusted_author(left, value, event))
+}
+
+/// The arguments in `s`, a call of `name`. GitHub ignores case in function names.
+fn call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let (head, args) = s.trim().strip_suffix(')')?.split_once('(')?;
+    head.trim().eq_ignore_ascii_case(name).then_some(args)
+}
+
+/// The text of a quoted string without quotes in it.
+fn literal(s: &str) -> Option<&str> {
+    let s = s.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+    (!s.contains('\'')).then_some(s)
+}
+
+/// Does `who` being `value` mean that someone with a role in the repository set off `event`?
+fn trusted_author(who: &str, value: &str, event: &str) -> bool {
+    let who = who.trim();
+    if who == "github.actor" {
+        return !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    let author = match event {
+        "issues" => "issue",
+        "issue_comment" | "pull_request_review_comment" | "discussion_comment" => "comment",
+        "pull_request_review" => "review",
+        "discussion" => "discussion",
+        "pull_request_target" => "pull_request",
+        _ => return false,
+    };
+    who == format!("github.event.{author}.author_association") && matches!(value, "OWNER" | "MEMBER" | "COLLABORATOR")
+}
+
+/// `s` split at each `op` outside quotes and parentheses; None when those don't pair up.
+fn split_outside<'a>(s: &'a str, op: &str) -> Option<Vec<&'a str>> {
+    let (mut parts, mut from, mut depth, mut quoted) = (Vec::new(), 0, 0usize, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            _ if quoted => {}
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            _ if depth == 0 && i >= from && s[i..].starts_with(op) => {
+                parts.push(&s[from..i]);
+                from = i + op.len();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[from..]);
+    (depth == 0 && !quoted).then_some(parts)
 }
 
 #[cfg(test)]
@@ -556,6 +841,162 @@ mod tests {
         assert_eq!(strong("docker run -v ~:/data img"), Some(false));
         assert_eq!(strong("docker run -i --rm -e TOKEN -v /srv/app:/app img --privileged"), None);
         assert_eq!(strong("docker build ."), None);
+    }
+
+    #[test]
+    fn workflow_authority_and_gates_are_scoped() {
+        let a = Analyzer::new(&Default::default(), &Default::default());
+        let fires = |job: &str, step: &str, perms: &str| {
+            let yaml=format!("on: issue_comment\npermissions: {perms}\njobs:\n  other:\n    if: github.actor == 'maintainer'\n    permissions: write-all\n    steps:\n      - run: echo ok\n        env:\n          KEY: ${{{{ secrets.KEY }}}}\n  agent:\n{job}    steps:\n      - uses: openai/codex-action@v1\n{step}");
+            a.analyze_path(Path::new("/r/.github/workflows/a.yml"), &yaml)
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "CI001")
+        };
+        assert!(fires("", "", "write-all"));
+        assert!(!fires("", "", "read-all"));
+        assert!(!fires("    permissions: read-all\n", "", "write-all"));
+        assert!(fires("    permissions: write-all\n", "", "read-all"));
+        assert!(fires("", "        env:\n          TOKEN: ${{ secrets['KEY'] }}\n", "read-all"));
+        assert!(fires("    if: github.event.issue.author_association == 'OWNER'\n", "", "write-all"));
+        assert!(!fires(
+            "",
+            "        if: github.event.comment.author_association == 'OWNER'\n",
+            "write-all"
+        ));
+        assert!(!fires("    needs: other\n", "", "write-all"));
+        assert!(fires("    needs: other\n    if: always()\n", "", "write-all"));
+        assert!(fires("    if: github.actor == 'maintainer' || true\n", "", "write-all"));
+    }
+
+    #[test]
+    fn workflow_shared_outputs_require_an_ordered_matching_channel() {
+        let a = Analyzer::new(&Default::default(), &Default::default());
+        let fires = |producer: &str, consumer: &str, key: &str, target: &str, dep: &str| {
+            let yaml=format!("on: issues\njobs:\n  agent:\n    steps:\n      - uses: openai/codex-action@v1\n      - uses: actions/{producer}@v4\n        with:\n          {key}: build\n  publish:\n    needs: {dep}\n    permissions: write-all\n    steps:\n      - uses: actions/{consumer}@v4\n        with:\n          {key}: {target}");
+            let r = a.analyze_path(Path::new("/r/.github/workflows/a.yml"), &yaml);
+            assert!(!r.findings.iter().any(|f| f.rule_id == "CI001"));
+            r.findings.iter().any(|f| f.rule_id == "CI002")
+        };
+        for (send, recv, key) in [
+            ("upload-artifact", "download-artifact", "name"),
+            ("cache/save", "cache/restore", "key"),
+        ] {
+            assert!(fires(send, recv, key, "build", "agent"));
+            assert!(!fires(send, recv, key, "other", "agent"));
+            assert!(!fires(send, recv, key, "build", "other"));
+        }
+    }
+
+    fn ci(yaml: &str) -> Vec<(String, usize)> {
+        static ANALYZER: LazyLock<Analyzer> = LazyLock::new(|| Analyzer::new(&Default::default(), &Default::default()));
+        let r = ANALYZER.analyze_path(Path::new("/r/.github/workflows/a.yml"), yaml);
+        let found = r.findings.into_iter().filter(|f| f.rule_id.starts_with("CI"));
+        found.map(|f| (f.rule_id, f.line.unwrap())).collect()
+    }
+
+    #[test]
+    fn a_secret_anywhere_in_the_agents_job_counts() {
+        let agent = "      - uses: openai/codex-action@v1\n";
+        let checkout = "      - uses: actions/checkout@v4\n        with:\n          token: ${{ secrets.PAT }}\n";
+        let publish = "      - run: ./publish.sh\n        env:\n          TOKEN: ${{ secrets.NPM }}\n";
+        let quiet = "      - run: |\n          # not secrets.NPM\n          make\n";
+        let job = |steps: &[&str]| format!("on: issues\npermissions: read-all\njobs:\n  a:\n    steps:\n{}", steps.concat());
+        assert_eq!(ci(&job(&[agent, publish])), [("CI001".to_string(), 6)]);
+        assert_eq!(ci(&job(&[checkout, agent])), [("CI001".to_string(), 9)]);
+        assert!(ci(&job(&[agent, quiet])).is_empty());
+        let apart = format!("{}  b:\n    steps:\n{publish}", job(&[agent]));
+        assert!(ci(&apart).is_empty());
+    }
+
+    #[test]
+    fn a_reusable_agent_workflow_is_reported() {
+        let call = |more: &str| {
+            format!("on: issues\npermissions: read-all\njobs:\n  a:\n    uses: o/r/.github/workflows/claude-code-action.yml@v1\n{more}")
+        };
+        assert_eq!(ci(&call("    secrets: inherit\n")), [("CI001".to_string(), 5)]);
+        assert_eq!(ci(&call("    secrets:\n      key: ${{ secrets.KEY }}\n")).len(), 1);
+        assert_eq!(ci(&call("    permissions:\n      contents: write\n")).len(), 1);
+        assert!(ci(&call("")).is_empty());
+        assert!(ci(&call("    secrets: inherit\n    if: github.actor == 'me'\n")).is_empty());
+    }
+
+    #[test]
+    fn shared_outputs_by_default_name_pattern_and_late_cache() {
+        let step = |uses: &str, with: &str| {
+            let with = if with.is_empty() {
+                String::new()
+            } else {
+                format!("        with:\n          {with}\n")
+            };
+            format!("      - uses: actions/{uses}@v4\n{with}")
+        };
+        let agent = "      - uses: openai/codex-action@v1\n";
+        let flow = |before: &str, after: &str, read: &str| {
+            format!("on: issues\npermissions: read-all\njobs:\n  lint:\n    steps:\n{}  agent:\n    steps:\n{before}{agent}{after}  publish:\n    needs: agent\n    permissions: write-all\n    steps:\n{read}", step("upload-artifact", "name: lint"))
+        };
+        let up = |with: &str| step("upload-artifact", with);
+        let down = |with: &str| step("download-artifact", with);
+        // The line is the agent job's upload, not the one in `lint` or the one before the agent.
+        let hit = |line: usize| vec![("CI002".to_string(), line)];
+        assert_eq!(ci(&flow("", &up("name: x"), &down("name: x"))), hit(12));
+        assert_eq!(ci(&flow(&up("name: y"), &up("name: x"), &down("name: x"))), hit(15));
+        for (sent, read, want) in [
+            ("path: a", "", true),
+            ("path: a", "name: artifact", true),
+            ("name: x", "path: all", true),
+            ("name: ${{ github.sha }}", "", true),
+            ("name: ${{ github.sha }}", "name: x", false),
+            ("name: dist-a", "pattern: dist-*", true),
+            ("name: logs", "pattern: dist-*", false),
+            ("name: x", "artifact-ids: 12", false),
+        ] {
+            assert_eq!(!ci(&flow("", &up(sent), &down(read))).is_empty(), want, "{sent} -> {read}");
+        }
+        // Uploaded before the agent ran. A cache is saved when the job ends.
+        assert!(ci(&flow(&up("name: x"), "", &down("name: x"))).is_empty());
+        assert_eq!(ci(&flow(&step("cache", "key: k"), "", &step("cache", "key: k"))), hit(11));
+        assert!(ci(&flow(&step("cache/save", "key: k"), "", &step("cache", "key: k"))).is_empty());
+    }
+
+    #[test]
+    fn a_gate_may_be_part_of_a_condition() {
+        let own = "github.event.comment.author_association == 'OWNER'";
+        let who = "github.event.comment.author_association";
+        let member = "github.event.comment.author_association == 'MEMBER'";
+        let trusted = |s: &str| trusted_condition(&serde_json::json!({ "if": s }), "issue_comment");
+        for s in [
+            format!("contains(github.event.comment.body, '@bot') && {own}"),
+            format!("{own} || {member}"),
+            format!("contains(fromJSON('[\"OWNER\", \"MEMBER\"]'), {who})"),
+            format!("contains(github.event.comment.body, '@bot') && Contains( fromJson('[\"COLLABORATOR\"]') , {who} )"),
+            "contains(fromJSON('[\"me\",\"you-2\"]'), github.actor)".to_string(),
+            format!("${{{{ contains(github.event.comment.body, 'a || (b') && ({own} || {member}) }}}}"),
+        ] {
+            assert!(trusted(&s), "{s}");
+        }
+        for s in [
+            format!("{own} || github.event.action == 'created'"),
+            format!("x == 'y' && {own} || true"),
+            format!("!({own})"),
+            format!("contains(fromJSON('[\"OWNER\",\"CONTRIBUTOR\"]'), {who})"),
+            format!("contains(fromJSON('[\"OWNER\",\"NONE\"]'), {who})"),
+            format!("contains(fromJSON('[]'), {who})"),
+            format!("contains(fromJSON(vars.ROLES), {who})"),
+            format!("contains('OWNER MEMBER', {who})"),
+            format!("!contains(fromJSON('[\"OWNER\"]'), {who})"),
+            format!("contains(fromJSON('[\"OWNER\"]'), {who}) == (false)"),
+            format!("contains(fromJSON('[\"OWNER\"]'), {who}) == false"),
+            "contains(fromJSON('[\"OWNER\"]'), github.event.issue.author_association)".to_string(),
+            format!("!({own} && x)"),
+            format!("({own} || x) == (y && {own})"),
+            format!("${{{{ {own} && x }}}} ${{{{ y }}}}"),
+            format!("{own} && ${{{{ x }}}}"),
+            format!("contains('{} && ', x)", own.replace('\'', "''")),
+            format!("{}{own}{}", "(".repeat(100), ")".repeat(100)),
+        ] {
+            assert!(!trusted(&s), "{s}");
+        }
     }
 
     #[test]
@@ -614,6 +1055,8 @@ mod tests {
             "DB_PASSWORD=hunter2hunter2\nHTTPS_PROXY=http://proxy.corp.test\nPYTHONPATH=/srv/lib\n"
         ));
         assert!(r("/r/.git/config", "[core]\n\tfsmonitor = ./x.sh\n"));
+        assert!(r("/r/.git/config", "[core] fsmonitor = ./x.sh\n"));
+        assert!(r("/r/.git/worktrees/w/config.worktree", "[core]\n\tfsmonitor = ./x.sh\n"));
         assert!(!r(
             "/r/.git/config",
             "[core]\n\tfsmonitor = true\n\tsshCommand = ssh -i ~/.ssh/work\n[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n"

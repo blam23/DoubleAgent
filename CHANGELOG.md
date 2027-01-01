@@ -5,6 +5,11 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 ## Unreleased
 
 ### Security
+
+- **`mcp-tools` inspects schema keys, reports where each finding is and which tools were removed, and keeps its history when the input is incomplete.** A bare array needs `--complete` to update history. History is kept per folder and starts fresh. `--server` with `--approve` keeps a reviewed snapshot, and `--fail-on-drift` fails on any difference from it, or when nothing has been approved.
+- **CI001** is worked out per job. An agent is reported when its own job has write permission or a secret in any step, or calls a reusable agent workflow with either. Secrets and permission checks in unrelated jobs no longer count, so some workflows lose the finding. Workflows gain it when they only look up a permission, or test the author in a condition that can be true without it.
+- **CI002** reports an artifact or cache passed from an exposed agent job to a directly dependent privileged job.
+- **Bare repositories can't hide programs git runs.** Configs and hooks in a folder laid out like a git folder are rated like those in `.git` (`AC010` and the script rules), as is a worktree's `config.worktree`. A git config key on the same line as its section is now seen too.
 - **YAML settings files are read by a parser written in safe Rust.** The previous one was C code translated to unsafe Rust that is no longer maintained (RUSTSEC-2024-0449).
 - **`jiff` replaces `chrono`**, which is no longer maintained (RUSTSEC-2026-0543). Stored times and dates in the config keep their format.
 

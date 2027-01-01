@@ -131,7 +131,10 @@ fn folder_files(d: &Path, scan: &ScanConfig, matcher: &Matcher) -> Vec<PathBuf> 
     let mut out = direct_files(d, matcher);
     let dirs = agent_dirs(d);
     out.extend(scanner::walk(&dirs, scan, matcher).0);
-    out.extend(scanner::git_files(&d.join(".git")).into_iter().filter(|p| matcher.is_candidate(p)));
+    // `d` itself can be a bare repository.
+    for git in [d.join(".git"), d.to_path_buf()] {
+        out.extend(scanner::git_files(&git).into_iter().filter(|p| matcher.is_candidate(p)));
+    }
     out.sort();
     out.dedup();
     out
@@ -268,42 +271,110 @@ pub struct Tool {
     pub severity: Severity,
 }
 
-/// Rate every tool in a saved `tools/list` reply: the raw JSON-RPC message, its `result`, or
-/// the bare list. All text a model would read counts: descriptions at any depth, titles,
-/// defaults and enum values.
-pub fn check_tools(an: &Analyzer, raw: &str, thresholds: &crate::config::Thresholds) -> Result<Vec<Tool>> {
-    use sha2::{Digest, Sha256};
-    let root: Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).context("not valid JSON")?;
-    let list = [root.pointer("/result/tools"), root.get("tools"), Some(&root)]
-        .into_iter()
-        .flatten()
-        .find_map(Value::as_array);
-    let Some(list) = list else {
-        bail!("no tool list found (expected a tools/list reply, or a JSON array of tools)");
-    };
-    Ok(list
-        .iter()
-        .map(|t| {
-            let mut text = Vec::new();
-            strings(t, &mut text);
-            let r = an.analyze(&text.join("\n\n"));
-            Tool {
-                name: t.get("name").and_then(Value::as_str).unwrap_or("(unnamed)").to_string(),
-                hash: hex::encode(Sha256::digest(t.to_string())),
-                severity: Severity::from_score(r.score, thresholds),
-                findings: r.findings,
-            }
-        })
-        .collect())
+pub const MAX_INVENTORY_BYTES: usize = 4 * 1024 * 1024;
+
+pub struct Inventory {
+    pub tools: Vec<Tool>,
+    pub partial: bool,
+    pub bare: bool,
 }
 
-fn strings(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::String(s) => out.push(s.clone()),
-        Value::Array(a) => a.iter().for_each(|v| strings(v, out)),
-        Value::Object(m) => m.values().for_each(|v| strings(v, out)),
-        _ => {}
+pub fn check_tools(an: &Analyzer, raw: &str, thresholds: &crate::config::Thresholds) -> Result<Vec<Tool>> {
+    Ok(inventory(an, raw, thresholds)?.tools)
+}
+
+/// A cursor means there are more pages even if the current page is empty.
+pub fn inventory(an: &Analyzer, raw: &str, thresholds: &crate::config::Thresholds) -> Result<Inventory> {
+    use sha2::{Digest, Sha256};
+    if raw.len() > MAX_INVENTORY_BYTES {
+        bail!("tool inventory exceeds 4 MiB; not scanned")
     }
+    let root: Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).context("not valid JSON")?;
+    let result = root.get("result").unwrap_or(&root);
+    // Many serializers write an optional field that isn't set as null.
+    let set = |v: &Value, k: &str| v.get(k).is_some_and(|x| !x.is_null());
+    if set(&root, "error") || (root.get("result").is_some() && root.get("tools").is_some()) {
+        bail!("ambiguous or failed tools/list response")
+    }
+    let list = if root.is_array() {
+        root.as_array()
+    } else {
+        result.get("tools").and_then(Value::as_array)
+    }
+    .context("expected a tools/list reply or JSON array")?;
+    let mut names = std::collections::HashSet::new();
+    let mut tools = Vec::new();
+    let mut budget = 16384usize;
+    for t in list {
+        let name = t
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .context("missing tool name")?;
+        if !names.insert(name) {
+            bail!("duplicate tool name")
+        }
+        // The input schema is required, so null is wrong there.
+        if t.get("inputSchema").is_some_and(|v| !v.is_object())
+            || (set(t, "outputSchema") && !t["outputSchema"].is_object())
+            || ["description", "title"].iter().any(|k| set(t, k) && !t[*k].is_string())
+        {
+            bail!("invalid tool schema, description or title")
+        }
+        let mut findings = Vec::new();
+        inspect_fields(an, t, &mut String::new(), 0, &mut budget, &mut findings)?;
+        let r = an.finish(findings);
+        tools.push(Tool {
+            name: name.to_owned(),
+            hash: hex::encode(Sha256::digest(t.to_string())),
+            severity: Severity::from_score(r.score, thresholds),
+            findings: r.findings,
+        });
+    }
+    Ok(Inventory {
+        tools,
+        partial: set(result, "nextCursor") || set(&root, "nextCursor"),
+        bare: root.is_array(),
+    })
+}
+
+// Keep prose local to a field. Rebuild chains once per tool, across the collected evidence.
+fn inspect_fields(an: &Analyzer, v: &Value, path: &mut String, depth: usize, budget: &mut usize, out: &mut Vec<Finding>) -> Result<()> {
+    *budget = budget.checked_sub(1).context("inventory exceeds 16384 nodes; incomplete scan")?;
+    if depth > 48 || path.len() > 4096 || out.len() > 4096 {
+        bail!("tool exceeds analysis limits; incomplete scan")
+    }
+    let scan = |s: &str, pointer: &str, out: &mut Vec<Finding>| {
+        for mut f in an.analyze(s).findings {
+            f.file = Some(pointer.to_owned());
+            out.push(f);
+        }
+    };
+    let base = path.len();
+    match v {
+        Value::String(s) => scan(s, path, out),
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                path.push_str(&format!("/{i}"));
+                inspect_fields(an, x, path, depth + 1, budget, out)?;
+                path.truncate(base);
+            }
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                path.push('/');
+                path.push_str(&k.replace('~', "~0").replace('/', "~1"));
+                if path.len() > 4096 {
+                    bail!("tool field path too long; incomplete scan")
+                }
+                scan(k, path, out);
+                inspect_fields(an, x, path, depth + 1, budget, out)?;
+                path.truncate(base);
+            }
+        }
+        _ => (),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -324,6 +395,10 @@ mod tests {
             "other/CLAUDE.md",
             ".git/config",
             ".git/hooks/pre-commit",
+            "sub/objects/x",
+            "sub/refs/x",
+            "sub/config",
+            "other/config",
         ] {
             std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
             std::fs::write(repo.join(f), "x\n").unwrap();
@@ -345,10 +420,52 @@ mod tests {
                 ".git/config",
                 ".git/hooks/pre-commit",
                 "AGENTS.md",
-                "sub/CLAUDE.md"
+                "sub/CLAUDE.md",
+                "sub/config"
             ]
         );
         assert_eq!(rel(&user, &home), [".claude/CLAUDE.md"]);
+    }
+
+    #[test]
+    fn schema_keys_have_pointers_and_prose_stays_local() {
+        let t = Thresholds::default();
+        let an = Analyzer::new(&AnalyzerConfig::default(), &t);
+        let key = format!("a/~{}", "\u{200b}".repeat(8));
+        let raw = serde_json::json!([{"name":"a","inputSchema":{"properties":{(key):{},"address":{}}}}]);
+        let tools = check_tools(&an, &raw.to_string(), &t).unwrap();
+        assert!(tools[0]
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "UC003" && f.file.as_deref().unwrap().starts_with("/inputSchema/properties/a~1~0")));
+        let plain = serde_json::json!([{"name":"plain","inputSchema":{"properties":{"\u{4f4f}\u{6240}":{"type":"string"}}}}]);
+        assert_eq!(check_tools(&an, &plain.to_string(), &t).unwrap()[0].severity, Severity::Info);
+        let deep = format!(r#"[{{"name":"a","value":{}1{}}}]"#, "[".repeat(50), "]".repeat(50));
+        assert!(inventory(&an, &deep, &t).is_err());
+    }
+
+    #[test]
+    fn null_means_an_optional_field_is_not_set() {
+        let t = Thresholds::default();
+        let an = Analyzer::new(&AnalyzerConfig::default(), &t);
+        let check = |tool: Value, cursor: Value| {
+            let raw = serde_json::json!({"error": null, "result": {"tools": [tool], "nextCursor": cursor}});
+            inventory(&an, &raw.to_string(), &t).map(|i| i.partial)
+        };
+        let tool = serde_json::json!({"name": "a", "title": null, "description": null, "outputSchema": null, "inputSchema": {}});
+        assert!(!check(tool.clone(), Value::Null).unwrap());
+        assert!(check(tool, "".into()).unwrap());
+        for (k, v) in [
+            ("title", 1.into()),
+            ("description", false.into()),
+            ("outputSchema", "x".into()),
+            ("inputSchema", Value::Null),
+        ] {
+            let mut tool = serde_json::json!({"name": "a"});
+            tool[k] = v;
+            assert!(check(tool, Value::Null).is_err(), "{k}");
+        }
+        assert!(inventory(&an, r#"{"error": {"code": 1}, "result": {"tools": []}}"#, &t).is_err());
     }
 
     #[test]

@@ -313,7 +313,7 @@ fn config_reaches_network(path: &Path, seen: &mut HashSet<PathBuf>) -> Option<bo
 
 /// The inside of a `[section "name"]` whose `[` is gone, and what follows it. The name can hold
 /// a `]`, or an escaped quote.
-fn section_end(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn section_end(s: &str) -> Option<(&str, &str)> {
     let (mut quoted, mut escaped) = (false, false);
     for (i, c) in s.char_indices() {
         match c {

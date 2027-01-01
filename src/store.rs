@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use crate::imports::Target;
 use crate::model::{Report, Severity};
 
+pub type ToolHashes = std::collections::BTreeMap<String, String>;
+
 pub struct Store {
     conn: Connection,
 }
@@ -164,6 +166,7 @@ impl Store {
                path TEXT NOT NULL, target TEXT NOT NULL, size INTEGER, mtime INTEGER, file_id TEXT, sha256 TEXT,
                PRIMARY KEY(path, target));
              CREATE INDEX IF NOT EXISTS file_references_target ON file_references(target);
+             CREATE TABLE IF NOT EXISTS mcp_snapshots(source TEXT PRIMARY KEY, observed TEXT NOT NULL, approved TEXT);
              CREATE TABLE IF NOT EXISTS config_entries(path TEXT NOT NULL, name TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(path, name));",
         )?;
         add_column(&tx, "files", "effective_sha256", "TEXT")?;
@@ -373,7 +376,34 @@ impl Store {
         Ok(())
     }
 
-    /// Remember the MCP servers and hooks (or MCP tools) defined under `source`, as hashes.
+    /// Has an inventory been approved for `source`?
+    pub fn tools_approved(&self, source: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM mcp_snapshots WHERE source=?1 AND approved IS NOT NULL)";
+        Ok(self.conn.query_row(sql, [source], |r| r.get(0))?)
+    }
+
+    /// Empty inventories are real observations. Approval persists until explicitly replaced.
+    pub fn observe_tools(&self, source: &str, current: &ToolHashes, approve: bool) -> Result<Option<ToolHashes>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT coalesce(approved,observed) FROM mcp_snapshots WHERE source=?1",
+                [source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let before = previous.map(|s| serde_json::from_str(&s)).transpose()?;
+        let json = serde_json::to_string(current)?;
+        tx.execute(
+            "INSERT INTO mcp_snapshots(source,observed,approved) VALUES (?1,?2,?3)
+            ON CONFLICT(source) DO UPDATE SET observed=excluded.observed, approved=coalesce(excluded.approved,mcp_snapshots.approved)",
+            params![source, json, approve.then_some(&json)],
+        )?;
+        tx.commit()?;
+        Ok(before)
+    }
+
+    /// Remember the MCP servers and hooks defined under `source`, as hashes.
     pub fn set_entries(&self, source: &str, entries: &[(String, String)]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM config_entries WHERE path=?1", params![source])?;
@@ -756,6 +786,21 @@ mod tests {
         let store = Store { conn };
         assert_eq!(store.content_changes_since(Path::new("f"), "2026-10-19T00:00:00Z").unwrap(), 3);
         assert_eq!(store.content_changes_since(Path::new("f"), "2026-10-22T12:00:00Z").unwrap(), 1);
+    }
+
+    #[test]
+    fn mcp_history_distinguishes_empty_approved_and_unseen() {
+        let (_tmp, store) = temp_store();
+        let empty = ToolHashes::new();
+        let one = ToolHashes::from([("a".to_string(), "1".to_string())]);
+        assert_eq!(store.observe_tools("a", &empty, true).unwrap(), None);
+        assert_eq!(store.observe_tools("b", &one, false).unwrap(), None);
+        assert!(store.tools_approved("a").unwrap() && !store.tools_approved("b").unwrap() && !store.tools_approved("c").unwrap());
+        for _ in 0..2 {
+            assert_eq!(store.observe_tools("a", &one, false).unwrap(), Some(empty.clone()));
+        }
+        assert_eq!(store.observe_tools("b", &empty, false).unwrap(), Some(one));
+        assert_eq!(store.observe_tools("b", &empty, false).unwrap(), Some(empty));
     }
 
     fn temp_store() -> (tempfile::TempDir, Store) {

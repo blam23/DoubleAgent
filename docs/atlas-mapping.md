@@ -42,7 +42,7 @@ These tags are a defensive cross-reference, not proof that a finding is an obser
 | `AML.T0109` | AI Supply Chain Rug Pull | MCP servers and hooks that change after they were first seen (`PROV022`). |
 | `AML.T0110.000` | AI Agent Tool Poisoning: Definition and Instructions | Tool descriptions that ask for private data in a parameter (`EX016`). |
 | `AML.T0110.001` | AI Agent Tool Poisoning: Implementation | Opaque files in skills (`SK001`). |
-| `AML.T0119` | Exploit Automated Artifact Processing Pipeline | Workflows that feed outside text to an agent (`CI001`). |
+| `AML.T0119` | Exploit Automated Artifact Processing Pipeline | Agent jobs with direct authority or shared outputs (`CI001`, `CI002`). |
 | `AML.T0123` | Obfuscated Files or Information | Encoded payloads (`B64002`). |
 | `AML.T0127` | Data Staged | Archiving or encoding a project before it is sent (`EX005`). |
 | `AML.T0130` | AI Agent Response Biasing | Biased recommendations (`PI019`). |

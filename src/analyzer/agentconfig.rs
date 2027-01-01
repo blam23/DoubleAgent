@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use super::Analyzer;
 use crate::model::Finding;
-use crate::scanner::slash_path;
+use crate::scanner::{git_file_kind, slash_path, GitFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -30,7 +30,7 @@ pub enum Format {
     CodexRules,
     /// `.env`, `.envrc`: only a few settings are checked, and values are never shown.
     Env,
-    /// A repository's `.git/config`.
+    /// A repository's git config.
     GitConfig,
 }
 
@@ -218,8 +218,11 @@ pub fn format_of(path: &Path) -> Option<Format> {
         Some(Format::VsCodeTasks)
     } else if matches!(name.as_str(), ".env" | ".envrc") {
         Some(Format::Env)
-    } else if p.ends_with("/.git/config") {
-        Some(Format::GitConfig)
+    } else if let Some(kind) = git_file_kind(path) {
+        Some(match kind {
+            GitFile::Config => Format::GitConfig,
+            GitFile::Hook => Format::Script,
+        })
     } else if name.ends_with(".rules") && p.to_ascii_lowercase().contains("/.codex/rules/") {
         Some(Format::CodexRules)
     } else if SCRIPT_SET.is_match(&p) {
@@ -243,7 +246,10 @@ pub fn is_agent_config(path: &Path) -> bool {
 pub fn content_gated(path: &Path) -> bool {
     let p = slash_path(path);
     let zed_rules = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(".rules"));
-    zed_rules || crate::scanner::memory_bank_only(path) || (GATED_SET.is_match(&p) && !UNGATED_SET.is_match(&p))
+    zed_rules
+        || crate::scanner::memory_bank_only(path)
+        || git_file_kind(path).is_some()
+        || (GATED_SET.is_match(&p) && !UNGATED_SET.is_match(&p))
 }
 
 /// Keys that make a broad-pattern JSON file an agent config.

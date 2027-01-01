@@ -47,9 +47,27 @@ Excerpts are omitted unless you pass `--show-excerpts`, because they come from u
 
 - `doubleagent inspect [dir]` lists every instruction file, config, and memory file an agent started in `dir` would load.
 - `doubleagent launch -- <cmd...>` checks the files an agent loads at startup (current folder, ancestor folders up to the repository root, and global agent folders) and refuses to start the command if any file meets the block severity. Subfolder instruction files loaded later are covered by `doubleagent scan .`.
-- `doubleagent mcp-tools <file>` scores a saved MCP `tools/list` JSON response for hidden instructions and suspicious tool descriptions.
+- `doubleagent mcp-tools <file>` checks a saved MCP `tools/list` reply offline. Findings point to JSON fields relative to each tool. It examines keys and string values separately and combines evidence for attack chains within that tool.
+
+### Reviewing MCP changes
+
+Save a complete response in a stable directory. For paginated results, combine all pages into a single array and add `--complete`. A cursor always means incomplete. An unconfirmed array or a page with a cursor still gets scanned, then exits 2 without updating history. A final page alone is indistinguishable from a single-page reply. Never submit it as the whole inventory.
+
+```sh
+doubleagent mcp-tools tools.json --server local-build
+doubleagent mcp-tools tools.json --server local-build --approve
+doubleagent mcp-tools tools.json --server local-build --fail-on-drift
+```
+
+Review the file before the second command. Approval explicitly replaces the comparison snapshot, even when the scan reports risks. It never suppresses findings. Without approval, each complete observation becomes the reference for the next. With approval, differences persist until the next approval. The first observation establishes history and has no drift. `--fail-on-drift` compares only with an approved snapshot: until there is one it exits 2 and records nothing, so a second run can't accept what the first one caught. An empty list counts as an observation.
+
+History is scoped to the resolved export directory and explicit server name. Omitting `--server` uses a separate history keyed by the filename. Older file-stem histories lack this scope and are left untouched. Use the same identity for review and subsequent checks. A server name is a local label and does not authenticate a server.
+
+Exit 1 indicates at least Medium severity or, with `--fail-on-drift`, an addition, modification or removal. An optional field that is `null` counts as absent. Invalid input, duplicate tool names and exceeded limits exit 2 without replacing history. Limits include 4 MiB per export, 16,384 JSON nodes per export and 48 nested levels per tool. The command never connects to a server or observes actual calls.
 
 ## CI, baselines, and git hooks
+
+For GitHub Actions workflows that outsiders can trigger, `CI001` reports an agent in a job with write permission or a secret in any of its steps, since the steps share a machine. A job that calls a reusable agent workflow counts when it passes secrets or write permission. The called workflow isn't read. An equality check on the actor or the event's author, or `contains(fromJSON('["OWNER","MEMBER"]'), …)` with a fixed list, can gate a step, its job, or a required job whose success is enforced. It may be one side of `&&`, and with `||` every side has to be such a check. Other conditions don't count as a gate. `CI002` flags an artifact or cache passed from an exposed agent job to a directly dependent privileged job, including unnamed uploads, downloads of every artifact or by `pattern`, and `actions/cache`, which saves when the job ends. It reports a possible transfer. It cannot confirm use of the data or resolve computed names.
 
 ```powershell
 doubleagent scan --diff origin/main --fail-on high   # scan only changes since base ref

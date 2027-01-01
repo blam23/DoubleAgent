@@ -161,12 +161,7 @@ enum Cmd {
     },
     /// Check a saved MCP `tools/list` reply, and what changed since the last one. Never connects
     /// to a server. Exit code 1 when a tool rates medium or higher.
-    McpTools {
-        file: PathBuf,
-        /// Name to remember this server's tools under (default: the file name).
-        #[arg(long)]
-        server: Option<String>,
-    },
+    McpTools(McpArgs),
     /// Manage allow rules and hash pins.
     Allow {
         #[command(subcommand)]
@@ -583,29 +578,104 @@ fn start(command: &[String]) -> Result<i32> {
     Ok(status.with_context(|| format!("starting {exe}"))?.code().unwrap_or(1))
 }
 
-fn run_mcp_tools(file: &Path, server: Option<String>, store: &Store, cfg: &Config) -> Result<i32> {
-    let raw = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
-    let tools = inspect::check_tools(&an, &raw, &cfg.policy.thresholds)?;
-    let server = server.unwrap_or_else(|| file.file_stem().unwrap_or_default().to_string_lossy().into_owned());
-    let source = format!("mcp-tools:{server}");
-    let entries: Vec<(String, String)> = tools.iter().map(|t| (t.name.clone(), t.hash.clone())).collect();
-    let changed = store.changed_entries(&source, &entries)?;
-    for t in &tools {
-        let mut ids: Vec<&str> = t.findings.iter().map(|f| f.rule_id.as_str()).collect();
-        ids.dedup();
-        let new = if changed.contains(&t.name) { "  [new or changed]" } else { "" };
-        let name = text::clip(&text::one_line(&t.name), 80);
-        println!("{:<8} {name}{new}  {}", t.severity.as_str(), ids.join(" "));
+#[derive(clap::Args)]
+struct McpArgs {
+    file: PathBuf,
+    /// Stable server identifier within the export directory (defaults to the file name).
+    #[arg(long)]
+    server: Option<String>,
+    /// Declare a bare array to be a complete inventory. Cannot override a cursor.
+    #[arg(long)]
+    complete: bool,
+    /// Replace the approved inventory after review. Requires an explicit server identity.
+    #[arg(long, requires = "server")]
+    approve: bool,
+    /// Exit 1 on additions, changes or removals since the approved inventory, as well as on
+    /// medium or higher findings. Exit 2 when none has been approved.
+    #[arg(long, requires = "server")]
+    fail_on_drift: bool,
+}
+
+fn run_mcp_tools(args: McpArgs, store: &Store, cfg: &Config) -> Result<i32> {
+    use std::io::Read;
+    let file = args
+        .file
+        .canonicalize()
+        .with_context(|| format!("resolving {}", args.file.display()))?;
+    let mut raw = Vec::new();
+    std::fs::File::open(&file)?
+        .take(inspect::MAX_INVENTORY_BYTES as u64 + 1)
+        .read_to_end(&mut raw)?;
+    // Before decoding: the cut can fall inside a character.
+    if raw.len() > inspect::MAX_INVENTORY_BYTES {
+        bail!("tool inventory exceeds 4 MiB; not scanned")
     }
-    store.set_entries(&source, &entries)?;
+    let raw = String::from_utf8(raw).context("not valid UTF-8")?;
+    let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
+    let inv = inspect::inventory(&an, &raw, &cfg.policy.thresholds)?;
+    let complete = !inv.partial && (!inv.bare || args.complete);
+    let server = args
+        .server
+        .as_deref()
+        .or_else(|| file.file_name()?.to_str())
+        .context("invalid server name")?;
+    if server.trim().is_empty() {
+        bail!("empty server identity")
+    }
+    let source = serde_json::to_string(&(file.parent(), args.server.is_some(), server))?;
+    let entries: store::ToolHashes = inv.tools.iter().map(|t| (t.name.clone(), t.hash.clone())).collect();
+    // Comparing with the last run instead would let a second run accept what the first one caught.
+    let unapproved = args.fail_on_drift && !args.approve && !store.tools_approved(&source)?;
+    let before = if complete && !unapproved {
+        store.observe_tools(&source, &entries, args.approve)?
+    } else {
+        None
+    };
+    let mut drift = 0;
+    for t in &inv.tools {
+        let status = match &before {
+            Some(old) if !old.contains_key(&t.name) => "  [new or changed] added",
+            Some(old) if old.get(&t.name) != Some(&t.hash) => "  [new or changed] modified",
+            _ => "",
+        };
+        drift += usize::from(!status.is_empty());
+        let name = text::clip(&text::one_line(&t.name), 80);
+        println!("{:<8} {name}{status}", t.severity.as_str());
+        for f in &t.findings {
+            // A chain joins findings from several fields, so it has no place of its own.
+            match &f.file {
+                Some(field) => println!("  {} {}", f.rule_id, text::one_line(field)),
+                None => println!("  {}", f.rule_id),
+            }
+        }
+    }
+    if !complete {
+        bail!(
+            "incomplete inventory (nextCursor or unconfirmed array); history unchanged. Combine all pages and use --complete on the array"
+        )
+    }
+    if unapproved {
+        bail!("no approved inventory to compare with; history unchanged. Review the file, then run with --approve")
+    }
+    if let Some(old) = before {
+        for name in old.keys().filter(|k| !entries.contains_key(*k)) {
+            println!("removed  {}", text::one_line(name));
+            drift += 1;
+        }
+    } else {
+        println!("First observation for this inventory.");
+    }
     println!(
-        "{} tool(s) from \"{}\", {} new or changed since last time.",
-        tools.len(),
-        text::one_line(&server),
-        changed.len()
+        "{} tool(s) from \"{}\", {drift} differences.",
+        entries.len(),
+        text::one_line(server)
     );
-    Ok(i32::from(tools.iter().any(|t| t.severity >= Severity::Medium)))
+    if args.approve {
+        println!("Updated approved inventory.");
+    }
+    Ok(i32::from(
+        (args.fail_on_drift && drift > 0) || inv.tools.iter().any(|t| t.severity >= Severity::Medium),
+    ))
 }
 
 fn run_git_hook(cmd: GitHookCmd) -> Result<i32> {
@@ -1192,7 +1262,7 @@ fn run() -> Result<i32> {
             }
             start(&command)
         }
-        Cmd::McpTools { file, server } => run_mcp_tools(&file, server, &store, &cfg),
+        Cmd::McpTools(args) => run_mcp_tools(args, &store, &cfg),
         Cmd::Watch {
             paths,
             min_severity,
