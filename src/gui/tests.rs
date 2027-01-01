@@ -107,21 +107,27 @@ fn quarantine_and_restore() {
 }
 
 #[test]
-fn a_file_in_the_way_stops_a_restore() {
+fn a_file_in_the_way_is_quarantined_by_a_restore() {
     let mut g = two_files();
     g.click("AGENTS.md, ...");
     g.click("Quarantine file");
     g.write("bad/AGENTS.md", BENIGN);
     g.click("Quarantine");
     g.click("Unquarantine & whitelist");
-    g.click("Restore & whitelist");
-    g.assert_shows("already exists");
-    assert!(g.has("Unquarantine"), "the entry stays");
-    assert_eq!(
-        std::fs::read_to_string(g.path("root").join("bad/AGENTS.md")).unwrap(),
-        BENIGN,
-        "the file in the way is untouched"
-    );
+    g.assert_shows("Replace the current file and whitelist?");
+    g.click("Replace & whitelist");
+    let bad = g.path("root").join("bad/AGENTS.md");
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), rogue());
+
+    // The file that was in the way has an entry of its own, which can be deleted for good.
+    g.click("Delete permanently");
+    g.assert_shows("Delete this file permanently?");
+    g.click("Cancel");
+    assert!(g.has("Unquarantine"), "Cancel keeps the entry");
+    g.click("Delete permanently");
+    g.click("Delete");
+    g.assert_shows("Nothing is quarantined");
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), rogue(), "the file at the path is untouched");
 }
 
 #[test]
