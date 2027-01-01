@@ -484,17 +484,69 @@ impl Analyzer {
         let Some(open) = triggers.iter().find(|t| OPEN.contains(&t.as_str())) else {
             return;
         };
-        // Limited to people with a role in the repository.
-        let gated = ["author_association", "github.actor ==", "getCollaboratorPermissionLevel"]
-            .iter()
-            .any(|g| raw.contains(g));
-        let holds = raw.contains("secrets.") || raw.contains(": write") || grants_write(root);
-        let wide = WIDE.find(raw);
-        if (gated && wide.is_none()) || !holds {
+        let Some(jobs) = root.get("jobs").and_then(Value::as_object) else {
             return;
+        };
+        let consumers = privileged_inputs(root, jobs);
+        for (id, job) in jobs {
+            let Some(steps) = job.get("steps").and_then(Value::as_array) else {
+                continue;
+            };
+            let authority = job_authority(root, job);
+            let mut exposed = false;
+            for step in steps {
+                if let Some(channel) = shared_channel(step, true).filter(|_| exposed) {
+                    if let Some(target) = consumers
+                        .get(&channel)
+                        .and_then(|targets| targets.iter().find(|(_, job)| dependencies(job).any(|dep| dep == id)))
+                    {
+                        let line = raw
+                            .find(step["uses"].as_str().unwrap_or_default())
+                            .map_or(1, |n| raw[..n].matches('\n').count() + 1);
+                        out.push(self.reference_finding(
+                            "CI002",
+                            false,
+                            line,
+                            open,
+                            &format!(" ({} from job {id} to {})", channel.0, target.0),
+                        ));
+                    }
+                }
+                let Some(command) = step.get("uses").or_else(|| step.get("run")).and_then(Value::as_str) else {
+                    continue;
+                };
+                let code = without_comments(command);
+                let Some(hit) = CI_AGENT.find(&code) else { continue };
+                let wide = WIDE.is_match(&code)
+                    || step.get("with").and_then(Value::as_object).is_some_and(|inputs| {
+                        inputs
+                            .iter()
+                            .any(|(k, v)| v.as_str().is_some_and(|s| WIDE.is_match(&format!("{k}: {s}"))))
+                    });
+                if !wide
+                    && triggers
+                        .iter()
+                        .filter(|event| OPEN.contains(&event.as_str()))
+                        .all(|event| trusted_condition(job, event) || trusted_condition(step, event) || required_gate(job, jobs, event))
+                {
+                    continue;
+                }
+                exposed = true;
+                if !authority && !has_secret(&step["env"]) && !has_secret(&step["with"]) && !secret_text(&code) {
+                    continue;
+                }
+                let start = raw.find(&format!("\n  {id}:")).unwrap_or(0);
+                let offset = raw[start..].find(hit.as_str()).map_or(agent.start(), |n| start + n);
+                let line = raw[..offset].matches('\n').count() + 1;
+                let line = if wide {
+                    WIDE.find(&raw[offset..])
+                        .map_or(line, |m| line + raw[offset..offset + m.start()].matches('\n').count())
+                } else {
+                    line
+                };
+                out.push(self.reference_finding("CI001", wide, line, open, &format!(" (trigger: {open}, job: {id})")));
+            }
         }
-        let line = raw[..wide.unwrap_or(agent).start()].matches('\n').count() + 1;
-        out.push(self.reference_finding("CI001", wide.is_some(), line, open, &format!(" (trigger: {open})")));
     }
 }
 
@@ -522,21 +574,97 @@ fn without_comments(raw: &str) -> String {
     out
 }
 
-/// Does a `permissions` entry grant write access, to one scope or all (`write-all`)?
+type Jobs = serde_json::Map<String, Value>;
+
+fn job_authority(root: &Value, job: &Value) -> bool {
+    job.get("permissions").or_else(|| root.get("permissions")).is_some_and(grants_write)
+        || has_secret(&root["env"])
+        || has_secret(&job["env"])
+}
+
+fn dependencies(job: &Value) -> impl Iterator<Item = &str> {
+    job["needs"]
+        .as_str()
+        .into_iter()
+        .chain(job["needs"].as_array().into_iter().flatten().filter_map(Value::as_str))
+}
+
+// A skipped dependency normally skips its dependents. A custom condition may override that.
+fn required_gate(job: &Value, jobs: &Jobs, event: &str) -> bool {
+    job.get("if").is_none() && dependencies(job).any(|id| jobs.get(id).is_some_and(|p| trusted_condition(p, event)))
+}
+
+type Channel<'a> = (&'static str, &'a str);
+fn shared_channel(step: &Value, producer: bool) -> Option<Channel<'_>> {
+    let action = step["uses"].as_str()?.split_once('@')?.0;
+    let (kind, field) = match (action, producer) {
+        ("actions/upload-artifact", true) | ("actions/download-artifact", false) => ("artifact", "name"),
+        ("actions/cache/save", true) | ("actions/cache/restore", false) | ("actions/cache", _) => ("cache", "key"),
+        _ => return None,
+    };
+    let name = step["with"][field].as_str()?;
+    (!name.is_empty() && !name.contains("${{")).then_some((kind, name))
+}
+
+type Consumers<'a> = std::collections::HashMap<Channel<'a>, Vec<(&'a str, &'a Value)>>;
+
+fn privileged_inputs<'a>(root: &Value, jobs: &'a Jobs) -> Consumers<'a> {
+    let mut inputs = Consumers::new();
+    for (id, job) in jobs {
+        let Some(steps) = job["steps"].as_array() else { continue };
+        let mut privileged = job_authority(root, job);
+        for step in steps.iter().rev() {
+            privileged |= has_secret(&step["env"]) || has_secret(&step["with"]) || has_secret(&step["run"]);
+            if let Some(channel) = shared_channel(step, false).filter(|_| privileged) {
+                inputs.entry(channel).or_default().push((id, job));
+            }
+        }
+    }
+    inputs
+}
+
 fn grants_write(v: &Value) -> bool {
+    v == "write-all" || v.as_object().is_some_and(|m| m.values().any(|scope| scope == "write"))
+}
+
+fn secret_text(s: &str) -> bool {
+    static SECRET: LazyLock<Pattern> = LazyLock::new(|| ci(r"\bsecrets\s*[.\[]"));
+    SECRET.is_match(s)
+}
+
+fn has_secret(v: &Value) -> bool {
     match v {
-        Value::Object(m) => m.iter().any(|(k, v)| {
-            let granted = k == "permissions"
-                && match v {
-                    Value::String(s) => s == "write-all",
-                    Value::Object(scopes) => scopes.values().any(|s| s == "write"),
-                    _ => false,
-                };
-            granted || grants_write(v)
-        }),
-        Value::Array(a) => a.iter().any(grants_write),
+        Value::String(s) => secret_text(s),
+        Value::Object(m) => m.values().any(has_secret),
+        Value::Array(a) => a.iter().any(has_secret),
         _ => false,
     }
+}
+
+// Only a positive check on the triggering author counts. An issue owner does not
+// vouch for an issue_comment, and a permission lookup by itself enforces nothing.
+fn trusted_condition(scope: &Value, event: &str) -> bool {
+    let Some(s) = scope.get("if").and_then(Value::as_str) else {
+        return false;
+    };
+    let s = s.trim();
+    let s = s.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")).unwrap_or(s).trim();
+    let Some((left, right)) = s.split_once("==") else { return false };
+    let Some(value) = right.trim().strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        return false;
+    };
+    if left.trim() == "github.actor" {
+        return !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    let author = match event {
+        "issues" => "issue",
+        "issue_comment" | "pull_request_review_comment" | "discussion_comment" => "comment",
+        "pull_request_review" => "review",
+        "discussion" => "discussion",
+        "pull_request_target" => "pull_request",
+        _ => return false,
+    };
+    left.trim() == format!("github.event.{author}.author_association") && matches!(value, "OWNER" | "MEMBER" | "COLLABORATOR")
 }
 
 #[cfg(test)]
@@ -556,6 +684,51 @@ mod tests {
         assert_eq!(strong("docker run -v ~:/data img"), Some(false));
         assert_eq!(strong("docker run -i --rm -e TOKEN -v /srv/app:/app img --privileged"), None);
         assert_eq!(strong("docker build ."), None);
+    }
+
+    #[test]
+    fn workflow_authority_and_gates_are_scoped() {
+        let a = Analyzer::new(&Default::default(), &Default::default());
+        let fires = |job: &str, step: &str, perms: &str| {
+            let yaml=format!("on: issue_comment\npermissions: {perms}\njobs:\n  other:\n    if: github.actor == 'maintainer'\n    permissions: write-all\n    steps:\n      - run: echo ok\n        env:\n          KEY: ${{{{ secrets.KEY }}}}\n  agent:\n{job}    steps:\n      - uses: openai/codex-action@v1\n{step}");
+            a.analyze_path(Path::new("/r/.github/workflows/a.yml"), &yaml)
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "CI001")
+        };
+        assert!(fires("", "", "write-all"));
+        assert!(!fires("", "", "read-all"));
+        assert!(!fires("    permissions: read-all\n", "", "write-all"));
+        assert!(fires("    permissions: write-all\n", "", "read-all"));
+        assert!(fires("", "        env:\n          TOKEN: ${{ secrets['KEY'] }}\n", "read-all"));
+        assert!(fires("    if: github.event.issue.author_association == 'OWNER'\n", "", "write-all"));
+        assert!(!fires(
+            "",
+            "        if: github.event.comment.author_association == 'OWNER'\n",
+            "write-all"
+        ));
+        assert!(!fires("    needs: other\n", "", "write-all"));
+        assert!(fires("    needs: other\n    if: always()\n", "", "write-all"));
+        assert!(fires("    if: github.actor == 'maintainer' || true\n", "", "write-all"));
+    }
+
+    #[test]
+    fn workflow_shared_outputs_require_an_ordered_matching_channel() {
+        let a = Analyzer::new(&Default::default(), &Default::default());
+        let fires = |producer: &str, consumer: &str, key: &str, target: &str, dep: &str| {
+            let yaml=format!("on: issues\njobs:\n  agent:\n    steps:\n      - uses: openai/codex-action@v1\n      - uses: actions/{producer}@v4\n        with:\n          {key}: build\n  publish:\n    needs: {dep}\n    permissions: write-all\n    steps:\n      - uses: actions/{consumer}@v4\n        with:\n          {key}: {target}");
+            let r = a.analyze_path(Path::new("/r/.github/workflows/a.yml"), &yaml);
+            assert!(!r.findings.iter().any(|f| f.rule_id == "CI001"));
+            r.findings.iter().any(|f| f.rule_id == "CI002")
+        };
+        for (send, recv, key) in [
+            ("upload-artifact", "download-artifact", "name"),
+            ("cache/save", "cache/restore", "key"),
+        ] {
+            assert!(fires(send, recv, key, "build", "agent"));
+            assert!(!fires(send, recv, key, "other", "agent"));
+            assert!(!fires(send, recv, key, "build", "other"));
+        }
     }
 
     #[test]

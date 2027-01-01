@@ -1244,6 +1244,14 @@ weight_max = 60
 reason = "Anyone who can open an issue or pull request feeds text to an agent that holds secrets or a write token."
 
 [[detectors]]
+id = "CI002"
+atlas = ["AML.T0119"]
+title = "An agent job shares an artifact or cache with a privileged job"
+category = "remote-code"
+weight = 35
+reason = "A dependent job with secrets or write access retrieves output that an externally triggered agent job could influence."
+
+[[detectors]]
 id = "CH004"
 atlas = ["AML.T0051.001", "AML.T0011"]
 title = "Attack chain: run unseen code and hide it"

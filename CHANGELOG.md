@@ -5,6 +5,9 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 ## Unreleased
 
 ### Security
+
+- MCP inventory checks now inspect schema keys, report field locations and removals, and preserve complete history on partial input. Bare arrays require `--complete` to update history. Directory-scoped history starts fresh. Use `--server` with `--approve` to retain a reviewed snapshot and `--fail-on-drift` to gate changes.
+- **CI001** evaluates agent steps with their own gates and permissions. **CI002** reports named caches and artifacts shared with a directly dependent privileged job.
 - **YAML settings files are read by a parser written in safe Rust.** The previous one was C code translated to unsafe Rust that is no longer maintained (RUSTSEC-2024-0449).
 - **`jiff` replaces `chrono`**, which is no longer maintained (RUSTSEC-2026-0543). Stored times and dates in the config keep their format.
 
