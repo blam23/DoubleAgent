@@ -172,10 +172,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AllowCmd,
     },
-    /// List quarantined files.
-    Quarantine,
+    /// List quarantined files, or delete one.
+    Quarantine {
+        #[command(subcommand)]
+        cmd: Option<QuarantineCmd>,
+    },
     /// Move a quarantined file back to where it was.
-    Restore { id: i64 },
+    Restore {
+        id: i64,
+        /// If another file is there now, quarantine it and restore over it.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Configuration helpers.
     Config {
         #[command(subcommand)]
@@ -207,6 +215,12 @@ enum RulesCmd {
         #[arg(long)]
         show_excerpts: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum QuarantineCmd {
+    /// Delete a quarantined file for good. It can't be restored afterwards.
+    Delete { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -1344,7 +1358,14 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Quarantine => {
+        Cmd::Quarantine {
+            cmd: Some(QuarantineCmd::Delete { id }),
+        } => {
+            let p = policy::delete(id, &store)?;
+            println!("Deleted #{id} ({}) for good", text::one_line(&p.to_string_lossy()));
+            Ok(0)
+        }
+        Cmd::Quarantine { cmd: None } => {
             let rows = store.list_quarantine()?;
             if rows.is_empty() {
                 println!("Nothing quarantined. (Quarantine is off unless policy.quarantine_at is set.)");
@@ -1354,16 +1375,29 @@ fn run() -> Result<i32> {
                     "#{:<4} {} {}  {}\n      stored at {}",
                     q.id,
                     q.ts,
-                    if q.restored { "[restored]" } else { "" },
+                    if q.restored {
+                        "[restored]"
+                    } else if q.deleted {
+                        "[deleted]"
+                    } else {
+                        ""
+                    },
                     text::one_line(&q.original_path),
                     text::one_line(&q.stored_path)
                 );
             }
             Ok(0)
         }
-        Cmd::Restore { id } => {
-            let p = policy::restore(id, &store)?;
+        Cmd::Restore { id, replace } => {
+            let (p, aside) = if replace {
+                policy::restore_replacing(id, &cfg, &store)?
+            } else {
+                (policy::restore(id, &store)?, None)
+            };
             println!("Restored #{id} to {}", p.display());
+            if let Some(n) = aside {
+                println!("The file that was there is now quarantine entry #{n}");
+            }
             Ok(0)
         }
         Cmd::Audit { cmd } => {

@@ -233,6 +233,26 @@ fn restore_never_overwrites_a_file_at_the_original_path() {
 }
 
 #[test]
+fn restore_replace_and_delete_resolve_a_taken_path() {
+    let env = Env::new("");
+    env.set_config(&env.quarantine_config());
+    let original = std::fs::read(env.rogue_file()).unwrap();
+    env.scan(&[]);
+    write(&env.rogue_file(), "# Written after the quarantine\n");
+
+    let out = env.run(&["restore", "1", "--replace"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("entry #2"), "{}", text(&out.stdout));
+    assert_eq!(std::fs::read(env.rogue_file()).unwrap(), original);
+
+    let out = env.run(&["quarantine", "delete", "2"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(files_in(&env.quarantine_dir()).is_empty());
+    assert!(text(&env.run(&["quarantine"]).stdout).contains("[deleted]"));
+    assert!(!env.run(&["restore", "2"]).status.success());
+}
+
+#[test]
 fn identical_files_quarantined_in_one_scan_are_each_kept_and_restorable() {
     let env = Env::new("");
     env.set_config(&env.quarantine_config());

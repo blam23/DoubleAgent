@@ -54,6 +54,8 @@ pub struct QuarantineRow {
     pub sha256: String,
     pub ts: String,
     pub restored: bool,
+    /// The stored copy was deleted for good.
+    pub deleted: bool,
     /// Quarantined by hand from the desktop app rather than by policy.
     pub manual: bool,
     /// The verdict that led to the quarantine (findings and provenance).
@@ -167,6 +169,7 @@ impl Store {
         // Databases created before manual / report existed.
         add_column(&tx, "quarantine", "manual", "INTEGER DEFAULT 0")?;
         add_column(&tx, "quarantine", "report", "TEXT")?;
+        add_column(&tx, "quarantine", "deleted", "INTEGER DEFAULT 0")?;
         tx.commit()?;
         Ok(Store { conn })
     }
@@ -549,7 +552,7 @@ impl Store {
     pub fn list_quarantine(&self) -> Result<Vec<QuarantineRow>> {
         let mut st = self
             .conn
-            .prepare("SELECT id,original_path,stored_path,sha256,ts,restored,manual,report FROM quarantine ORDER BY id")?;
+            .prepare("SELECT id,original_path,stored_path,sha256,ts,restored,manual,report,deleted FROM quarantine ORDER BY id")?;
         let rows = st.query_map([], |r| {
             Ok(QuarantineRow {
                 id: r.get(0)?,
@@ -560,6 +563,7 @@ impl Store {
                 restored: r.get::<_, i64>(5)? != 0,
                 manual: r.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
                 report: r.get::<_, Option<String>>(7)?.and_then(|text| serde_json::from_str(&text).ok()),
+                deleted: r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,
             })
         })?;
         let mut rows: Vec<QuarantineRow> = rows.collect::<std::result::Result<_, _>>()?;
@@ -586,6 +590,11 @@ impl Store {
     }
     pub fn mark_restored(&self, id: i64) -> Result<()> {
         self.conn.execute("UPDATE quarantine SET restored=1 WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn mark_deleted(&self, id: i64) -> Result<()> {
+        self.conn.execute("UPDATE quarantine SET deleted=1 WHERE id=?1", params![id])?;
         Ok(())
     }
 

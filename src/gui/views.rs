@@ -1280,13 +1280,14 @@ impl DoubleAgentApp {
 
     pub fn refresh_quarantine(&mut self) {
         match Store::open(&self.db_path).and_then(|store| store.list_quarantine()) {
-            Ok(rows) => self.quarantine = rows.into_iter().filter(|row| !row.restored).collect(),
+            Ok(rows) => self.quarantine = rows.into_iter().filter(|row| !row.restored && !row.deleted).collect(),
             Err(error) => self.quarantine_note = Some((false, format!("{error:#}"))),
         }
     }
 
     /// Put a file back. With `whitelist`, pin its exact content first so it isn't re-quarantined.
-    fn restore_entry(&mut self, row: &QuarantineRow, whitelist: bool) -> Result<String> {
+    /// With `replace`, a file now at its path is quarantined first.
+    fn restore_entry(&mut self, row: &QuarantineRow, whitelist: bool, replace: bool) -> Result<String> {
         let store = Store::open(&self.db_path)?;
         let mut pinned = None;
         if whitelist {
@@ -1300,8 +1301,13 @@ impl DoubleAgentApp {
             pinned = Some(store.add_allow("pin", &row.original_path, Some(pin), Some("whitelisted from the Quarantine tab"))?);
             store.audit("allow", &format!("pin {} (from quarantine #{})", row.original_path, row.id))?;
         }
-        let path = match doubleagent::policy::restore(row.id, &store) {
-            Ok(path) => path,
+        let restored = if replace {
+            doubleagent::policy::restore_replacing(row.id, &self.cfg, &store)
+        } else {
+            doubleagent::policy::restore(row.id, &store).map(|path| (path, None))
+        };
+        let (path, aside) = match restored {
+            Ok(done) => done,
             Err(e) => {
                 if let Some(id) = pinned {
                     store.remove_allow(id)?;
@@ -1310,16 +1316,23 @@ impl DoubleAgentApp {
             }
         };
         Ok(format!(
-            "Restored {}{}",
+            "Restored {}{}{}",
             path.display(),
-            if whitelist { " and whitelisted it" } else { "" }
+            if whitelist { " and whitelisted it" } else { "" },
+            aside.map_or_else(String::new, |id| format!(" · the file that was there is now #{id}"))
         ))
+    }
+
+    fn delete_entry(&mut self, row: &QuarantineRow) -> Result<String> {
+        let store = Store::open(&self.db_path)?;
+        let path = doubleagent::policy::delete(row.id, &store)?;
+        Ok(format!("Deleted the quarantined copy of {}", path.display()))
     }
 
     fn quarantine_page(&mut self, ui: &mut Ui) {
         let p = widgets::palette(ui);
         let dir = doubleagent::policy::quarantine_dir(&self.cfg);
-        let mut restore = None;
+        let mut pending = None;
         egui::Panel::top("quarantine_header")
             .show_separator_line(false)
             .frame(Frame::new().inner_margin(Margin { bottom: 12, ..PAGE_MARGIN }))
@@ -1372,21 +1385,30 @@ impl DoubleAgentApp {
                         caption(ui, format!("Nothing was quarantined {}.", self.quarantine_view.window.phrase()));
                     }
                     for &index in &shown {
-                        quarantine_card(ui, &p, &self.quarantine[index], &mut restore);
+                        quarantine_card(ui, &p, &self.quarantine[index], &mut pending);
                         ui.add_space(4.0);
                     }
                     ui.add_space(20.0);
                 });
             });
         });
-        if restore.is_some() {
-            self.confirm_restore = restore;
+        if pending.is_some() {
+            self.confirm = pending;
         }
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some((row, whitelist)) = self.confirm_restore.clone() else {
+        let Some((row, pending)) = self.confirm.clone() else {
             return;
+        };
+        // Another file at the path (a new download, say): restoring has to move it aside.
+        let occupied = pending != Pending::Delete && std::fs::symlink_metadata(&row.original_path).is_ok();
+        let (title, label) = match (pending, occupied) {
+            (Pending::Delete, _) => ("Delete this file permanently?", "Delete"),
+            (Pending::Restore, false) => ("Restore this file?", "Restore"),
+            (Pending::Restore, true) => ("Replace the current file?", "Replace & restore"),
+            (Pending::Whitelist, false) => ("Restore and whitelist this file?", "Restore & whitelist"),
+            (Pending::Whitelist, true) => ("Replace the current file and whitelist?", "Replace & whitelist"),
         };
         let p = super::theme::palette(ctx);
         let mut decision = None;
@@ -1399,20 +1421,28 @@ impl DoubleAgentApp {
             .stroke(Stroke::new(1.0, p.surface_stroke))
             .corner_radius(8)
             .shadow(ctx.global_style().visuals.window_shadow);
-        let response = egui::Modal::new(egui::Id::unique("confirm_restore"))
+        let response = egui::Modal::new(egui::Id::unique("confirm_quarantine"))
             .frame(frame)
             .backdrop_color(p.smoke)
             .show(ctx, |ui| {
                 ui.set_width(460.0);
                 Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(subtitle(if whitelist { "Restore and whitelist this file?" } else { "Restore this file?" }));
+                    ui.label(subtitle(title));
                     ui.add_space(8.0);
                     ui.add(egui::Label::new(RichText::new(&row.original_path).monospace().size(12.0).color(p.text_secondary)).wrap());
                     ui.add_space(8.0);
+                    if pending == Pending::Delete {
+                        ui.label("The quarantined copy is deleted. This can't be undone. A file now at this path is not touched.");
+                        return;
+                    }
                     ui.label("DoubleAgent flagged this file as risky. Restoring it puts it back where AI agents will read it.");
                     ui.add_space(4.0);
-                    ui.label(if whitelist {
+                    if occupied {
+                        ui.label("Another file is at this path now. It will be moved to quarantine, so you can still restore it.");
+                        ui.add_space(4.0);
+                    }
+                    ui.label(if pending == Pending::Whitelist {
                         "It will also be whitelisted: this exact content (by hash) will no longer be reported or quarantined. If the file changes, it is checked again."
                     } else {
                         "Without whitelisting, it may be quarantined again the next time it is scanned."
@@ -1425,7 +1455,6 @@ impl DoubleAgentApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.columns(2, |columns| {
-                            let label = if whitelist { "Restore & whitelist" } else { "Restore" };
                             columns[0].vertical_centered_justified(|ui| {
                                 if accent_button(ui, true, None, label).clicked() {
                                     decision = Some(true);
@@ -1444,14 +1473,18 @@ impl DoubleAgentApp {
         }
         match decision {
             Some(true) => {
-                self.quarantine_note = Some(match self.restore_entry(&row, whitelist) {
+                let done = match pending {
+                    Pending::Delete => self.delete_entry(&row),
+                    _ => self.restore_entry(&row, pending == Pending::Whitelist, occupied),
+                };
+                self.quarantine_note = Some(match done {
                     Ok(note) => (true, note),
                     Err(error) => (false, format!("{error:#}")),
                 });
-                self.confirm_restore = None;
+                self.confirm = None;
                 self.refresh_quarantine();
             }
-            Some(false) => self.confirm_restore = None,
+            Some(false) => self.confirm = None,
             None => {}
         }
     }
@@ -1524,7 +1557,15 @@ impl DoubleAgentApp {
     }
 }
 
-fn quarantine_card(ui: &mut Ui, p: &Palette, row: &QuarantineRow, restore: &mut Option<(QuarantineRow, bool)>) {
+/// What a quarantine card's button asks for, awaiting confirmation.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pending {
+    Restore,
+    Whitelist,
+    Delete,
+}
+
+fn quarantine_card(ui: &mut Ui, p: &Palette, row: &QuarantineRow, pending: &mut Option<(QuarantineRow, Pending)>) {
     card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -1576,10 +1617,13 @@ fn quarantine_card(ui: &mut Ui, p: &Palette, row: &QuarantineRow, restore: &mut 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if button(ui, Some(Icon::Unlock), "Unquarantine").clicked() {
-                *restore = Some((row.clone(), false));
+                *pending = Some((row.clone(), Pending::Restore));
             }
             if button(ui, Some(Icon::Success), "Unquarantine & whitelist").clicked() {
-                *restore = Some((row.clone(), true));
+                *pending = Some((row.clone(), Pending::Whitelist));
+            }
+            if button(ui, Some(Icon::Delete), "Delete permanently").clicked() {
+                *pending = Some((row.clone(), Pending::Delete));
             }
         });
     });
@@ -1806,7 +1850,7 @@ fn options_form(
         ui,
         Some(Icon::Lock),
         "Quarantine at or above",
-        "Quarantine moves files, never deletes them.",
+        "Quarantine moves files. Only you can delete them, from the Quarantine page.",
         |ui| {
             severity_picker(
                 ui,

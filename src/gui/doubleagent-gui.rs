@@ -167,8 +167,8 @@ struct DoubleAgentApp {
     draft: options::Draft,
     options_note: Option<(bool, String)>,
     quarantine: Vec<doubleagent::store::QuarantineRow>,
-    /// Entry awaiting confirmation, and whether it is also being whitelisted.
-    confirm_restore: Option<(doubleagent::store::QuarantineRow, bool)>,
+    /// Quarantine entry awaiting confirmation, and of what.
+    confirm: Option<(doubleagent::store::QuarantineRow, views::Pending)>,
     quarantine_note: Option<(bool, String)>,
     /// Theme preference currently applied (the Settings page previews before saving).
     applied_theme: GuiTheme,
@@ -260,7 +260,7 @@ impl DoubleAgentApp {
             cfg: launch.cfg,
             options_note: None,
             quarantine: Vec::new(),
-            confirm_restore: None,
+            confirm: None,
             quarantine_note: None,
             backdrop: false,
             ml_download: None,

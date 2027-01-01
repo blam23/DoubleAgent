@@ -93,6 +93,8 @@ doubleagent allow remove 3
 
 doubleagent quarantine               # list quarantined files
 doubleagent restore <id>             # restore a quarantined file
+doubleagent restore <id> --replace   # quarantine the file now at its path, then restore
+doubleagent quarantine delete <id>   # delete a quarantined file for good
 ```
 
 See [`docs/config-and-policy.md`](config-and-policy.md) for how pins, allow rules, and quarantine policies behave.

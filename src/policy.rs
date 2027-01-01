@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::config::{app_dir, Config};
 use crate::model::{Report, Severity};
 use crate::scanner::{sha256_file, sha256_whole_file};
-use crate::store::Store;
+use crate::store::{QuarantineRow, Store};
 
 pub fn quarantine_dir(cfg: &Config) -> PathBuf {
     cfg.policy.quarantine_dir.clone().unwrap_or_else(|| app_dir().join("quarantine"))
@@ -318,6 +318,11 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
     if let Some(archive) = &report.context.archive {
         bail!("inside archive {}; quarantine or delete the archive itself", archive.display());
     }
+    hold(path, expected_sha, cfg, store, Some(report), manual)
+}
+
+/// Move the file at `path` into quarantine and record it, with its verdict if there is one.
+fn hold(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, report: Option<&Report>, manual: bool) -> Result<(i64, PathBuf)> {
     // Re-hash right before moving: if the file changed since it was rated, don't act on stale data.
     let now_sha = sha256_file(path, &cfg.scan)?;
     if now_sha != expected_sha {
@@ -366,7 +371,7 @@ pub fn quarantine(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, 
     };
     let meta = serde_json::json!({"original_path": path, "sha256": sha, "quarantined_at": crate::store::now(), "manual": manual});
     let _ = crate::config::write_private(&dest.with_extension("json"), serde_json::to_string_pretty(&meta)?.as_bytes());
-    let id = store.add_quarantine(path, &dest, sha, manual, Some(report))?;
+    let id = store.add_quarantine(path, &dest, sha, manual, report)?;
     store.audit("quarantine", &format!("#{id} {} -> {}", path.display(), dest.display()))?;
     if changed {
         store.audit(
@@ -409,7 +414,8 @@ fn restore_link(stored: &Path, orig: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
+/// The entry `id`, if its copy is still held.
+fn held_entry(id: i64, store: &Store) -> Result<QuarantineRow> {
     let row = store
         .list_quarantine()?
         .into_iter()
@@ -418,18 +424,74 @@ pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
     if row.restored {
         bail!("entry #{id} was already restored");
     }
+    if row.deleted {
+        bail!("entry #{id} was deleted");
+    }
+    Ok(row)
+}
+
+/// A quarantined symlink was moved as a link: its target may not resolve from the quarantine
+/// folder, so there is no content to check. Anything else must still be what was quarantined.
+/// Returns whether the stored copy is a link.
+fn check_stored(row: &QuarantineRow) -> Result<bool> {
+    let stored = Path::new(&row.stored_path);
+    let is_link = std::fs::symlink_metadata(stored).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link && !matches_quarantined(stored, &row.sha256) {
+        bail!("the quarantined copy {} no longer matches what was quarantined", stored.display());
+    }
+    Ok(is_link)
+}
+
+/// Restore `id` where another file now is: that file is quarantined first, so neither is lost.
+/// Returns the path and the new entry's id, if there was a file to move aside.
+pub fn restore_replacing(id: i64, cfg: &Config, store: &Store) -> Result<(PathBuf, Option<i64>)> {
+    let row = held_entry(id, store)?;
+    // Before the current file is moved: a copy that can't be restored must leave it alone.
+    check_stored(&row)?;
+    let orig = PathBuf::from(&row.original_path);
+    let aside = match std::fs::symlink_metadata(&orig) {
+        Ok(m) if m.is_dir() => bail!("{} is a folder; move it aside first", orig.display()),
+        Ok(_) => {
+            let sha = sha256_file(&orig, &cfg.scan)?;
+            let report = store.report_for(&orig, &sha)?;
+            Some(hold(&orig, &sha, cfg, store, report.as_ref(), true)?.0)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("checking {}", orig.display())),
+    };
+    let path = restore(id, store).with_context(|| match aside {
+        Some(n) => format!("the file that was there is kept as quarantine entry #{n}"),
+        None => format!("restoring #{id}"),
+    })?;
+    Ok((path, aside))
+}
+
+/// Delete a quarantined copy for good. Only ever on the user's request: no policy does this.
+pub fn delete(id: i64, store: &Store) -> Result<PathBuf> {
+    let row = held_entry(id, store)?;
+    let stored = Path::new(&row.stored_path);
+    // Removes a link itself, never its target. A copy that is already gone just clears the entry.
+    match std::fs::remove_file(stored) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("deleting {}", stored.display()));
+        }
+        _ => {}
+    }
+    let _ = std::fs::remove_file(stored.with_extension("json"));
+    store.mark_deleted(id)?;
+    store.audit("delete", &format!("#{id} {}", row.original_path))?;
+    Ok(PathBuf::from(row.original_path))
+}
+
+pub fn restore(id: i64, store: &Store) -> Result<PathBuf> {
+    let row = held_entry(id, store)?;
     let orig = PathBuf::from(&row.original_path);
     let stored = Path::new(&row.stored_path);
     // `symlink_metadata`, so a dangling link at the original path counts as something there.
     if std::fs::symlink_metadata(&orig).is_ok() {
         bail!("{} already exists; move it aside first", orig.display());
     }
-    // A quarantined symlink was moved as a link: its target may not resolve from the
-    // quarantine folder, so there is no content to check, and it goes back as a link.
-    let is_link = std::fs::symlink_metadata(stored).is_ok_and(|m| m.file_type().is_symlink());
-    if !is_link && !matches_quarantined(stored, &row.sha256) {
-        bail!("the quarantined copy {} no longer matches what was quarantined", stored.display());
-    }
+    let is_link = check_stored(&row)?;
     if let Some(p) = orig.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -712,6 +774,52 @@ mod tests {
         std::fs::write(&dest, "as scanned\n").unwrap();
         assert_eq!(restore(id, &f.store).unwrap(), f.file);
         assert_eq!(std::fs::read_to_string(&f.file).unwrap(), "as scanned\n");
+    }
+
+    /// A file replaced and quarantined again leaves two entries for one path: each can still be
+    /// restored over the other, or deleted.
+    #[test]
+    fn two_entries_for_one_path_can_both_be_resolved() {
+        let f = fixture();
+        let first = std::fs::read(&f.file).unwrap();
+        let r = report(&f, Severity::Critical);
+        let (a, _) = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+        std::fs::write(&f.file, "a newer download").unwrap();
+        let r = report(&f, Severity::Critical);
+        let (b, b_stored) = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+        restore(a, &f.store).unwrap();
+        assert!(restore(b, &f.store).unwrap_err().to_string().contains("already exists"));
+
+        // A copy that was tampered with is refused before the current file is moved.
+        let second = std::fs::read(&b_stored).unwrap();
+        std::fs::write(&b_stored, "something else").unwrap();
+        assert!(restore_replacing(b, &f.cfg, &f.store).is_err());
+        assert_eq!(std::fs::read(&f.file).unwrap(), first);
+        assert_eq!(f.store.list_quarantine().unwrap().len(), 2);
+        std::fs::write(&b_stored, &second).unwrap();
+
+        let (_, aside) = restore_replacing(b, &f.cfg, &f.store).unwrap();
+        assert_eq!(std::fs::read(&f.file).unwrap(), second);
+        let c = aside.expect("the file that was there is kept");
+        let c_stored = PathBuf::from(&f.store.list_quarantine().unwrap().last().unwrap().stored_path);
+        assert_eq!(std::fs::read(&c_stored).unwrap(), first);
+
+        delete(c, &f.store).unwrap();
+        assert!(!c_stored.exists() && !c_stored.with_extension("json").exists());
+        assert_eq!(std::fs::read(&f.file).unwrap(), second, "delete leaves the original path alone");
+        assert!(restore(c, &f.store).unwrap_err().to_string().contains("was deleted"));
+        assert!(delete(c, &f.store).is_err());
+        assert!(delete(a, &f.store).is_err(), "a restored entry holds nothing to delete");
+    }
+
+    #[test]
+    fn an_entry_whose_copy_is_gone_can_be_deleted() {
+        let f = fixture();
+        let r = report(&f, Severity::Critical);
+        let (id, stored) = quarantine(&f.file, &r.sha256, &f.cfg, &f.store, &r, true).unwrap();
+        std::fs::remove_file(stored).unwrap();
+        delete(id, &f.store).unwrap();
+        assert!(f.store.list_quarantine().unwrap()[0].deleted);
     }
 
     #[test]

@@ -65,7 +65,8 @@ critical = 85
 
 - **Notifications and hooks** fire once per new or changed content revision.
 - **Quarantine** re-verifies the file's hash immediately before moving it, saves a JSON record of its original path and verdict, and never deletes files.
-- **Restore** with `doubleagent quarantine` (list) and `doubleagent restore <id>` (never overwrites a file that has since appeared at the original path).
+- **Restore** with `doubleagent quarantine` (list) and `doubleagent restore <id>` (never overwrites a file that has since appeared at the original path; with `--replace` that file is quarantined first).
+- **Delete** a quarantined file for good with `doubleagent quarantine delete <id>`. Only you can do this: no policy deletes anything.
 - **Scanner updates:** If a file did not change on disk but rates higher after a DoubleAgent or ML model update, quarantine is held (`needs_review = true`) until you decide.
 
 ## Allow rules & hash pins

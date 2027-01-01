@@ -491,11 +491,12 @@ pub enum Icon {
     Ringer,
     Lock,
     Unlock,
+    Delete,
 }
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Icon; 22] = [
+    const ALL: [Icon; 23] = [
         Icon::Shield,
         Icon::Package,
         Icon::Settings,
@@ -518,6 +519,7 @@ impl Icon {
         Icon::Ringer,
         Icon::Lock,
         Icon::Unlock,
+        Icon::Delete,
     ];
 
     pub fn glyph(self, fluent: bool) -> &'static str {
@@ -544,6 +546,7 @@ impl Icon {
             Icon::Ringer => ("\u{EA8F}", "🔔"),
             Icon::Lock => ("\u{E72E}", "🔒"),
             Icon::Unlock => ("\u{E785}", "🔓"),
+            Icon::Delete => ("\u{E74D}", "🗑"),
         };
         if fluent {
             segoe

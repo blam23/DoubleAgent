@@ -2,6 +2,14 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## Unreleased
+
+### Added
+- **Quarantined files can be deleted**, with `doubleagent quarantine delete <id>` or **Delete permanently** in the desktop app. Nothing deletes them on its own.
+
+### Fixed
+- **A quarantine entry is no longer stuck when another file is at its path**, for example after a file was downloaded again, quarantined again and one of the two copies restored. `doubleagent restore <id> --replace`, or restoring in the desktop app, moves the current file into quarantine and puts the chosen one back.
+
 ## v1.7.0
 
 ### Changed
