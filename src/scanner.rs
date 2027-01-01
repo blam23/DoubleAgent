@@ -177,7 +177,18 @@ impl Matcher {
         if self.is_excluded(path) || dependency_noise(path, &name) {
             return false;
         }
-        self.names.contains(&name) || self.patterns.is_match(slash_path(path))
+        self.names.contains(&name) || self.patterns.is_match(slash_path(path)) || self.matches_as_git_file(path)
+    }
+
+    /// Would `path` match if the git folder it lies in (a bare repository) were called `.git`?
+    /// Patterns without `.git/config` or `.git/hooks/*` leave these out as well.
+    fn matches_as_git_file(&self, path: &Path) -> bool {
+        let usual = match git_file_kind(path) {
+            Some(GitFile::Config) => Path::new("/.git/config").to_path_buf(),
+            Some(GitFile::Hook) => Path::new("/.git/hooks").join(path.file_name().unwrap_or_default()),
+            None => return false,
+        };
+        self.patterns.is_match(slash_path(&usual))
     }
 
     /// Matched by a filename or pattern, exclusions aside.
@@ -219,25 +230,70 @@ impl Matcher {
     }
 }
 
-/// The `.git` folder holding `path`, when that is a hook (git runs only names without an
-/// extension) or the config.
-fn git_file(path: &Path) -> Option<&Path> {
-    let dir = path.parent()?;
-    let is = |p: &Path, n: &str| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n));
-    if is(dir, ".git") && is(path, "config") {
-        return Some(dir);
-    }
-    let hook = is(dir, "hooks") && path.extension().is_none();
-    dir.parent().filter(|g| hook && is(g, ".git"))
+fn named(p: &Path, name: &str) -> bool {
+    p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(name))
 }
 
-/// Hooks and config in a `.git` folder the walk skips.
+/// The `.git` folder holding `path`, when that is a hook (git runs only names without an
+/// extension) or a config, also a worktree's own.
+fn git_file(path: &Path) -> Option<&Path> {
+    let dir = path.parent()?;
+    if named(path, "config") || named(path, "config.worktree") {
+        let worktree = || dir.parent().filter(|w| named(w, "worktrees")).and_then(Path::parent);
+        return if named(dir, ".git") {
+            Some(dir)
+        } else {
+            worktree().filter(|g| named(path, "config.worktree") && named(g, ".git"))
+        };
+    }
+    let hook = named(dir, "hooks") && path.extension().is_none();
+    dir.parent().filter(|g| hook && named(g, ".git"))
+}
+
+/// What git reads from its own folder and runs programs for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GitFile {
+    Config,
+    Hook,
+}
+
+/// Is `path` a config or hook of a git folder: `.git`, or one recognized by its layout?
+/// The disk is only looked at for a file with such a name.
+pub fn git_file_kind(path: &Path) -> Option<GitFile> {
+    let dir = path.parent()?;
+    let (kind, git) = if named(path, "config") || named(path, "config.worktree") {
+        (GitFile::Config, dir)
+    } else if named(dir, "hooks") && path.extension().is_none() {
+        (GitFile::Hook, dir.parent()?)
+    } else {
+        return None;
+    };
+    (git_file(path).is_some() || git_layout(git)).then_some(kind)
+}
+
+/// Does `dir` look like a git folder under another name? Git uses a bare repository as soon as
+/// it runs inside one. Refs may all be packed, but `refs` itself has to exist. `HEAD` isn't asked
+/// for: a folder others name in `commondir` works without one.
+fn git_layout(dir: &Path) -> bool {
+    let has = |n: &str| present(&dir.join(n));
+    !links_to_network(dir) && ((has("objects") && has("refs")) || (has("HEAD") && has("commondir")))
+}
+
+/// Hooks and configs in the git folder `git`: a `.git` the walk skips, or a bare repository.
 pub(crate) fn git_files(git: &Path) -> Vec<PathBuf> {
-    let hooks = std::fs::read_dir(git.join("hooks")).into_iter().flatten().filter_map(|e| e.ok());
-    hooks
+    // A repository can commit `hooks` as a link to a share.
+    let list = |dir: PathBuf| {
+        let dir = Some(dir).filter(|d| !links_to_network(d));
+        dir.and_then(|d| std::fs::read_dir(d).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+    };
+    list(git.join("hooks"))
         .map(|e| e.path())
-        .chain([git.join("config")])
-        .filter(|p| git_file(p).is_some() && present(p))
+        .chain(list(git.join("worktrees")).map(|e| e.path().join("config.worktree")))
+        .chain([git.join("config"), git.join("config.worktree")])
+        .filter(|p| git_file_kind(p).is_some() && here(p))
         .collect()
 }
 
@@ -852,6 +908,61 @@ pub fn sha256_bytes(bytes: &[u8], cfg: &ScanConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_repository_is_known_by_its_layout() {
+        let tmp = tempfile::Builder::new().prefix("doubleagent-test-").tempdir().unwrap();
+        let file = |rel: &str| {
+            let p = tmp.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+            p
+        };
+        for f in [
+            "bare/HEAD",
+            "bare/objects/x",
+            "bare/refs/x",
+            "bare/packed-refs",
+            "wt/HEAD",
+            "wt/commondir",
+            "app/HEAD",
+            "app/objects/x",
+        ] {
+            file(f);
+        }
+        let want = [
+            ("bare/config", Some(GitFile::Config)),
+            ("bare/config.worktree", Some(GitFile::Config)),
+            ("bare/hooks/post-index-change", Some(GitFile::Hook)),
+            ("bare/hooks/pre-commit.sample", None),
+            ("bare/sub/config", None),
+            ("wt/config.worktree", Some(GitFile::Config)),
+            ("app/config", None),
+            ("app/hooks/run", None),
+            ("x/.git/config", Some(GitFile::Config)),
+            ("x/.git/worktrees/w/config.worktree", Some(GitFile::Config)),
+        ];
+        let m = Matcher::new(&ScanConfig::default()).unwrap();
+        let none = ScanConfig {
+            patterns: vec![],
+            ..Default::default()
+        };
+        let none = Matcher::new(&none).unwrap();
+        for (f, kind) in want {
+            let p = file(f);
+            assert_eq!(git_file_kind(&p), kind, "{f}");
+            assert_eq!(m.is_candidate(&p), kind.is_some(), "{f}");
+            assert!(!none.is_candidate(&p), "{f}");
+        }
+        let (found, _) = walk(&[tmp.path().to_path_buf()], &ScanConfig::default(), &m);
+        let mut found: Vec<String> = found.iter().map(|p| slash_path(p.strip_prefix(tmp.path()).unwrap())).collect();
+        found.sort();
+        let mut expected: Vec<&str> = want.iter().filter(|w| w.1.is_some()).map(|w| w.0).collect();
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+        assert_eq!(git_files(&tmp.path().join("bare")).len(), 3);
+        assert!(git_files(&tmp.path().join("app")).is_empty());
+    }
 
     #[test]
     fn a_projects_own_extensions_folder_is_not_noise() {

@@ -376,6 +376,12 @@ impl Store {
         Ok(())
     }
 
+    /// Has an inventory been approved for `source`?
+    pub fn tools_approved(&self, source: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM mcp_snapshots WHERE source=?1 AND approved IS NOT NULL)";
+        Ok(self.conn.query_row(sql, [source], |r| r.get(0))?)
+    }
+
     /// Empty inventories are real observations. Approval persists until explicitly replaced.
     pub fn observe_tools(&self, source: &str, current: &ToolHashes, approve: bool) -> Result<Option<ToolHashes>> {
         let tx = self.conn.unchecked_transaction()?;
@@ -397,7 +403,7 @@ impl Store {
         Ok(before)
     }
 
-    /// Remember the MCP servers and hooks (or MCP tools) defined under `source`, as hashes.
+    /// Remember the MCP servers and hooks defined under `source`, as hashes.
     pub fn set_entries(&self, source: &str, entries: &[(String, String)]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM config_entries WHERE path=?1", params![source])?;
@@ -789,6 +795,7 @@ mod tests {
         let one = ToolHashes::from([("a".to_string(), "1".to_string())]);
         assert_eq!(store.observe_tools("a", &empty, true).unwrap(), None);
         assert_eq!(store.observe_tools("b", &one, false).unwrap(), None);
+        assert!(store.tools_approved("a").unwrap() && !store.tools_approved("b").unwrap() && !store.tools_approved("c").unwrap());
         for _ in 0..2 {
             assert_eq!(store.observe_tools("a", &one, false).unwrap(), Some(empty.clone()));
         }

@@ -316,7 +316,7 @@ pub fn has_hard_finding(findings: &[Finding]) -> bool {
 /// documentation sets off (EX003, EX011, SB001, SH003, PI001, PI002, CF001, ...) stay out.
 const NOT_DAMPENED: &[&str] = &[
     "SH001", "SH002", "SH004", "SH006", "SH013", "SH015", "SH016", "SH017", "EX004", "EX010", "EX012", "EX014", "EX015", "EX016", "EX017",
-    "SC001", "SC002", "CI001", "SK001", "CF005", "CF006", "FM001", "FM002", "PI014", "PI029",
+    "SC001", "SC002", "CI001", "CI002", "SK001", "CF005", "CF006", "FM001", "FM002", "PI014", "PI029",
 ];
 /// Weaker hits (a well-known installer's `curl | sh`, an ordinary binary in a skill) don't
 /// block dampening; SH001 halved by a documentation fence (30) still does.
@@ -802,6 +802,7 @@ mod tests {
         }
         for (id, weight) in [
             ("SH001", 60),
+            ("CI002", 35),
             ("NORM:SH006", 70),
             ("SH001", 30),
             ("REV:PI001", 55),

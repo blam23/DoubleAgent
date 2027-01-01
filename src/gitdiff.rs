@@ -275,6 +275,17 @@ pub fn select(root: &Path, changes: &[Change], matcher: &Matcher, scan: &ScanCon
             add(p.clone(), &mut out);
             continue;
         }
+        // Adding `objects` or `refs` makes git use a config or hook committed earlier.
+        let git = match scanner::git_file_kind(&p) {
+            Some(scanner::GitFile::Config) => p.parent(),
+            Some(scanner::GitFile::Hook) => p.parent().and_then(Path::parent),
+            None => None,
+        };
+        let parts = git.map(|g| ["objects", "refs", "HEAD", "commondir"].map(|n| path_key(&g.join(n))));
+        if parts.is_some_and(|parts| touched.iter().any(|t| parts.iter().any(|part| t.starts_with(part)))) {
+            add(p.clone(), &mut out);
+            continue;
+        }
         let Ok(ReadOutcome::Read(fd)) = scanner::read_candidate(&p, scan) else {
             continue;
         };
@@ -488,6 +499,19 @@ mod tests {
         let matcher = Matcher::new(&scan).unwrap();
         let got = select(root, &parse_name_status(changes), &matcher, &scan);
         (tmp, got)
+    }
+
+    #[test]
+    fn diff_selects_a_config_git_starts_to_use() {
+        let files = [
+            ("data/config", "[core]\n"),
+            ("data/objects/x", ""),
+            ("data/refs/x", ""),
+            ("config", ""),
+        ];
+        let (tmp, got) = select_after(b"A\0data/refs/x\0", &files);
+        assert_eq!(got, [join_rel(tmp.path(), "data/config")]);
+        assert!(select_after(b"A\0other.txt\0", &files).1.is_empty());
     }
 
     #[cfg(any(windows, target_os = "macos"))]

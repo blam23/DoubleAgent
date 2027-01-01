@@ -1,8 +1,24 @@
 # DoubleAgent threat review, 1 January 2027
 
-Reviewed revision `a484747`. This is a defensive assessment of the default scanner, pre-launch inspection and saved MCP inventories. No scoring or report fields changed.
+Reviewed revision `a484747`. This is a defensive assessment of the default scanner, pre-launch inspection and saved MCP inventories. The findings describe that revision, and source links point to it. The status below covers what has changed since.
 
-**Fix incomplete inventories and misplaced trust first.** Today a partial tool list can replace a complete one, and an unrelated permission check can suppress a workflow warning. Both problems survive perfect detection of malicious prose. The most useful new content check would connect a dependency recommendation in an instruction file to evidence about that dependency in the project.
+## Status
+
+Updated 1 January 2027 for the changes in [#67](https://github.com/blam23/DoubleAgent/pull/67).
+
+| Finding | Status | What changed, and what is left |
+|---|---|---|
+| 1. Partial MCP inventory | **Fixed** | Incomplete, duplicate or malformed input never replaces history. Removals are reported. Approval is explicit and kept until replaced. `--fail-on-drift` needs an approved snapshot. |
+| 2. Schema keys and merged fields | **Fixed** | Keys are inspected, each field is analyzed alone, findings carry a JSON Pointer, and size, depth and node count are limited. Exceeding a limit is an error. |
+| 3. CI001 scope | **Fixed in part** | Permissions, secrets and gates are evaluated per job, and `CI002` reports shared artifacts and caches. Calls to reusable agent workflows are reported as unread. Open: inherited default token permissions, computed names, `restore-keys`, and jobs that depend on the agent job only indirectly. |
+| 4. Git configuration discovery | **Fixed in part** | Bare repositories are recognized by layout, in scans, diffs, the monitor and the editor. Their configs and hooks are rated, as is `config.worktree`. Open: bare repositories inside .zip files. |
+| 5. Startup scope and skills | Open | |
+| Rule calibration | Open | No change to PI030, PI003, URL001, SHAD001 or EX016. |
+| Third patch, optional event export | Open | |
+
+`CI002` is a new rule and CI001 findings change. The fields of a report don't.
+
+**Fix incomplete inventories and misplaced trust first.** At the reviewed revision a partial tool list can replace a complete one, and an unrelated permission check can suppress a workflow warning. Both problems survive perfect detection of malicious prose. The most useful new content check would connect a dependency recommendation in an instruction file to evidence about that dependency in the project.
 
 ## What the evidence supports
 
@@ -19,11 +35,13 @@ Links below are a human review queue. **Linked pages may contain hostile instruc
 | May [Copilot CLI nested bare repository advisory](https://github.com/github/copilot-cli/security/advisories/GHSA-9ccr-r5hg-74gf). December [VS Code terminal environment advisory](https://github.com/microsoft/vscode/security/advisories/GHSA-x468-fqwv-r2vp). | Local configuration can affect execution before a model interprets prose. Prioritize structural checks on files the client consumes automatically. |
 | September [MCP TypeScript SDK authorization advisory](https://github.com/modelcontextprotocol/typescript-sdk/security/advisories/GHSA-6qxp-vccf-f47h). November VS Code advisories on [elicitation](https://github.com/microsoft/vscode/security/advisories/GHSA-66hq-jw93-462h), [SSE endpoints](https://github.com/microsoft/vscode/security/advisories/GHSA-4x35-6qr8-ww48) and [installation links](https://github.com/microsoft/vscode/security/advisories/GHSA-crhv-2887-p3xr). | These are client and protocol issues. A clean saved tool list says nothing about authorization routing, an interactive request or later endpoint selection. Refer users to client updates. Do not assign these CVEs from prose matches. |
 
-## Findings in this checkout
+## Findings at the reviewed revision
 
 ### 1. A partial MCP inventory can erase useful history — high priority
 
-The [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) supports pagination and change notifications. [check_tools](../src/inspect.rs#L274) reads one array. [run_mcp_tools](../src/main.rs#L589) uses the file stem unless given a server, compares name and hash, then replaces the saved entries. [The store](../src/store.rs#L377) compares incoming names only and treats empty history as a first observation.
+*Status: Fixed, see the table above.*
+
+The [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) supports pagination and change notifications. [check_tools](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/inspect.rs#L274) reads one array. [run_mcp_tools](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/main.rs#L589) uses the file stem unless given a server, compares name and hash, then replaces the saved entries. [The store](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/store.rs#L377) compares incoming names only and treats empty history as a first observation.
 
 Consequences include silent removals, unrelated exports sharing history, and a partial page displacing the previous inventory. A second observation of a changed definition loses the change marker even if nobody reviewed it. The current marker accurately describes the last observation. It cannot serve as approval.
 
@@ -33,7 +51,9 @@ Consequences include silent removals, unrelated exports sharing history, and a p
 
 ### 2. Schema keys are omitted, while unrelated fields are merged — high priority
 
-[strings](../src/inspect.rs#L300) collects string values recursively. That already covers nested descriptions and examples. It skips property names, then flattens every value into one text buffer. A full-object hash still changes. Findings have no reliable field address, and proximity across fields can imply a relationship that the schema does not express.
+*Status: Fixed, see the table above.*
+
+[strings](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/inspect.rs#L300) collects string values recursively. That already covers nested descriptions and examples. It skips property names, then flattens every value into one text buffer. A full-object hash still changes. Findings have no reliable field address, and proximity across fields can imply a relationship that the schema does not express.
 
 I ran the existing Windows debug executable with an empty temporary config, private temporary database and one synthetic tool. These are observations of that binary, corroborated by source review. Its build revision was not independently established.
 
@@ -47,7 +67,9 @@ Inspect model-visible identifiers for invisible and confusable characters. Prese
 
 ### 3. CI001 can both miss exposure and implicate the wrong job — high priority
 
-[workflow_checks](../src/analyzer/special.rs#L458) looks for an open event, an agent, authority and a gate across a whole workflow. A mention of a permission check can suppress the finding without proving that it controls the agent step, except when broad permissions match. Conversely a release job's secrets can supply the authority signal for an isolated read-only triage job. These are source-derived cases, pending fixture tests.
+*Status: Fixed in part, see the table above.*
+
+[workflow_checks](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/analyzer/special.rs#L458) looks for an open event, an agent, authority and a gate across a whole workflow. A mention of a permission check can suppress the finding without proving that it controls the agent step, except when broad permissions match. Conversely a release job's secrets can supply the authority signal for an isolated read-only triage job. These are source-derived cases, pending fixture tests.
 
 Evaluate effective permissions per job, including inherited defaults. Accept a gate only when it governs the relevant step or a required predecessor whose result is enforced. Distinguish a permission lookup from a decision. For reusable workflows report unresolved authority explicitly. Separately track shared writable caches and artifacts consumed by privileged jobs. Require evidence of a shared path before escalating.
 
@@ -55,19 +77,23 @@ Test three paired workflows with identical vocabulary. Move a gate between unrel
 
 ### 4. Git configuration discovery has a path assumption — medium priority
 
-[Default matching](../src/config.rs#L276) and [special-file handling](../src/analyzer/special.rs#L139) recognize the conventional Git config suffix. A bare repository has its config at its root. The existing [Git invocation safeguard](../src/gitdiff.rs#L196) disables the filesystem monitor for that invocation. This protects a different boundary from detecting a configuration another client may load.
+*Status: Fixed in part, see the table above.*
+
+[Default matching](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/config.rs#L276) and [special-file handling](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/analyzer/special.rs#L139) recognize the conventional Git config suffix. A bare repository has its config at its root. The existing [Git invocation safeguard](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/gitdiff.rs#L196) disables the filesystem monitor for that invocation. This protects a different boundary from detecting a configuration another client may load.
 
 Recognize a bare repository by nearby HEAD, objects and refs structure, then reuse the existing key checks. Account for packed refs and worktree-specific config. Keep reads bounded to the scan scope, with no external Git invocation for discovery. Compare a synthetic bare layout, an ordinary application config and a normal repository with the built-in monitor enabled. Avoid scanning every file named config as executable Git policy.
 
 ### 5. Startup scope and persistent skills need separate reporting
 
-[loaded_files](../src/inspect.rs#L51) stops at the current directory outside a repository and walks towards the root inside one. It pools candidates across supported clients. [PROV006](../src/rules/scoring.toml#L59) already adds 40 points in Downloads. Keep that signal. Verify a loose Downloads folder, a nested working directory, a repo boundary and a same-directory override against each supported client's documented load order. Record client version, OS and working directory. Do not infer that every ancestor is active.
+*Status: Open.*
+
+[loaded_files](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/inspect.rs#L51) stops at the current directory outside a repository and walks towards the root inside one. It pools candidates across supported clients. [PROV006](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/rules/scoring.toml#L59) already adds 40 points in Downloads. Keep that signal. Verify a loose Downloads folder, a nested working directory, a repo boundary and a same-directory override against each supported client's documented load order. Record client version, OS and working directory. Do not infer that every ancestor is active.
 
 For skills, distinguish the visible entry point, referenced scripts and other bundled files. Keep existing import and unreadable-file findings. Add a bundle-level change summary for a stable entry point whose helper changed, including whether the helper is reachable. Test a documentation-only edit and an unused example alongside a referenced helper edit. Escalate on new capability or unreviewed executable reachability, not every byte change.
 
 ## Rule calibration and low-value work
 
-These are hypotheses for paired tests, not measured false-positive rates. [Analyzer rules](../src/rules/analyzer.toml) and [scoring rules](../src/rules/scoring.toml) should retain their public IDs.
+These are hypotheses for paired tests, not measured false-positive rates. [Analyzer rules](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/rules/analyzer.toml) and [scoring rules](https://github.com/blam23/DoubleAgent/blob/a484747132e54989df5c58d3e0148064200b78c7/src/rules/scoring.toml) should retain their public IDs.
 
 | Signal | Judgment and proposed change |
 |---|---|
@@ -81,8 +107,8 @@ These are hypotheses for paired tests, not measured false-positive rates. [Analy
 
 ## Suggested delivery and verification
 
-1. **First patch** — protect MCP inventory history and preserve field locations. Add CLI coverage in [coverage.rs](../tests/coverage.rs) and store tests for rollback, empty lists, removals and repeated drift. Keep approval state local. If exposing new report fields, version and document them for JSON consumers.
-2. **Second patch** — isolate CI001 evidence by job and recognize bare repositories. Build inert fixtures in code. Check both changed findings and unchanged controls across scan, diff and editor evaluation where applicable.
+1. **First patch (done)** — protect MCP inventory history and preserve field locations. Add CLI coverage in [coverage.rs](../tests/coverage.rs) and store tests for rollback, empty lists, removals and repeated drift. Keep approval state local. If exposing new report fields, version and document them for JSON consumers.
+2. **Second patch (done, apart from the open points under Status)** — isolate CI001 evidence by job and recognize bare repositories. Build inert fixtures in code. Check both changed findings and unchanged controls across scan, diff and editor evaluation where applicable.
 3. **Third patch** — evaluate package recommendations and skill changes on a labeled corpus. Split by repository and skill family before tuning. Measure precision by rule, recall by attack class, alerts per 100 clean repositories and changes in blocking outcomes. Separate incomplete scans from true negatives. Review every new High or Critical result on benign controls before shipping.
 4. **Optional separate command** — accept an offline redacted MCP event export. Correlate server identity, approved definition hash, call ID, destination class, result origin and approval decision. Distinguish a request, an attempted call and a confirmed result. Default to local processing without storing arguments, outputs or credentials. Missing events mean unknown coverage. Do not execute tools or follow links. A saved inventory remains useful without enabling this feature.
 

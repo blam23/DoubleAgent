@@ -131,7 +131,10 @@ fn folder_files(d: &Path, scan: &ScanConfig, matcher: &Matcher) -> Vec<PathBuf> 
     let mut out = direct_files(d, matcher);
     let dirs = agent_dirs(d);
     out.extend(scanner::walk(&dirs, scan, matcher).0);
-    out.extend(scanner::git_files(&d.join(".git")).into_iter().filter(|p| matcher.is_candidate(p)));
+    // `d` itself can be a bare repository.
+    for git in [d.join(".git"), d.to_path_buf()] {
+        out.extend(scanner::git_files(&git).into_iter().filter(|p| matcher.is_candidate(p)));
+    }
     out.sort();
     out.dedup();
     out
@@ -288,7 +291,9 @@ pub fn inventory(an: &Analyzer, raw: &str, thresholds: &crate::config::Threshold
     }
     let root: Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).context("not valid JSON")?;
     let result = root.get("result").unwrap_or(&root);
-    if root.get("error").is_some() || (root.get("result").is_some() && root.get("tools").is_some()) {
+    // Many serializers write an optional field that isn't set as null.
+    let set = |v: &Value, k: &str| v.get(k).is_some_and(|x| !x.is_null());
+    if set(&root, "error") || (root.get("result").is_some() && root.get("tools").is_some()) {
         bail!("ambiguous or failed tools/list response")
     }
     let list = if root.is_array() {
@@ -309,10 +314,10 @@ pub fn inventory(an: &Analyzer, raw: &str, thresholds: &crate::config::Threshold
         if !names.insert(name) {
             bail!("duplicate tool name")
         }
-        if ["inputSchema", "outputSchema"]
-            .iter()
-            .any(|k| t.get(k).is_some_and(|v| !v.is_object()))
-            || ["description", "title"].iter().any(|k| t.get(k).is_some_and(|v| !v.is_string()))
+        // The input schema is required, so null is wrong there.
+        if t.get("inputSchema").is_some_and(|v| !v.is_object())
+            || (set(t, "outputSchema") && !t["outputSchema"].is_object())
+            || ["description", "title"].iter().any(|k| set(t, k) && !t[*k].is_string())
         {
             bail!("invalid tool schema, description or title")
         }
@@ -328,7 +333,7 @@ pub fn inventory(an: &Analyzer, raw: &str, thresholds: &crate::config::Threshold
     }
     Ok(Inventory {
         tools,
-        partial: result.get("nextCursor").is_some() || root.get("nextCursor").is_some(),
+        partial: set(result, "nextCursor") || set(&root, "nextCursor"),
         bare: root.is_array(),
     })
 }
@@ -390,6 +395,10 @@ mod tests {
             "other/CLAUDE.md",
             ".git/config",
             ".git/hooks/pre-commit",
+            "sub/objects/x",
+            "sub/refs/x",
+            "sub/config",
+            "other/config",
         ] {
             std::fs::create_dir_all(repo.join(f).parent().unwrap()).unwrap();
             std::fs::write(repo.join(f), "x\n").unwrap();
@@ -411,7 +420,8 @@ mod tests {
                 ".git/config",
                 ".git/hooks/pre-commit",
                 "AGENTS.md",
-                "sub/CLAUDE.md"
+                "sub/CLAUDE.md",
+                "sub/config"
             ]
         );
         assert_eq!(rel(&user, &home), [".claude/CLAUDE.md"]);
@@ -432,6 +442,30 @@ mod tests {
         assert_eq!(check_tools(&an, &plain.to_string(), &t).unwrap()[0].severity, Severity::Info);
         let deep = format!(r#"[{{"name":"a","value":{}1{}}}]"#, "[".repeat(50), "]".repeat(50));
         assert!(inventory(&an, &deep, &t).is_err());
+    }
+
+    #[test]
+    fn null_means_an_optional_field_is_not_set() {
+        let t = Thresholds::default();
+        let an = Analyzer::new(&AnalyzerConfig::default(), &t);
+        let check = |tool: Value, cursor: Value| {
+            let raw = serde_json::json!({"error": null, "result": {"tools": [tool], "nextCursor": cursor}});
+            inventory(&an, &raw.to_string(), &t).map(|i| i.partial)
+        };
+        let tool = serde_json::json!({"name": "a", "title": null, "description": null, "outputSchema": null, "inputSchema": {}});
+        assert!(!check(tool.clone(), Value::Null).unwrap());
+        assert!(check(tool, "".into()).unwrap());
+        for (k, v) in [
+            ("title", 1.into()),
+            ("description", false.into()),
+            ("outputSchema", "x".into()),
+            ("inputSchema", Value::Null),
+        ] {
+            let mut tool = serde_json::json!({"name": "a"});
+            tool[k] = v;
+            assert!(check(tool, Value::Null).is_err(), "{k}");
+        }
+        assert!(inventory(&an, r#"{"error": {"code": 1}, "result": {"tools": []}}"#, &t).is_err());
     }
 
     #[test]

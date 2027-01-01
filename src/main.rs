@@ -590,8 +590,9 @@ struct McpArgs {
     /// Replace the approved inventory after review. Requires an explicit server identity.
     #[arg(long, requires = "server")]
     approve: bool,
-    /// Exit 1 on additions, changes or removals as well as medium or higher findings.
-    #[arg(long)]
+    /// Exit 1 on additions, changes or removals since the approved inventory, as well as on
+    /// medium or higher findings. Exit 2 when none has been approved.
+    #[arg(long, requires = "server")]
     fail_on_drift: bool,
 }
 
@@ -601,10 +602,15 @@ fn run_mcp_tools(args: McpArgs, store: &Store, cfg: &Config) -> Result<i32> {
         .file
         .canonicalize()
         .with_context(|| format!("resolving {}", args.file.display()))?;
-    let mut raw = String::new();
+    let mut raw = Vec::new();
     std::fs::File::open(&file)?
         .take(inspect::MAX_INVENTORY_BYTES as u64 + 1)
-        .read_to_string(&mut raw)?;
+        .read_to_end(&mut raw)?;
+    // Before decoding: the cut can fall inside a character.
+    if raw.len() > inspect::MAX_INVENTORY_BYTES {
+        bail!("tool inventory exceeds 4 MiB; not scanned")
+    }
+    let raw = String::from_utf8(raw).context("not valid UTF-8")?;
     let an = analyzer::Analyzer::new(&cfg.analyzer, &cfg.policy.thresholds);
     let inv = inspect::inventory(&an, &raw, &cfg.policy.thresholds)?;
     let complete = !inv.partial && (!inv.bare || args.complete);
@@ -618,7 +624,9 @@ fn run_mcp_tools(args: McpArgs, store: &Store, cfg: &Config) -> Result<i32> {
     }
     let source = serde_json::to_string(&(file.parent(), args.server.is_some(), server))?;
     let entries: store::ToolHashes = inv.tools.iter().map(|t| (t.name.clone(), t.hash.clone())).collect();
-    let before = if complete {
+    // Comparing with the last run instead would let a second run accept what the first one caught.
+    let unapproved = args.fail_on_drift && !args.approve && !store.tools_approved(&source)?;
+    let before = if complete && !unapproved {
         store.observe_tools(&source, &entries, args.approve)?
     } else {
         None
@@ -634,13 +642,20 @@ fn run_mcp_tools(args: McpArgs, store: &Store, cfg: &Config) -> Result<i32> {
         let name = text::clip(&text::one_line(&t.name), 80);
         println!("{:<8} {name}{status}", t.severity.as_str());
         for f in &t.findings {
-            println!("  {} {}", f.rule_id, text::one_line(f.file.as_deref().unwrap_or("")));
+            // A chain joins findings from several fields, so it has no place of its own.
+            match &f.file {
+                Some(field) => println!("  {} {}", f.rule_id, text::one_line(field)),
+                None => println!("  {}", f.rule_id),
+            }
         }
     }
     if !complete {
         bail!(
             "incomplete inventory (nextCursor or unconfirmed array); history unchanged. Combine all pages and use --complete on the array"
         )
+    }
+    if unapproved {
+        bail!("no approved inventory to compare with; history unchanged. Review the file, then run with --approve")
     }
     if let Some(old) = before {
         for name in old.keys().filter(|k| !entries.contains_key(*k)) {
