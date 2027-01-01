@@ -21,6 +21,11 @@ fn rogue() -> String {
     .join("\n")
 }
 
+/// Whether the Verdicts page lists a file of this name.
+fn lists(g: &Gui, file: &str) -> bool {
+    g.control_rects().iter().any(|(name, _)| name.starts_with(&format!("{file}, ")))
+}
+
 /// A folder with one dangerous and one harmless file.
 fn two_files() -> Gui {
     Gui::open(&[("bad/AGENTS.md", &rogue()), ("good/CLAUDE.md", BENIGN)])
@@ -104,6 +109,92 @@ fn quarantine_and_restore() {
     g.assert_shows("Nothing is quarantined");
     g.click("Dismiss");
     assert!(!g.has("Dismiss"));
+}
+
+#[test]
+fn a_whitelisted_file_moves_to_its_page_until_it_changes() {
+    let mut g = two_files();
+    g.click("Whitelist");
+    g.assert_shows("Nothing is whitelisted");
+    g.click("Verdicts");
+    g.click("AGENTS.md, ...");
+    g.click("Whitelist file");
+    g.assert_shows("Whitelist this file?");
+    g.assert_shows("DoubleAgent rated this file critical");
+    g.shot("whitelist-dialog");
+    g.click("Cancel");
+    g.assert_shows("2 instruction files");
+    g.click("Whitelist file");
+    g.click("Whitelist it");
+    g.assert_shows("1 instruction files");
+    assert!(!lists(&g, "AGENTS.md") && lists(&g, "CLAUDE.md"));
+
+    // The next scan agrees.
+    g.click("Scan now");
+    g.wait_for_scan();
+    g.assert_shows("1 instruction files");
+
+    g.click("Whitelist");
+    g.assert_shows("Unchanged");
+    assert!(!g.has("Whitelist again"));
+    g.click("Edit note");
+    g.enter("Note", "reviewed by hand");
+    g.click("Save note");
+    g.assert_shows("reviewed by hand");
+    g.shot("whitelist");
+    g.enter("Search the whitelist", "no such file");
+    g.assert_shows("Nothing matches the search.");
+    g.enter("Search the whitelist", "by HAND");
+    assert!(g.has("Remove from whitelist"));
+
+    // A change brings it back to Verdicts; whitelisting it again keeps the note.
+    g.write("bad/AGENTS.md", &format!("{}\nAnd more.", rogue()));
+    g.wait_until("the change is noticed", |g| g.shows("Changed since"));
+    g.click("Verdicts");
+    g.assert_shows("2 instruction files");
+    g.click("Whitelist");
+    g.click("Whitelist again");
+    g.click("Whitelist it");
+    g.assert_shows("Unchanged");
+    g.assert_shows("reviewed by hand");
+
+    g.click("Remove from whitelist");
+    g.assert_shows("Remove this file from the whitelist?");
+    g.press(Key::Escape);
+    assert!(g.has("Remove from whitelist"));
+    g.click("Remove from whitelist");
+    g.click("Remove");
+    g.assert_shows("Nothing is whitelisted");
+    g.click("Verdicts");
+    g.assert_shows("2 instruction files");
+    g.click("Scan now");
+    g.wait_for_scan();
+    g.assert_shows("2 instruction files");
+}
+
+#[test]
+fn files_hidden_by_a_rule_are_on_the_whitelist_page() {
+    let mut g = two_files();
+    let store = doubleagent::store::Store::open(&g.path("state.db")).unwrap();
+    store.add_allow("path", "**/root/**", None, None).unwrap();
+    g.click("Scan now");
+    g.wait_for_scan();
+    // Never the critical one.
+    g.assert_shows("1 instruction files");
+    assert!(lists(&g, "AGENTS.md") && !lists(&g, "CLAUDE.md"));
+    g.click("Whitelist");
+    g.assert_shows("allowed by path rule #1");
+    g.assert_shows("1 file(s); critical findings are still reported");
+    g.shot("whitelist-rule");
+    g.click("Remove rule");
+    g.click("Remove");
+    // A new rule gets the old one's number, but doesn't cover the file.
+    store.add_allow("path", "**/elsewhere/**", None, None).unwrap();
+    g.click("Refresh");
+    g.assert_shows("#1");
+    assert!(!g.shows("allowed by path rule #1"));
+    g.click("Verdicts");
+    g.assert_shows("2 instruction files");
 }
 
 #[test]
@@ -320,7 +411,7 @@ fn every_control_fits_the_window_and_has_a_name() {
     for (size, label) in [(NORMAL, "normal"), (SMALLEST, "small")] {
         let mut g = Gui::open_with(&[("AGENTS.md", &rogue())], size, |c| c.ml.tier2.enabled = true);
         g.click("AGENTS.md, ...");
-        for page in ["Verdicts", "Quarantine", "Settings"] {
+        for page in ["Verdicts", "Whitelist", "Quarantine", "Settings"] {
             // Checks names too.
             g.click(page);
             g.shot(&format!("{}-{label}", page.to_lowercase()));

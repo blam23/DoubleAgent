@@ -11,6 +11,7 @@ mod testing;
 mod tests;
 mod theme;
 mod views;
+mod whitelist;
 mod widgets;
 
 use anyhow::{Context as _, Result};
@@ -72,6 +73,7 @@ struct Monitor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Verdicts,
+    Whitelist,
     Quarantine,
     Options,
 }
@@ -166,6 +168,7 @@ struct DoubleAgentApp {
     cfg: Config,
     draft: options::Draft,
     options_note: Option<(bool, String)>,
+    whitelist: whitelist::Whitelist,
     quarantine: Vec<doubleagent::store::QuarantineRow>,
     /// Quarantine entry awaiting confirmation, and of what.
     confirm: Option<(doubleagent::store::QuarantineRow, views::Pending)>,
@@ -259,6 +262,7 @@ impl DoubleAgentApp {
             applied_theme: launch.cfg.gui.theme,
             cfg: launch.cfg,
             options_note: None,
+            whitelist: whitelist::Whitelist::default(),
             quarantine: Vec::new(),
             confirm: None,
             quarantine_note: None,
@@ -274,6 +278,7 @@ impl DoubleAgentApp {
             preview_ml: Arc::new(Mutex::new(None)),
         };
         app.refresh_quarantine();
+        app.refresh_whitelist();
         app
     }
 
@@ -307,6 +312,7 @@ impl DoubleAgentApp {
                         self.scan_progress = None;
                     }
                     self.reports = reports;
+                    self.refresh_whitelist();
                     self.status = format!("Monitoring · {label} · {} files", self.reports.len());
                     if let Some(error) = notify_errors.first() {
                         self.status = format!("Could not show notification: {error}");

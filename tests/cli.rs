@@ -713,6 +713,40 @@ fn report_shows_stored_results_and_history_without_rescanning() {
 // ---------- allow rules ----------
 
 #[test]
+fn allow_list_says_whether_a_pinned_file_changed() {
+    let env = Env::new("");
+    env.scan(&[]);
+    let file = env.rogue_file();
+    let pin = |args: &[&str]| {
+        let mut all = vec!["allow", "pin", file.to_str().unwrap()];
+        all.extend(args);
+        assert!(env.run(&all).status.success());
+    };
+    let list = || text(&env.run(&["allow", "list"]).stdout);
+    pin(&["--note", "first look"]);
+    assert!(list().contains("[unchanged]  (first look)"), "{}", list());
+
+    // Seen without a scan.
+    write(&file, &rogue("second"));
+    assert!(list().contains("[changed since]"), "{}", list());
+    pin(&[]);
+    assert!(
+        list().contains("[unchanged]  (first look)"),
+        "pinning again keeps the note: {}",
+        list()
+    );
+
+    assert!(env.run(&["allow", "note", "1", "second look"]).status.success());
+    assert!(list().contains("(second look)"), "{}", list());
+    assert!(env.run(&["allow", "note", "1"]).status.success());
+    assert!(!list().contains('('), "{}", list());
+    assert_eq!(env.run(&["allow", "note", "99", "x"]).status.code(), Some(2));
+
+    std::fs::remove_file(&file).unwrap();
+    assert!(list().contains("[missing]"), "{}", list());
+}
+
+#[test]
 fn path_rules_hide_results_but_never_critical_ones() {
     let env = Env::new("");
     let (_, before) = env.scan_json(&[]);
@@ -742,6 +776,9 @@ fn path_rules_hide_results_but_never_critical_ones() {
         hidden["disposition"].as_str().unwrap().starts_with("allowed by path rule #"),
         "{hidden}"
     );
+
+    let listed = text(&env.run(&["allow", "list", "--files"]).stdout);
+    assert!(listed.contains("[hides 1 file(s)]") && listed.contains("AGENTS.md"), "{listed}");
 
     // Removing the rule brings the file back; removing it twice is an error.
     let id = listed

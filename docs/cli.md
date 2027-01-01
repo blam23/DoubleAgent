@@ -88,7 +88,9 @@ doubleagent allow pin E:\code\app\AGENTS.md --note "reviewed 2026-12-13"
 doubleagent allow path "**/my-monorepo/**"
 doubleagent allow remote "github.com/acme/"
 doubleagent allow repo E:\code\app
-doubleagent allow list
+doubleagent allow list               # says whether each pinned file is unchanged, changed or missing
+doubleagent allow list --files       # also list the files each path or remote rule hides
+doubleagent allow note 3 "reviewed again"
 doubleagent allow remove 3
 
 doubleagent quarantine               # list quarantined files
