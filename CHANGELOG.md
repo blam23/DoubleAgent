@@ -4,6 +4,9 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ## Unreleased
 
+### Security
+- **YAML settings files are read by a parser written in safe Rust.** The previous one was C code translated to unsafe Rust that is no longer maintained (RUSTSEC-2024-0449).
+
 ### Added
 - **Quarantined files can be deleted**, with `doubleagent quarantine delete <id>` or **Delete permanently** in the desktop app. Nothing deletes them on its own.
 
