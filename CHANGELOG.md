@@ -2,6 +2,11 @@
 
 Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new ones are listed in bold.
 
+## Unreleased
+
+### Security
+- **YAML settings files are read by a parser written in safe Rust.** The previous one was C code translated to unsafe Rust that is no longer maintained (RUSTSEC-2024-0449).
+
 ## v1.7.0
 
 ### Changed

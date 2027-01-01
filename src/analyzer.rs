@@ -6,6 +6,7 @@ mod packages;
 mod pattern;
 mod special;
 mod userrules;
+mod yaml;
 
 use pattern::Pattern;
 use regex::Regex;
