@@ -337,17 +337,15 @@ pub struct RuleOverride {
 }
 
 impl RuleOverride {
-    fn expiry(&self) -> Option<Result<chrono::NaiveDate, chrono::ParseError>> {
-        self.expires
-            .as_deref()
-            .map(|d| chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d"))
+    fn expiry(&self) -> Option<Result<jiff::civil::Date, jiff::Error>> {
+        self.expires.as_deref().map(|d| jiff::civil::Date::strptime("%Y-%m-%d", d.trim()))
     }
 
     /// Past its `expires` date. An unparsable date counts as expired (and fails `validate`).
     pub fn expired(&self) -> bool {
         match self.expiry() {
             None => false,
-            Some(Ok(d)) => chrono::Local::now().date_naive() > d,
+            Some(Ok(d)) => jiff::ZonedDateTime::now().date() > d,
             Some(Err(_)) => true,
         }
     }
@@ -1480,5 +1478,25 @@ mod tests {
         assert_eq!(cfg.scan.filenames, ScanConfig::default().filenames);
         assert_eq!(cfg.provenance.dependency_dirs, ProvenanceConfig::default().dependency_dirs);
         assert_eq!(cfg.scan.patterns, ["**/custom/*.md"], "customised lists are kept");
+    }
+
+    #[test]
+    fn an_override_lasts_through_its_last_day() {
+        let over = |expires: Option<String>| {
+            RuleOverride {
+                path: "**".into(),
+                disabled_rules: Vec::new(),
+                expires,
+            }
+            .expired()
+        };
+        let today = jiff::ZonedDateTime::now().date();
+        assert!(!over(None));
+        assert!(!over(Some(today.tomorrow().unwrap().to_string())));
+        assert!(over(Some(today.yesterday().unwrap().to_string())));
+        assert!(!over(Some(" 9000-1-5 ".into())), "single digits and spaces around it are fine");
+        assert!(over(Some("9000-02-30".into())), "no such day");
+        assert!(over(Some("9000-01-05T00:00:00Z".into())), "a date, not a time");
+        assert!(over(Some(String::new())));
     }
 }

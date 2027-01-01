@@ -4,10 +4,17 @@ Rule IDs are public (they appear in reports, SARIF and `disabled_rules`); new on
 
 ## Unreleased
 
+### Security
+- **YAML settings files are read by a parser written in safe Rust.** The previous one was C code translated to unsafe Rust that is no longer maintained (RUSTSEC-2024-0449).
+- **`jiff` replaces `chrono`**, which is no longer maintained (RUSTSEC-2026-0543). Stored times and dates in the config keep their format.
+
 ### Added
 - **Quarantined files can be deleted**, with `doubleagent quarantine delete <id>` or **Delete permanently** in the desktop app. Nothing deletes them on its own.
+- **A Whitelist page in the desktop app**, between Verdicts and Quarantine. It lists the files you trust and the rules that hide others, shows which files changed since, and lets you edit notes and remove entries. Any verdict can be whitelisted, and whitelisted files no longer show in Verdicts.
+- **`doubleagent allow list` shows whether each pinned file is unchanged, changed or missing**, and with `--files` what each rule hides. `doubleagent allow note <id> <text>` changes a note, and pinning a file again keeps it.
 
 ### Fixed
+- **Removing an allow rule brings its files back.** The monitors (`watch`, `daemon`, the desktop app) skip files that haven't changed, so a file stayed hidden until its next edit. A new path or remote rule now reaches files already rated, too.
 - **A quarantine entry is no longer stuck when another file is at its path**, for example after a file was downloaded again, quarantined again and one of the two copies restored. `doubleagent restore <id> --replace`, or restoring in the desktop app, moves the current file into quarantine and puts the chosen one back.
 
 ## v1.7.0

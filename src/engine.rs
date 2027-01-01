@@ -172,6 +172,24 @@ fn effective_of(fd: &FileData, targets: &[Target]) -> String {
     effective_sha256(&fd.sha256, targets)
 }
 
+/// The effective hash of a file just read, with every file the last scan read with it hashed again.
+fn rehashed(store: &Store, scan: &crate::config::ScanConfig, fd: &FileData) -> Result<String> {
+    let mut known = store.references(&fd.path)?;
+    for t in &mut known {
+        t.sha256 = (!scanner::links_to_network(&t.path)).then(|| t.rehash(scan)).flatten();
+    }
+    Ok(effective_of(fd, &known))
+}
+
+/// The effective hash of the file at `path` now, without analyzing it: what it imports or runs
+/// is taken from the last scan. None when it can't be read.
+pub fn hash_now(store: &Store, scan: &crate::config::ScanConfig, path: &Path) -> Result<Option<String>> {
+    match read_for_analysis(path, scan)? {
+        ReadOutcome::Read(fd) => rehashed(store, scan, &fd).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// Read a candidate for analysis. `~/.claude.json` is parsed from a full read (up to the
 /// hash limit), since JSON cut at the analysis cap would not parse.
 fn read_for_analysis(path: &Path, scan: &crate::config::ScanConfig) -> Result<ReadOutcome> {
@@ -234,12 +252,7 @@ impl Allow {
     }
 
     fn pin(&self, path: &Path) -> Option<&AllowRule> {
-        let p = path.to_string_lossy();
-        // The newest: an older version could leave one behind under another spelling.
-        self.rules
-            .iter()
-            .rev()
-            .find(|r| r.kind == "pin" && (r.pattern == p || (cfg!(windows) && r.pattern.eq_ignore_ascii_case(&p))))
+        crate::whitelist::pin_for(&self.rules, path)
     }
 
     fn allowed_by(&self, path: &Path, ctx: &Context) -> Option<String> {
@@ -342,11 +355,11 @@ const HERE_BEFORE_DEPTH: usize = 4;
 /// changes the folder it lands in. Checked up to the folder holding `stop` (the repository
 /// root), or a few levels outside a repository.
 fn here_before(path: &Path, updated: Option<&str>, stop: Option<&Path>) -> bool {
-    let Some(updated) = updated.and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok()) else {
+    let Some(updated) = updated.and_then(|u| u.parse::<jiff::Timestamp>().ok()) else {
         return false;
     };
-    let before = |t: std::time::SystemTime| chrono::DateTime::<chrono::Utc>::from(t) < updated;
-    let recent = (chrono::Utc::now() - updated.with_timezone(&chrono::Utc)).num_hours() < UPDATE_WINDOW_HOURS;
+    let before = |t: std::time::SystemTime| jiff::Timestamp::try_from(t).is_ok_and(|t| t < updated);
+    let recent = jiff::Timestamp::now().duration_since(updated).as_hours() < UPDATE_WINDOW_HOURS;
     let created = std::fs::symlink_metadata(path).and_then(|m| m.created()).ok();
     let mut folders = Vec::new();
     for d in path.ancestors().skip(1) {
@@ -565,11 +578,7 @@ impl<'a> Engine<'a> {
     /// Is the file as it was when another scanner rated it? Its own content and every file
     /// that scanner read with it are hashed again; files only the new one reads don't count.
     fn untouched(&self, row: &store::FileRow, fd: &FileData) -> Result<bool> {
-        let mut known = self.store.references(&fd.path)?;
-        for t in &mut known {
-            t.sha256 = (!scanner::links_to_network(&t.path)).then(|| t.rehash(&self.cfg.scan)).flatten();
-        }
-        Ok(effective_of(fd, &known) == row.effective_sha256)
+        Ok(rehashed(self.store, &self.cfg.scan, fd)? == row.effective_sha256)
     }
 
     fn history(
@@ -586,7 +595,7 @@ impl<'a> Engine<'a> {
             None => false,
         };
         let changed = !untouched && row.map(|r| r.effective_sha256 != effective).unwrap_or(true);
-        let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let cutoff = crate::store::stamp(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(7 * 24));
         let changes_7d = self.store.content_changes_since(&fd.path, &cutoff)? + u32::from(changed && row.is_some());
         let entries = crate::analyzer::config_entries(&fd.path, &fd.text);
         let mut h = History {
@@ -1442,6 +1451,41 @@ mod tests {
         assert_eq!(line.severity, r.severity);
     }
 
+    /// Monitors skip unchanged files: an allow rule added or removed must reach them anyway.
+    #[test]
+    fn allow_rules_reach_files_already_rated() {
+        let f = fixture();
+        let p = f.root.join("AGENTS.md");
+        std::fs::write(&p, "# App\nRun the tests.\n").unwrap();
+        let monitor = || {
+            let matcher = Matcher::new(&f.cfg.scan).unwrap();
+            let opts = RunOptions {
+                apply_actions: true,
+                skip_unchanged: true,
+            };
+            let out = Engine::new(&f.cfg, &f.store, &matcher, opts)
+                .unwrap()
+                .process(vec![p.clone()])
+                .unwrap();
+            (out.unchanged, f.store.latest_reports(Severity::Info).unwrap()[0].suppressed)
+        };
+        assert_eq!(monitor(), (0, false));
+        assert_eq!(monitor(), (1, false), "skipped while nothing changes");
+
+        let rule = f.store.add_allow("path", "**/root/**", None, None).unwrap();
+        assert_eq!(monitor(), (0, true));
+        assert!(f.store.remove_allow(rule).unwrap());
+        assert_eq!(monitor(), (0, false));
+
+        let report = f.store.latest_reports(Severity::Info).unwrap().remove(0);
+        f.store.allow_reviewed(&report, None).unwrap();
+        assert_eq!(monitor(), (0, true));
+        let pin = f.store.list_allow().unwrap()[0].id;
+        assert!(f.store.remove_allow(pin).unwrap());
+        assert_eq!(monitor(), (0, false));
+        assert!(!f.store.remove_allow(pin).unwrap());
+    }
+
     #[test]
     fn a_remote_rule_covers_only_committed_unchanged_files_outside_download_folders() {
         let f = fixture();
@@ -1693,7 +1737,7 @@ mod tests {
         // Longer than the coarsest timestamps in use (a second on some file systems).
         let pause = || std::thread::sleep(std::time::Duration::from_millis(1100));
         pause();
-        let updated = chrono::Utc::now().to_rfc3339();
+        let updated = jiff::Timestamp::now().to_string();
         pause();
         let stop = Some(root.as_path());
         assert!(here_before(&dir.join("AGENTS.md"), Some(&updated), stop));

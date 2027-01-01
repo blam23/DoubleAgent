@@ -251,10 +251,16 @@ enum AllowCmd {
         #[arg(long)]
         note: Option<String>,
     },
-    List,
-    Remove {
-        id: i64,
+    /// List the rules, and whether each pinned file is still as it was pinned.
+    List {
+        /// Also list the files each path or remote rule hides.
+        #[arg(long)]
+        files: bool,
     },
+    /// Change the note on a rule. Without a text, the note is removed.
+    Note { id: i64, text: Option<String> },
+    /// Remove a rule. The files it covered are reported again from the next scan.
+    Remove { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -1200,7 +1206,7 @@ fn run() -> Result<i32> {
             let engine = Engine::new(&cfg, &store, &matcher, opts)?.with_repo_baselines().for_monitor();
             watch::run(&engine, &roots, |out, label| {
                 let shown: Vec<&model::Report> = out.reports.iter().filter(|r| !r.suppressed && r.severity >= min_severity).collect();
-                let ts = chrono::Local::now().format("%H:%M:%S");
+                let ts = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
                 if label != "change" || !shown.is_empty() {
                     eprintln!(
                         "[{ts}] {label}: {} checked, {} unchanged, {} at or above {min_severity}",
@@ -1299,6 +1305,9 @@ fn run() -> Result<i32> {
                         Some(sha) => sha,
                         None => scanner::sha256_file(&p, &cfg.scan)?,
                     };
+                    // Pinning a changed file again keeps its note.
+                    let rules = store.list_allow()?;
+                    let note = note.or_else(|| doubleagent::whitelist::pin_for(&rules, &p)?.note.clone());
                     let id = store.add_allow("pin", &p.to_string_lossy(), Some(&sha), note.as_deref())?;
                     // Rated again at the next scan, which ends any hold after an update.
                     store.set_ruleset(&p, "", false)?;
@@ -1327,8 +1336,10 @@ fn run() -> Result<i32> {
                     println!("Trusted repository #{id}: {}", root.display());
                     println!("Its committed baseline now counts, and findings in its committed scripts count half.");
                 }
-                AllowCmd::List => {
+                AllowCmd::List { files } => {
                     let rules = store.list_allow()?;
+                    let mut reports = store.latest_reports(Severity::Info)?;
+                    doubleagent::whitelist::apply(&rules, &mut reports);
                     if rules.is_empty() {
                         println!("No allow rules.");
                     }
@@ -1338,15 +1349,35 @@ fn run() -> Result<i32> {
                             .as_deref()
                             .map(|s| format!(" sha256:{}…", &s[..12.min(s.len())]))
                             .unwrap_or_default();
+                        let hidden: Vec<_> = reports
+                            .iter()
+                            .filter(|rep| doubleagent::whitelist::rule_id(rep) == Some(r.id))
+                            .collect();
+                        let state = match r.kind.as_str() {
+                            "pin" => format!("  [{}]", doubleagent::whitelist::state(&r, &store, &cfg)?.label()),
+                            "path" | "remote" => format!("  [hides {} file(s)]", hidden.len()),
+                            _ => String::new(),
+                        };
                         println!(
-                            "#{:<4} {:<6} {}{}{}",
+                            "#{:<4} {:<6} {}{}{}{}",
                             r.id,
                             r.kind,
-                            r.pattern,
+                            text::one_line(&r.pattern),
                             sha,
-                            r.note.map(|n| format!("  ({n})")).unwrap_or_default()
+                            state,
+                            r.note.map(|n| format!("  ({})", text::one_line(&n))).unwrap_or_default()
                         );
+                        for rep in hidden.iter().filter(|_| files) {
+                            println!("      {} {}", rep.severity, text::one_line(&rep.path.to_string_lossy()));
+                        }
                     }
+                }
+                AllowCmd::Note { id, text } => {
+                    let text = text.filter(|t| !t.trim().is_empty());
+                    if !store.set_allow_note(id, text.as_deref())? {
+                        bail!("no rule #{id}");
+                    }
+                    println!("{} the note on rule #{id}", if text.is_some() { "Changed" } else { "Removed" });
                 }
                 AllowCmd::Remove { id } => {
                     if store.remove_allow(id)? {

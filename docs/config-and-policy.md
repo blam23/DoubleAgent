@@ -76,13 +76,15 @@ doubleagent allow pin E:\code\app\AGENTS.md --note "reviewed 2026-12-13"   # tru
 doubleagent allow path "**/my-monorepo/**"                                 # trust a path tree
 doubleagent allow remote "github.com/acme/"                                # trust repos by origin
 doubleagent allow repo E:\code\app                                         # trust baseline & committed scripts
-doubleagent allow list
+doubleagent allow list                                                     # and whether pinned files changed
+doubleagent allow note 3 "reviewed again"
 doubleagent allow remove 3
 ```
 
 - **Hash pins (`pin`):** Suppress the file only while its **effective hash** (`effective_sha256` — its own content plus every imported or referenced script) matches. Any edit marks it `pin-mismatch`, raises provenance risk (`PROV011`), and brings it back for review.
 - **Path & remote rules (`path`, `remote`):** Suppress findings below **Critical** (Critical is never suppressed). A remote is what the repository says about itself, and any folder can claim one, so remote rules apply only in clones you also trusted with `allow repo` (or `scan --trust-repos`), and there only to committed, unmodified files in repositories without a download mark, matching host and whole leading path segments (`github.com/acme` matches `github.com/acme/app`, not `github.com/acme-evil` or `evil.com/github.com/acme`). The same matching rules apply to `provenance.trusted_remotes`.
-- **Viewing suppressed files:** Pass `--all` to `scan` or `report`.
+- **Changed files:** `allow list` shows whether each pinned file is unchanged, changed or missing. Run `allow pin` on a changed file again to accept it; its note is kept.
+- **Viewing suppressed files:** Pass `--all` to `scan` or `report`, use `allow list --files`, or open the **Whitelist** page in the desktop app. Its **Verdicts** page leaves them out.
 
 ## Scanning archives
 

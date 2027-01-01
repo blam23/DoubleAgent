@@ -1,9 +1,11 @@
-//! Window contents: navigation pane, Verdicts, Quarantine and Settings pages.
+//! Window contents: navigation pane, Verdicts, Quarantine and Settings pages. The Whitelist page
+//! is in `whitelist.rs`.
 
 use super::icon::Status;
 use super::listing::{Entry, ListView, SortBy, Window};
 use super::options::Draft;
 use super::theme::{Icon, Palette};
+use super::whitelist::Ask;
 use super::widgets::{self, accent_button, badge, button, button_enabled, caption, card, group_header, icon_text, nav_item, semibold};
 use super::widgets::{settings_card, settings_card_with_body, subtitle, title, toggle};
 use super::{DetailTab, DoubleAgentApp, FilePreview, MlDownloadTier, Tab};
@@ -20,7 +22,7 @@ use std::path::Path;
 const NAV_WIDTH: f32 = 248.0;
 const NAV_COMPACT: f32 = 56.0;
 const COMPACT_BELOW: f32 = 1000.0;
-const PAGE_MARGIN: Margin = Margin {
+pub const PAGE_MARGIN: Margin = Margin {
     left: 36,
     right: 36,
     top: 28,
@@ -53,7 +55,7 @@ fn severity_icon(severity: Severity) -> Icon {
     }
 }
 
-fn severity_label(severity: Severity) -> String {
+pub fn severity_label(severity: Severity) -> String {
     let s = severity.as_str();
     s[..1].to_uppercase() + &s[1..]
 }
@@ -160,7 +162,7 @@ fn report_row(ui: &mut Ui, report: &Report, selected: bool) -> egui::Response {
     response
 }
 
-fn findings_view(ui: &mut Ui, report: &Report) {
+pub fn findings_view(ui: &mut Ui, report: &Report) {
     let p = widgets::palette(ui);
     group_header(ui, &format!("Findings ({})", report.findings.len()));
     if report.findings.is_empty() {
@@ -658,7 +660,7 @@ fn score_tiles(ui: &mut Ui, report: &Report) {
 }
 
 /// Centred icon, heading and hint for an empty page or pane.
-fn empty_state(ui: &mut Ui, icon: Icon, heading: &str, hint: &str) {
+pub fn empty_state(ui: &mut Ui, icon: Icon, heading: &str, hint: &str) {
     let p = widgets::palette(ui);
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.28).max(24.0));
@@ -669,7 +671,7 @@ fn empty_state(ui: &mut Ui, icon: Icon, heading: &str, hint: &str) {
     });
 }
 
-fn page_header(ui: &mut Ui, heading: &str, commands: impl FnOnce(&mut Ui)) {
+pub fn page_header(ui: &mut Ui, heading: &str, commands: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.label(title(heading));
         ui.with_layout(Layout::right_to_left(Align::Center), commands);
@@ -686,7 +688,7 @@ fn list_editor(ui: &mut Ui, name: &str, text: &mut String, rows: usize) {
     .accessible_name(name);
 }
 
-fn text_input(ui: &mut Ui, name: &str, text: &mut String, hint: &str) {
+pub fn text_input(ui: &mut Ui, name: &str, text: &mut String, hint: &str) {
     ui.add(
         egui::TextEdit::singleline(text)
             .hint_text(hint)
@@ -787,7 +789,7 @@ fn number<T: egui::emath::Numeric>(
 }
 
 /// Show a note as an InfoBar; returns false once the user dismisses it.
-fn note_bar(ui: &mut Ui, note: &Option<(bool, String)>) -> bool {
+pub fn note_bar(ui: &mut Ui, note: &Option<(bool, String)>) -> bool {
     match note {
         Some((ok, text)) => {
             let kind = if *ok { widgets::Note::Success } else { widgets::Note::Error };
@@ -795,6 +797,61 @@ fn note_bar(ui: &mut Ui, note: &Option<(bool, String)>) -> bool {
         }
         None => true,
     }
+}
+
+/// A question over the window. None until the user answers; Escape and a click outside mean no.
+pub fn ask(ctx: &egui::Context, id: &str, heading: &str, accept: &str, body: impl FnOnce(&mut Ui)) -> Option<bool> {
+    let p = super::theme::palette(ctx);
+    let mut decision = None;
+    let frame = Frame::new()
+        .fill(if p.dark {
+            Color32::from_rgb(0x2B, 0x2B, 0x2B)
+        } else {
+            Color32::WHITE
+        })
+        .stroke(Stroke::new(1.0, p.surface_stroke))
+        .corner_radius(8)
+        .shadow(ctx.global_style().visuals.window_shadow);
+    let response = egui::Modal::new(egui::Id::unique(id))
+        .frame(frame)
+        .backdrop_color(p.smoke)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(subtitle(heading));
+                ui.add_space(8.0);
+                body(ui);
+            });
+            Frame::new()
+                .fill(p.base)
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 8,
+                    se: 8,
+                })
+                .inner_margin(Margin::same(24))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.columns(2, |columns| {
+                        columns[0].vertical_centered_justified(|ui| {
+                            if accent_button(ui, true, None, accept).clicked() {
+                                decision = Some(true);
+                            }
+                        });
+                        columns[1].vertical_centered_justified(|ui| {
+                            if button(ui, None, "Cancel").clicked() {
+                                decision = Some(false);
+                            }
+                        });
+                    });
+                });
+        });
+    if response.should_close() && decision.is_none() {
+        decision = Some(false);
+    }
+    decision
 }
 
 enum OptionsAction {
@@ -827,11 +884,13 @@ impl DoubleAgentApp {
             widgets::paint_layer(ui, ui.max_rect(), self.backdrop);
             match self.tab {
                 Tab::Verdicts => self.verdicts_page(ui),
+                Tab::Whitelist => self.whitelist_page(ui),
                 Tab::Quarantine => self.quarantine_page(ui),
                 Tab::Options => self.settings_page(ui),
             }
         });
         self.confirm_dialog(ctx);
+        self.whitelist_dialog(ctx);
     }
 
     fn nav_pane(&mut self, ui: &mut Ui, ctx: &egui::Context, compact: bool) {
@@ -840,9 +899,10 @@ impl DoubleAgentApp {
         // The native title bar already names the app, so the pane starts with navigation.
         ui.add_space(4.0);
 
-        let urgent = self.reports.iter().filter(|r| r.severity >= Severity::High).count();
+        let urgent = self.verdicts().filter(|r| r.severity >= Severity::High).count();
         let items = [
             (Tab::Verdicts, Icon::Shield, "Verdicts", Some((urgent, p.sev_high))),
+            (Tab::Whitelist, Icon::Success, "Whitelist", Some((self.whitelisted(), p.neutral))),
             (
                 Tab::Quarantine,
                 Icon::Package,
@@ -854,8 +914,10 @@ impl DoubleAgentApp {
             let response = nav_item(ui, icon, label, compact, self.tab == tab, count.filter(|_| !compact));
             if response.on_hover_text(label).clicked() && self.tab != tab {
                 self.tab = tab;
-                if tab == Tab::Quarantine {
-                    self.refresh_quarantine();
+                match tab {
+                    Tab::Quarantine => self.refresh_quarantine(),
+                    Tab::Whitelist => self.refresh_whitelist(),
+                    _ => {}
                 }
             }
         }
@@ -960,7 +1022,7 @@ impl DoubleAgentApp {
                 });
             });
 
-        let waiting = self.reports.iter().filter(|r| r.needs_review).count();
+        let waiting = self.verdicts().filter(|r| r.needs_review).count();
         self.review_only &= waiting > 0;
         if waiting > 0 {
             egui::Panel::top("verdicts_review")
@@ -986,7 +1048,7 @@ impl DoubleAgentApp {
                 });
         }
 
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mut shown = self.verdict_view.apply(
             self.reports.iter().map(|r| Entry {
                 ts: &r.scanned_at,
@@ -996,7 +1058,8 @@ impl DoubleAgentApp {
             }),
             now,
         );
-        shown.retain(|&i| !self.review_only || self.reports[i].needs_review);
+        shown.retain(|&i| !self.reports[i].suppressed && (!self.review_only || self.reports[i].needs_review));
+        let total = self.verdicts().count();
         let mut clicked = None;
         egui::Panel::left("verdict_list")
             .resizable(true)
@@ -1014,10 +1077,10 @@ impl DoubleAgentApp {
                     let width = ((ui.available_width() - 12.0) / 2.0 - 24.0).max(80.0);
                     list_toolbar(ui, "verdicts", &mut self.verdict_view, width);
                 });
-                let count = if shown.len() == self.reports.len() {
-                    format!("{} instruction files", self.reports.len())
+                let count = if shown.len() == total {
+                    format!("{total} instruction files")
                 } else {
-                    format!("{} of {} instruction files", shown.len(), self.reports.len())
+                    format!("{} of {total} instruction files", shown.len())
                 };
                 Frame::new().inner_margin(Margin::symmetric(4, 0)).show(ui, |ui| caption(ui, count));
                 ui.add_space(4.0);
@@ -1025,6 +1088,8 @@ impl DoubleAgentApp {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if self.reports.is_empty() {
                         caption(ui, "No agent instruction files found yet.");
+                    } else if total == 0 {
+                        caption(ui, "Every file found is whitelisted.");
                     } else if shown.is_empty() {
                         caption(ui, format!("No verdicts changed {}.", self.verdict_view.window.phrase()));
                     }
@@ -1045,7 +1110,7 @@ impl DoubleAgentApp {
         let report = self
             .selected
             .as_ref()
-            .and_then(|path| self.reports.iter().find(|r| &r.path == path))
+            .and_then(|path| self.verdicts().find(|r| &r.path == path))
             .cloned();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             Frame::new()
@@ -1096,7 +1161,7 @@ impl DoubleAgentApp {
             });
         });
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if button(ui, Some(Icon::OpenFolder), "Show in folder").clicked() {
                 // A finding inside an archive has a path that doesn't exist on disk: show the archive.
                 if let Err(error) = self.desktop.show_file(report.context.archive.as_deref().unwrap_or(&report.path)) {
@@ -1109,12 +1174,11 @@ impl DoubleAgentApp {
             {
                 self.quarantine_selected(report);
             }
-            if report.needs_review
-                && button(ui, None, "Allow file")
-                    .on_hover_text("Pin this file as it is now. Any later change is reviewed again.")
-                    .clicked()
+            if button(ui, Some(Icon::Success), "Whitelist file")
+                .on_hover_text("Trust this file as it is now and move it to the Whitelist page. Any later change is reviewed again.")
+                .clicked()
             {
-                self.allow_reviewed(report);
+                self.whitelist.ask = Some(Ask::Add(Box::new(report.clone())));
             }
             if let Some(root) = report.context.git_root.as_ref().filter(|_| !report.context.repo_trusted) {
                 if button(ui, None, "Trust repository")
@@ -1131,7 +1195,7 @@ impl DoubleAgentApp {
             ui.add_space(4.0);
             caption(
                 ui,
-                "This file hasn't changed; the updated rules rate it higher. Quarantine or allow it to clear it from the review list.",
+                "This file hasn't changed; the updated rules rate it higher. Quarantine or whitelist it to clear it from the review list.",
             );
         }
         if report.accepted > 0 {
@@ -1229,18 +1293,6 @@ impl DoubleAgentApp {
         }
         if let Some(action) = action {
             self.run_options_action(action, ui.ctx().clone());
-        }
-    }
-
-    fn allow_reviewed(&mut self, report: &Report) {
-        match Store::open(&self.db_path).and_then(|s| s.allow_reviewed(report)) {
-            Ok(()) => {
-                if let Some(r) = self.reports.iter_mut().find(|r| r.path == report.path) {
-                    r.needs_review = false;
-                }
-                self.status = format!("Allowed {}", report.path.display());
-            }
-            Err(error) => self.status = format!("Could not allow the file: {error:#}"),
         }
     }
 
@@ -1377,7 +1429,7 @@ impl DoubleAgentApp {
                         .unwrap_or_default(),
                     path: &row.original_path,
                 }),
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             );
             Frame::new().inner_margin(Margin::symmetric(36, 0)).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1411,66 +1463,25 @@ impl DoubleAgentApp {
             (Pending::Whitelist, true) => ("Replace the current file and whitelist?", "Replace & whitelist"),
         };
         let p = super::theme::palette(ctx);
-        let mut decision = None;
-        let frame = Frame::new()
-            .fill(if p.dark {
-                Color32::from_rgb(0x2B, 0x2B, 0x2B)
+        let decision = ask(ctx, "confirm_quarantine", title, label, |ui| {
+            ui.add(egui::Label::new(RichText::new(&row.original_path).monospace().size(12.0).color(p.text_secondary)).wrap());
+            ui.add_space(8.0);
+            if pending == Pending::Delete {
+                ui.label("The quarantined copy is deleted. This can't be undone. A file now at this path is not touched.");
+                return;
+            }
+            ui.label("DoubleAgent flagged this file as risky. Restoring it puts it back where AI agents will read it.");
+            ui.add_space(4.0);
+            if occupied {
+                ui.label("Another file is at this path now. It will be moved to quarantine, so you can still restore it.");
+                ui.add_space(4.0);
+            }
+            ui.label(if pending == Pending::Whitelist {
+                "It will also be whitelisted: this exact content (by hash) will no longer be reported or quarantined. If the file changes, it is checked again."
             } else {
-                Color32::WHITE
-            })
-            .stroke(Stroke::new(1.0, p.surface_stroke))
-            .corner_radius(8)
-            .shadow(ctx.global_style().visuals.window_shadow);
-        let response = egui::Modal::new(egui::Id::unique("confirm_quarantine"))
-            .frame(frame)
-            .backdrop_color(p.smoke)
-            .show(ctx, |ui| {
-                ui.set_width(460.0);
-                Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(subtitle(title));
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(&row.original_path).monospace().size(12.0).color(p.text_secondary)).wrap());
-                    ui.add_space(8.0);
-                    if pending == Pending::Delete {
-                        ui.label("The quarantined copy is deleted. This can't be undone. A file now at this path is not touched.");
-                        return;
-                    }
-                    ui.label("DoubleAgent flagged this file as risky. Restoring it puts it back where AI agents will read it.");
-                    ui.add_space(4.0);
-                    if occupied {
-                        ui.label("Another file is at this path now. It will be moved to quarantine, so you can still restore it.");
-                        ui.add_space(4.0);
-                    }
-                    ui.label(if pending == Pending::Whitelist {
-                        "It will also be whitelisted: this exact content (by hash) will no longer be reported or quarantined. If the file changes, it is checked again."
-                    } else {
-                        "Without whitelisting, it may be quarantined again the next time it is scanned."
-                    });
-                });
-                Frame::new()
-                    .fill(p.base)
-                    .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 })
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.columns(2, |columns| {
-                            columns[0].vertical_centered_justified(|ui| {
-                                if accent_button(ui, true, None, label).clicked() {
-                                    decision = Some(true);
-                                }
-                            });
-                            columns[1].vertical_centered_justified(|ui| {
-                                if button(ui, None, "Cancel").clicked() {
-                                    decision = Some(false);
-                                }
-                            });
-                        });
-                    });
+                "Without whitelisting, it may be quarantined again the next time it is scanned."
             });
-        if response.should_close() && decision.is_none() {
-            decision = Some(false);
-        }
+        });
         match decision {
             Some(true) => {
                 let done = match pending {
@@ -1483,6 +1494,7 @@ impl DoubleAgentApp {
                 });
                 self.confirm = None;
                 self.refresh_quarantine();
+                self.refresh_whitelist();
             }
             Some(false) => self.confirm = None,
             None => {}

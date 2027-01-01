@@ -1,6 +1,6 @@
 //! Sorting and time filtering for the Verdicts and Quarantine lists.
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortBy {
@@ -70,23 +70,23 @@ impl Window {
         }
     }
 
-    fn span(self) -> Option<Duration> {
+    fn span(self) -> Option<SignedDuration> {
         match self {
             Window::All => None,
-            Window::TenMinutes => Some(Duration::minutes(10)),
-            Window::Hour => Some(Duration::hours(1)),
-            Window::Day => Some(Duration::days(1)),
-            Window::Week => Some(Duration::days(7)),
-            Window::Month => Some(Duration::days(30)),
+            Window::TenMinutes => Some(SignedDuration::from_mins(10)),
+            Window::Hour => Some(SignedDuration::from_hours(1)),
+            Window::Day => Some(SignedDuration::from_hours(24)),
+            Window::Week => Some(SignedDuration::from_hours(7 * 24)),
+            Window::Month => Some(SignedDuration::from_hours(30 * 24)),
         }
     }
 
     /// Whether an RFC 3339 timestamp falls inside the window. Unreadable timestamps only
     /// show under "All time".
-    pub fn contains(self, ts: &str, now: DateTime<Utc>) -> bool {
+    pub fn contains(self, ts: &str, now: Timestamp) -> bool {
         match self.span() {
             None => true,
-            Some(span) => parse(ts).is_some_and(|t| now - t <= span),
+            Some(span) => parse(ts).is_some_and(|t| now.duration_since(t) <= span),
         }
     }
 }
@@ -106,13 +106,13 @@ pub struct Entry<'a> {
     pub path: &'a str,
 }
 
-fn parse(ts: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(ts).ok().map(|t| t.with_timezone(&Utc))
+fn parse(ts: &str) -> Option<Timestamp> {
+    ts.parse().ok()
 }
 
 impl ListView {
     /// Indices of the entries to show, in display order.
-    pub fn apply<'a>(&self, entries: impl IntoIterator<Item = Entry<'a>>, now: DateTime<Utc>) -> Vec<usize> {
+    pub fn apply<'a>(&self, entries: impl IntoIterator<Item = Entry<'a>>, now: Timestamp) -> Vec<usize> {
         let mut shown: Vec<(usize, Entry<'a>)> = entries
             .into_iter()
             .enumerate()

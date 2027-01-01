@@ -335,7 +335,7 @@ fn hold(path: &Path, expected_sha: &str, cfg: &Config, store: &Store, report: Op
     if cfg.policy.quarantine_dir.is_none() {
         crate::config::make_private(&dir)?;
     }
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S");
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

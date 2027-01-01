@@ -63,7 +63,13 @@ pub struct QuarantineRow {
 }
 
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    stamp(jiff::Timestamp::now())
+}
+
+/// A time as the store keeps it: RFC 3339 in UTC, whole seconds. Stored times are compared as
+/// text and hashed into the audit log, so this format must not change.
+pub(crate) fn stamp(t: jiff::Timestamp) -> String {
+    format!("{t:.0}")
 }
 
 fn key(p: &Path) -> String {
@@ -322,10 +328,10 @@ impl Store {
         Ok(Some(since).filter(|s| !s.is_empty()))
     }
 
-    /// The user allowed a file that was waiting for review: pin it as it is now, and have the
-    /// next scan rate it again.
-    pub fn allow_reviewed(&self, r: &Report) -> Result<()> {
-        self.add_allow("pin", &key(&r.path), Some(r.effective()), Some("allowed after an update"))?;
+    /// Pin a file at the content this report is about, and have the next scan rate it again. If
+    /// the file changed in the meantime, the pin doesn't cover it.
+    pub fn allow_reviewed(&self, r: &Report, note: Option<&str>) -> Result<()> {
+        self.add_allow("pin", &key(&r.path), Some(r.effective()), note)?;
         self.set_ruleset(&r.path, "", false)
     }
 
@@ -513,9 +519,32 @@ impl Store {
             params![kind, pattern, sha256, note, now()],
         )?;
         let id = self.conn.last_insert_rowid();
+        match kind {
+            "path" => {
+                let set = crate::scanner::glob_set(std::slice::from_ref(&pattern.to_string()))?;
+                self.rate_again(|r| set.is_match(crate::scanner::slash_path(&r.path)))?;
+            }
+            "remote" => {
+                let remote = |r: &Report| r.context.git_remote.clone().unwrap_or_default();
+                self.rate_again(|r| crate::score::remote_matches(&remote(r), pattern))?;
+            }
+            // Whoever pins has the file rated again; a trusted repository changes its baseline key.
+            _ => {}
+        }
         self.audit("allow-add", &format!("{kind} {pattern} {}", sha256.unwrap_or("")))?;
         Ok(id)
     }
+
+    /// Have the next scan rate the files `covered` picks, changed or not: monitors skip files that
+    /// haven't changed, so a new or removed allow rule would not reach them.
+    fn rate_again(&self, covered: impl Fn(&Report) -> bool) -> Result<()> {
+        for r in self.latest_reports(Severity::Info)?.iter().filter(|r| covered(r)) {
+            self.conn
+                .execute("UPDATE files SET ruleset='' WHERE path=?1", params![key(&r.path)])?;
+        }
+        Ok(())
+    }
+
     pub fn list_allow(&self) -> Result<Vec<AllowRule>> {
         let mut st = self
             .conn
@@ -533,9 +562,27 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
     pub fn remove_allow(&self, id: i64) -> Result<bool> {
+        let rules = self.list_allow()?;
+        let Some(rule) = rules.iter().find(|r| r.id == id) else {
+            return Ok(false);
+        };
+        // Before the rule goes, so a failure can't leave its files hidden without it.
+        self.rate_again(|r| match rule.kind.as_str() {
+            "pin" => crate::whitelist::same_path(&rule.pattern, &r.path),
+            _ => crate::whitelist::rule_id(r) == Some(id),
+        })?;
         let n = self.conn.execute("DELETE FROM allow_rules WHERE id=?1", params![id])?;
         if n > 0 {
             self.audit("allow-remove", &id.to_string())?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Change or, with None, clear the note on an allow rule.
+    pub fn set_allow_note(&self, id: i64, note: Option<&str>) -> Result<bool> {
+        let n = self.conn.execute("UPDATE allow_rules SET note=?2 WHERE id=?1", params![id, note])?;
+        if n > 0 {
+            self.audit("allow-note", &format!("#{id} {}", note.unwrap_or("")))?;
         }
         Ok(n > 0)
     }
@@ -952,5 +999,14 @@ mod tests {
             let store = Store::open(&db).unwrap();
             assert!(store.get_file(Path::new("/x")).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn stored_times_keep_their_format() {
+        let at = |s: &str| stamp(s.parse().unwrap());
+        assert_eq!(at("2026-12-06T12:00:00Z"), "2026-12-06T12:00:00Z");
+        assert_eq!(at("2026-12-06T12:00:59.999999999Z"), "2026-12-06T12:00:59Z", "cut, not rounded");
+        assert_eq!(at("2026-12-06T00:30:00+01:00"), "2026-12-05T23:30:00Z", "in UTC");
+        assert_eq!(now().len(), "2026-12-06T12:00:00Z".len());
     }
 }

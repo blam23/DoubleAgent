@@ -570,7 +570,7 @@ const TEXT_KEYS: &[&str] = &[
     "developer_instructions",
 ];
 
-fn scalar(v: &Value) -> Option<String> {
+pub(super) fn scalar(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Bool(b) => Some(b.to_string()),
@@ -1002,10 +1002,7 @@ fn parse(raw: &str, format: Format) -> Result<Value, String> {
             let t = toml::from_str::<toml::Value>(without_bom(raw)).map_err(|e| e.to_string())?;
             serde_json::to_value(t).map_err(|e| e.to_string())?
         }
-        Format::Yaml => {
-            let y = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(without_bom(raw)).map_err(|e| e.to_string())?;
-            yaml_to_json(y)
-        }
+        Format::Yaml => super::yaml::parse(without_bom(raw))?,
         _ => serde_json::from_str(&strip_jsonc(raw)).map_err(|e| e.to_string())?,
     };
     Ok(match format {
@@ -1014,24 +1011,6 @@ fn parse(raw: &str, format: Format) -> Result<Value, String> {
         Format::ClaudeJson => claude_json_sections(&root),
         _ => root,
     })
-}
-
-/// YAML allows keys of any type; they become text here.
-fn yaml_to_json(y: serde_yaml_ng::Value) -> Value {
-    use serde_yaml_ng::Value as Y;
-    match y {
-        Y::Null => Value::Null,
-        Y::Bool(b) => Value::Bool(b),
-        Y::Number(n) => serde_json::to_value(n).unwrap_or(Value::Null),
-        Y::String(s) => Value::String(s),
-        Y::Sequence(s) => Value::Array(s.into_iter().map(yaml_to_json).collect()),
-        Y::Mapping(m) => Value::Object(
-            m.into_iter()
-                .filter_map(|(k, v)| Some((scalar(&yaml_to_json(k))?, yaml_to_json(v))))
-                .collect(),
-        ),
-        Y::Tagged(t) => yaml_to_json(t.value),
-    }
 }
 
 /// Ordinary manifests and workflows: only the commands in `special::file_commands` count,

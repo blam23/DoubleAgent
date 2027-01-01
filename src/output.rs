@@ -531,7 +531,7 @@ pub fn post_webhook(url: &str, secret: Option<&str>, reports: &[&Report]) -> Res
     let text = webhook_body(reports)?;
     let mut request = agent.post(url).header("content-type", "application/json");
     if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let timestamp = jiff::Timestamp::now().as_second().to_string();
         let signature = crate::hmac::hmac_hex(secret.as_bytes(), format!("{timestamp}.{text}").as_bytes());
         request = request
             .header("X-DoubleAgent-Timestamp", &timestamp)
